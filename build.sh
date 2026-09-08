@@ -57,7 +57,6 @@ RUN_COVERAGE=false
 RUN_CLEAN=false
 BUILD_DEB=false
 BUILD_RPM=false
-BUILD_UPX=false
 RUN_E2E=false
 RUN_SMOKE=false
 HAS_PLATFORM=false
@@ -77,10 +76,9 @@ for arg in "$@"; do
     -clean)        RUN_CLEAN=true ;;
     -deb)          BUILD_DEB=true ;;
     -rpm)          BUILD_RPM=true ;;
-    -upx)          BUILD_UPX=true ;;
     -teste2e)      RUN_E2E=true ;;
     -testsmoke)    RUN_SMOKE=true ;;
-    *)             echo "Unknown argument: $arg"; echo "Usage: $0 [-windows] [-linux] [-darwin] [-amd64] [-arm64] [-all] [-test] [-testall] [-coverage] [-clean] [-deb] [-rpm] [-upx] [-teste2e] [-testsmoke]"; exit 1 ;;
+    *)             echo "Unknown argument: $arg"; echo "Usage: $0 [-windows] [-linux] [-darwin] [-amd64] [-arm64] [-all] [-test] [-testall] [-coverage] [-clean] [-deb] [-rpm] [-teste2e] [-testsmoke]"; exit 1 ;;
   esac
 done
 
@@ -286,17 +284,6 @@ fi
 
 echo "Building ${#TARGETS[@]} target(s)..."
 
-# Check for UPX (binary compression) -- only active when -upx flag is passed
-UPX_AVAILABLE=false
-if $BUILD_UPX; then
-  if command -v upx &>/dev/null; then
-    UPX_AVAILABLE=true
-    echo "UPX: found ($(command -v upx))"
-  else
-    echo "UPX: not found -- -upx requires upx to be installed"
-  fi
-fi
-
 # Check for nfpm (needed for -deb / -rpm packaging)
 NFPM_AVAILABLE=false
 if command -v nfpm &>/dev/null; then
@@ -332,18 +319,6 @@ build_one() {
     export GOOS="${goos}" GOARCH="${goarch}" CGO_ENABLED="0"
     go build -ldflags "${LDFLAGS}" -trimpath -o "${output}" ./
   ); then
-    # UPX compress if available
-    if $UPX_AVAILABLE && [ -f "${output}" ]; then
-      local orig_size
-      orig_size=$(stat -f%z "${output}" 2>/dev/null || stat -c%s "${output}" 2>/dev/null || echo 0)
-      if upx --best --lzma -q "${output}" 2>/dev/null; then
-        local new_size
-        new_size=$(stat -f%z "${output}" 2>/dev/null || stat -c%s "${output}" 2>/dev/null || echo 0)
-        echo "    -> UPX compressed: ${new_size} bytes (was ${orig_size})"
-      else
-        echo "    -> UPX skipped for ${output}"
-      fi
-    fi
     return 0
   else
     echo "    FAILED: ${output}"

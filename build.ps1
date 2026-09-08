@@ -18,7 +18,6 @@ param(
     [switch]$clean,
     [switch]$deb,
     [switch]$rpm,
-    [switch]$upx,
     [switch]$teste2e,
     [switch]$testsmoke
 )
@@ -83,18 +82,6 @@ if ($NfpmPath) {
             Write-Host "         Install manually: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest" -ForegroundColor Yellow
             exit 1
         }
-    }
-}
-
-# UPX (only active when -upx flag is passed)
-$UPXAvailable = $false
-if ($upx.IsPresent) {
-    $UPXPath = Get-Command upx -ErrorAction SilentlyContinue
-    if ($UPXPath) {
-        $UPXAvailable = $true
-        Write-Host "UPX:     found ($($UPXPath.Source))" -ForegroundColor Green
-    } else {
-        Write-Host "UPX:     not found -- -upx requires upx to be installed" -ForegroundColor Yellow
     }
 }
 
@@ -323,18 +310,7 @@ function Build-Target($p) {
     }
 
     $origSize = (Get-Item $output).Length
-    if ($UPXAvailable) {
-        upx --best --lzma -q $output 2>$null
-        if ($LASTEXITCODE -eq 0) {
-            $newSize = (Get-Item $output).Length
-            $ratio = [math]::Round(($newSize / $origSize) * 100, 1)
-            Write-Host "    -> $([math]::Round($newSize/1MB, 2)) MB (UPX: $ratio%)" -ForegroundColor Cyan
-        } else {
-            Write-Host "    -> $([math]::Round($origSize/1MB, 2)) MB (UPX skipped)" -ForegroundColor Yellow
-        }
-    } else {
-        Write-Host "    -> $([math]::Round($origSize/1MB, 2)) MB" -ForegroundColor White
-    }
+    Write-Host "    -> $([math]::Round($origSize/1MB, 2)) MB" -ForegroundColor White
     return $true
 }
 

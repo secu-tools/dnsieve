@@ -27,7 +27,6 @@ All three scripts accept the same flags. Run the one for your OS:
 | `-windows` / `-linux` / `-darwin` | Select platform(s); combine freely |
 | `-amd64` / `-arm64` | Select architecture(s); combine freely |
 | `-all` | Build every platform/arch combination |
-| `-upx` | Enable UPX binary compression (requires `upx` in `PATH`) |
 | `-deb` / `-rpm` | Package linux builds as .deb/.rpm (combine with `-linux`) |
 | `-test` | Run unit + integration tests + fuzz seed corpus |
 | `-testall` | Run the full suite: smoke, unit, integration, fuzz, e2e |
