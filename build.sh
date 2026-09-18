@@ -27,12 +27,21 @@ else
   BUILD_NUMBER=0
   if [ -f "${BUILD_NUMBER_FILE}" ]; then
     BUILD_NUMBER=$(head -1 "${BUILD_NUMBER_FILE}" 2>/dev/null | tr -cd '0-9')
-    [ -z "${BUILD_NUMBER}" ] && BUILD_NUMBER=0
   fi
 fi
-if ! $SKIP_BUILD_NUMBER_BUMP; then
+# Decimal whatever the spelling. "08" would be read as octal by the arithmetic
+# below and fail, and "007" would name the binary differently from build.ps1,
+# which reads the same value as 7. Anything that is not digits counts as 0.
+BUILD_NUMBER=$(printf '%s' "${BUILD_NUMBER}" | tr -cd '0-9')
+BUILD_NUMBER=$((10#${BUILD_NUMBER:-0}))
+# take_build_number is called only once a build is actually going to happen:
+# this build takes the number the file holds and leaves the next one behind.
+# It is NOT called for -test, -clean and the other actions, because a run that
+# produces no binary must not consume a version.
+take_build_number() {
+  $SKIP_BUILD_NUMBER_BUMP && return 0
   printf '%s\n' "$((BUILD_NUMBER + 1))" > "${BUILD_NUMBER_FILE}"
-fi
+}
 
 FULL_VERSION="${VERSION}.${BUILD_NUMBER}"
 MODULE="github.com/secu-tools/dnsieve/internal/app"
@@ -51,112 +60,197 @@ BUILD_LINUX=false
 BUILD_DARWIN=false
 INCLUDE_AMD64=false
 INCLUDE_ARM64=false
+BUILD_NATIVE=false
 RUN_TEST=false
 RUN_TESTALL=false
 RUN_COVERAGE=false
 RUN_CLEAN=false
 BUILD_DEB=false
 BUILD_RPM=false
+RUN_INTEGRATION=false
 RUN_E2E=false
 RUN_SMOKE=false
+RUN_SCRIPTS=false
+RUN_PROVIDERS=false
+RUN_RFC=false
 HAS_PLATFORM=false
 HAS_ARCH=false
 
+usage() {
+  cat <<'USAGE'
+Usage: build.sh [targets] [actions]
+
+Targets:
+  -windows -linux -darwin    select platform(s)
+  -amd64 -arm64              select architecture(s)
+  -all                       every platform and architecture
+  -native                    this host's platform and architecture only
+
+Actions:
+  -test          unit tests + fuzz seed corpus
+  -integration   integration tests
+  -teste2e       end-to-end tests
+  -testsmoke     smoke tests
+  -testscripts   the build scripts, against a copy of the tree
+  -testproviders live upstream provider tests (needs network)
+  -testrfc       RFC compliance tests
+  -testall       every suite above, in order
+  -coverage      unit tests with an HTML coverage report
+  -clean         remove build artifacts
+  -deb -rpm      package linux builds (combine with -linux or -all)
+USAGE
+}
+
 for arg in "$@"; do
   case "$arg" in
-    -windows)      BUILD_WINDOWS=true; HAS_PLATFORM=true ;;
-    -linux)        BUILD_LINUX=true; HAS_PLATFORM=true ;;
-    -darwin)       BUILD_DARWIN=true; HAS_PLATFORM=true ;;
-    -amd64)        INCLUDE_AMD64=true; HAS_ARCH=true ;;
-    -arm64)        INCLUDE_ARM64=true; HAS_ARCH=true ;;
-    -all)          BUILD_WINDOWS=true; BUILD_LINUX=true; BUILD_DARWIN=true; INCLUDE_AMD64=true; INCLUDE_ARM64=true; HAS_PLATFORM=true; HAS_ARCH=true ;;
-    -test)         RUN_TEST=true ;;
-    -testall)      RUN_TESTALL=true ;;
-    -coverage)     RUN_COVERAGE=true ;;
-    -clean)        RUN_CLEAN=true ;;
-    -deb)          BUILD_DEB=true ;;
-    -rpm)          BUILD_RPM=true ;;
-    -teste2e)      RUN_E2E=true ;;
-    -testsmoke)    RUN_SMOKE=true ;;
-    *)             echo "Unknown argument: $arg"; echo "Usage: $0 [-windows] [-linux] [-darwin] [-amd64] [-arm64] [-all] [-test] [-testall] [-coverage] [-clean] [-deb] [-rpm] [-teste2e] [-testsmoke]"; exit 1 ;;
+    -windows)       BUILD_WINDOWS=true; HAS_PLATFORM=true ;;
+    -linux)         BUILD_LINUX=true; HAS_PLATFORM=true ;;
+    -darwin)        BUILD_DARWIN=true; HAS_PLATFORM=true ;;
+    -amd64)         INCLUDE_AMD64=true; HAS_ARCH=true ;;
+    -arm64)         INCLUDE_ARM64=true; HAS_ARCH=true ;;
+    -all)           BUILD_WINDOWS=true; BUILD_LINUX=true; BUILD_DARWIN=true; INCLUDE_AMD64=true; INCLUDE_ARM64=true; HAS_PLATFORM=true; HAS_ARCH=true ;;
+    -native)        BUILD_NATIVE=true; HAS_PLATFORM=true; HAS_ARCH=true ;;
+    -test)          RUN_TEST=true ;;
+    -testall)       RUN_TESTALL=true ;;
+    -integration)   RUN_INTEGRATION=true ;;
+    -teste2e)       RUN_E2E=true ;;
+    -testsmoke)     RUN_SMOKE=true ;;
+    -testscripts)   RUN_SCRIPTS=true ;;
+    -testproviders) RUN_PROVIDERS=true ;;
+    -testrfc)       RUN_RFC=true ;;
+    -coverage)      RUN_COVERAGE=true ;;
+    -clean)         RUN_CLEAN=true ;;
+    -deb)           BUILD_DEB=true ;;
+    -rpm)           BUILD_RPM=true ;;
+    *)              echo "Unknown argument: $arg"; echo ""; usage; exit 1 ;;
   esac
 done
 
+# -- Test helpers -----------------------------------------------------
+#
+# Suites are run under a temp root of our own so a crashed test cannot leave
+# files in the system temp directory. Call the enter/exit helpers directly --
+# NOT with $(...) -- so the exports reach this shell.
+_DNS_SAVED_TMPDIR=""
+dns_test_tmp_enter() {
+  _DNS_SAVED_TMPDIR="${TMPDIR:-/tmp}"
+  # Strip a trailing slash: macOS sets TMPDIR with one, and appending would
+  # produce a double slash that Go returns verbatim from os.TempDir().
+  _DNS_SAVED_TMPDIR="${_DNS_SAVED_TMPDIR%/}"
+  local dns_tmp="${_DNS_SAVED_TMPDIR}/dnsieve"
+  mkdir -p "${dns_tmp}"
+  export TMPDIR="${dns_tmp}"
+  export TMP="${dns_tmp}"
+  export TEMP="${dns_tmp}"
+}
+
+dns_test_tmp_exit() {
+  local dns_tmp="${_DNS_SAVED_TMPDIR}/dnsieve"
+  export TMPDIR="${_DNS_SAVED_TMPDIR}"
+  unset TMP TEMP
+  rm -rf "${dns_tmp}" 2>/dev/null || true
+}
+
+# run_suite <label> <command...> -- run one suite, and end the script if it
+# fails. The temp root must already be entered.
+run_suite() {
+  local label="$1"; shift
+  echo ""
+  echo "${label}..."
+  if ! "$@"; then
+    dns_test_tmp_exit
+    echo "${label} failed"
+    exit 1
+  fi
+}
+
 if $RUN_TEST; then
-  echo "Running unit + integration tests + fuzz seed corpus..."
-  echo ""
-
-  DNS_TMP="${TMPDIR:-/tmp}/dnsieve"
-  mkdir -p "${DNS_TMP}"
-  ORIG_TMPDIR="${TMPDIR:-}"
-  export TMPDIR="${DNS_TMP}"
-  export TMP="${DNS_TMP}"
-  export TEMP="${DNS_TMP}"
-
-  cleanup_test_tmp() {
-    export TMPDIR="${ORIG_TMPDIR}"
-    unset TMP TEMP
-    rm -rf "${DNS_TMP}"
-  }
-  trap cleanup_test_tmp EXIT
-
-  echo "[1/3] Unit tests..."
-  go test -v -count=1 ./... || { echo "Unit tests failed"; exit 1; }
-
-  echo ""
-  echo "[2/3] Integration tests..."
-  go test -v -tags integration -count=1 -timeout 120s ./tests/integration/ || { echo "Integration tests failed"; exit 1; }
-
-  echo ""
-  echo "[3/3] Fuzz seed corpus..."
-  go test -v -count=1 -run '^Fuzz' ./internal/... || { echo "Fuzz seed tests failed"; exit 1; }
-
-  cleanup_test_tmp
-  trap - EXIT
+  echo "Running unit tests + fuzz seed corpus..."
+  dns_test_tmp_enter
+  run_suite "[1/2] Unit tests" go test -count=1 ./...
+  run_suite "[2/2] Fuzz seed corpus" go test -count=1 -run '^Fuzz' ./internal/...
+  dns_test_tmp_exit
   echo ""
   echo "All tests passed."
   exit 0
 fi
 
+if $RUN_INTEGRATION; then
+  echo "Running integration tests..."
+  dns_test_tmp_enter
+  run_suite "Integration tests" go test -tags integration -count=1 -timeout 120s ./tests/integration/
+  dns_test_tmp_exit
+  echo ""
+  echo "Integration tests passed."
+  exit 0
+fi
+
+if $RUN_SMOKE; then
+  echo "Running smoke tests..."
+  dns_test_tmp_enter
+  run_suite "Smoke tests" go test -buildvcs=false -tags smoke -count=1 -timeout 300s ./tests/smoke/
+  dns_test_tmp_exit
+  echo ""
+  echo "Smoke tests passed."
+  exit 0
+fi
+
+if $RUN_E2E; then
+  echo "Running e2e tests..."
+  dns_test_tmp_enter
+  run_suite "E2E tests" go test -tags e2e -count=1 -timeout 600s ./tests/e2e/
+  dns_test_tmp_exit
+  echo ""
+  echo "E2E tests passed."
+  exit 0
+fi
+
+if $RUN_PROVIDERS; then
+  echo "Running upstream provider tests (needs network)..."
+  dns_test_tmp_enter
+  run_suite "Provider tests" go test -tags providers -count=1 -timeout 600s ./tests/providers/
+  dns_test_tmp_exit
+  echo ""
+  echo "Provider tests passed."
+  exit 0
+fi
+
+if $RUN_RFC; then
+  echo "Running RFC compliance tests..."
+  dns_test_tmp_enter
+  run_suite "RFC tests" go test -tags rfc -count=1 -timeout 600s ./tests/rfc/
+  dns_test_tmp_exit
+  echo ""
+  echo "RFC tests passed."
+  exit 0
+fi
+
+if $RUN_SCRIPTS; then
+  echo "Running build script tests..."
+  # No temp redirection here: the suite controls TMPDIR itself so it can check
+  # that the generated nfpm config does not outlive a run.
+  go test -tags scripts -count=1 -timeout 900s ./tests/scripts/ || { echo "Build script tests failed"; exit 1; }
+  echo "Build script tests passed."
+  exit 0
+fi
+
 if $RUN_TESTALL; then
-  echo "Running full test suite: smoke -> unit -> integration -> fuzz -> e2e..."
+  echo "Running full suite: unit -> fuzz -> integration -> smoke -> e2e -> build scripts..."
+  dns_test_tmp_enter
+  run_suite "[1/6] Unit tests" go test -count=1 ./...
+  run_suite "[2/6] Fuzz seed corpus" go test -count=1 -run '^Fuzz' ./internal/...
+  run_suite "[3/6] Integration tests" go test -tags integration -count=1 -timeout 120s ./tests/integration/
+  run_suite "[4/6] Smoke tests" go test -buildvcs=false -tags smoke -count=1 -timeout 300s ./tests/smoke/
+  run_suite "[5/6] E2E tests" go test -tags e2e -count=1 -timeout 600s ./tests/e2e/
+  dns_test_tmp_exit
+  # Not under the temp root, and last because it is by far the slowest.
+  #
+  # -testproviders and -testrfc are left out on purpose: both query live
+  # upstream resolvers over the network, so they fail wherever outbound DNS is
+  # filtered. -testall gates the release, and must not depend on that.
   echo ""
-
-  DNS_TMP="${TMPDIR:-/tmp}/dnsieve"
-  mkdir -p "${DNS_TMP}"
-  ORIG_TMPDIR="${TMPDIR:-}"
-  export TMPDIR="${DNS_TMP}"
-  export TMP="${DNS_TMP}"
-  export TEMP="${DNS_TMP}"
-
-  cleanup_test_tmp() {
-    export TMPDIR="${ORIG_TMPDIR}"
-    unset TMP TEMP
-    rm -rf "${DNS_TMP}"
-  }
-  trap cleanup_test_tmp EXIT
-
-  echo "[1/5] Smoke tests..."
-  go test -v -buildvcs=false -tags smoke -count=1 -timeout 300s ./tests/smoke/ || { echo "Smoke tests failed"; exit 1; }
-
-  echo ""
-  echo "[2/5] Unit tests..."
-  go test -v -count=1 ./... || { echo "Unit tests failed"; exit 1; }
-
-  echo ""
-  echo "[3/5] Integration tests..."
-  go test -v -tags integration -count=1 -timeout 120s ./tests/integration/ || { echo "Integration tests failed"; exit 1; }
-
-  echo ""
-  echo "[4/5] Fuzz seed corpus..."
-  go test -v -count=1 -run '^Fuzz' ./internal/... || { echo "Fuzz seed tests failed"; exit 1; }
-
-  echo ""
-  echo "[5/5] E2E tests..."
-  go test -v -tags e2e -count=1 -timeout 600s ./tests/e2e/ || { echo "E2E tests failed"; exit 1; }
-
-  cleanup_test_tmp
-  trap - EXIT
+  echo "[6/6] Build script tests..."
+  go test -tags scripts -count=1 -timeout 900s ./tests/scripts/ || { echo "Build script tests failed"; exit 1; }
   echo ""
   echo "Full test suite passed."
   exit 0
@@ -164,24 +258,9 @@ fi
 
 if $RUN_COVERAGE; then
   echo "Running tests with coverage..."
-
-  DNS_TMP="${TMPDIR:-/tmp}/dnsieve"
-  mkdir -p "${DNS_TMP}"
-  ORIG_TMPDIR="${TMPDIR:-}"
-  export TMPDIR="${DNS_TMP}"
-  export TMP="${DNS_TMP}"
-  export TEMP="${DNS_TMP}"
-
-  cleanup_cov_tmp() {
-    export TMPDIR="${ORIG_TMPDIR}"
-    unset TMP TEMP
-    rm -rf "${DNS_TMP}"
-  }
-  trap cleanup_cov_tmp EXIT
-
-  go test -v ./... -coverprofile=coverage.out || { cleanup_cov_tmp; trap - EXIT; echo "Coverage tests failed"; exit 1; }
-  cleanup_cov_tmp
-  trap - EXIT
+  dns_test_tmp_enter
+  run_suite "Coverage" go test -count=1 ./... -coverprofile=coverage.out
+  dns_test_tmp_exit
   go tool cover -html=coverage.out -o coverage.html
   echo "Coverage report: coverage.html"
   exit 0
@@ -196,52 +275,21 @@ if $RUN_CLEAN; then
   exit 0
 fi
 
-if $RUN_SMOKE; then
-  echo "Running smoke tests..."
-
-  DNS_TMP="${TMPDIR:-/tmp}/dnsieve"
-  mkdir -p "${DNS_TMP}"
-  ORIG_TMPDIR="${TMPDIR:-}"
-  export TMPDIR="${DNS_TMP}"
-  export TMP="${DNS_TMP}"
-  export TEMP="${DNS_TMP}"
-
-  cleanup_smoke_tmp() {
-    export TMPDIR="${ORIG_TMPDIR}"
-    unset TMP TEMP
-    rm -rf "${DNS_TMP}"
-  }
-  trap cleanup_smoke_tmp EXIT
-
-  go test -v -buildvcs=false -tags smoke -count=1 -timeout 300s ./tests/smoke/ || { cleanup_smoke_tmp; trap - EXIT; echo "Smoke tests failed"; exit 1; }
-  cleanup_smoke_tmp
-  trap - EXIT
-  echo "Smoke tests passed."
-  exit 0
-fi
-
-if $RUN_E2E; then
-  echo "Running e2e tests..."
-
-  DNS_TMP="${TMPDIR:-/tmp}/dnsieve"
-  mkdir -p "${DNS_TMP}"
-  ORIG_TMPDIR="${TMPDIR:-}"
-  export TMPDIR="${DNS_TMP}"
-  export TMP="${DNS_TMP}"
-  export TEMP="${DNS_TMP}"
-
-  cleanup_e2e_tmp() {
-    export TMPDIR="${ORIG_TMPDIR}"
-    unset TMP TEMP
-    rm -rf "${DNS_TMP}"
-  }
-  trap cleanup_e2e_tmp EXIT
-
-  go test -v -tags e2e -count=1 -timeout 600s ./tests/e2e/ || { cleanup_e2e_tmp; trap - EXIT; echo "E2E tests failed"; exit 1; }
-  cleanup_e2e_tmp
-  trap - EXIT
-  echo "E2E tests passed."
-  exit 0
+# -native: this host only, whatever it is.
+if $BUILD_NATIVE; then
+  HOST_GOOS=$(go env GOOS)
+  HOST_GOARCH=$(go env GOARCH)
+  case "${HOST_GOOS}" in
+    windows) BUILD_WINDOWS=true ;;
+    linux)   BUILD_LINUX=true ;;
+    darwin)  BUILD_DARWIN=true ;;
+    *)       echo "Unsupported host platform: ${HOST_GOOS}"; exit 1 ;;
+  esac
+  case "${HOST_GOARCH}" in
+    amd64) INCLUDE_AMD64=true ;;
+    arm64) INCLUDE_ARM64=true ;;
+    *)     echo "Unsupported host architecture: ${HOST_GOARCH}"; exit 1 ;;
+  esac
 fi
 
 # Default: build linux + windows amd64
@@ -250,7 +298,9 @@ if ! $HAS_PLATFORM; then
   BUILD_WINDOWS=true
 fi
 
-if $HAS_PLATFORM && ! $HAS_ARCH; then
+if $BUILD_NATIVE; then
+  : # already resolved above; do not widen the selection
+elif $HAS_PLATFORM && ! $HAS_ARCH; then
   INCLUDE_AMD64=true
   INCLUDE_ARM64=true
 elif $HAS_ARCH && ! $HAS_PLATFORM; then
@@ -260,6 +310,10 @@ elif $HAS_ARCH && ! $HAS_PLATFORM; then
 elif ! $HAS_PLATFORM && ! $HAS_ARCH; then
   INCLUDE_AMD64=true
 fi
+
+# A build is definitely happening now, so take the build number and leave the
+# next one in the file.
+take_build_number
 
 # Wipe build directory
 rm -rf "${BUILD_DIR}"
@@ -284,24 +338,46 @@ fi
 
 echo "Building ${#TARGETS[@]} target(s)..."
 
+# find_nfpm prints the nfpm executable: the one on PATH, or the one go install
+# leaves in GOBIN (GOPATH/bin by default), which is not always on PATH.
+find_nfpm() {
+  if command -v nfpm 2>/dev/null; then
+    return 0
+  fi
+  local gobin cand
+  gobin=$(go env GOBIN 2>/dev/null)
+  [ -z "$gobin" ] && gobin="$(go env GOPATH 2>/dev/null)/bin"
+  for cand in "$gobin/nfpm" "$gobin/nfpm.exe"; do
+    if [ -x "$cand" ]; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
 # Check for nfpm (needed for -deb / -rpm packaging)
 NFPM_AVAILABLE=false
-if command -v nfpm &>/dev/null; then
+NFPM_BIN=""
+if NFPM_BIN=$(find_nfpm); then
   NFPM_AVAILABLE=true
-  echo "nfpm: found ($(command -v nfpm))"
-else
-  if $BUILD_DEB || $BUILD_RPM; then
-    echo "nfpm: not found -- auto-installing..."
-    go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest 2>/dev/null
-    if command -v nfpm &>/dev/null; then
-      NFPM_AVAILABLE=true
-      echo "nfpm: installed ($(command -v nfpm))"
-    else
-      echo "ERROR: nfpm auto-install failed"
-      echo "  Install manually: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest"
-      exit 1
-    fi
+  echo "nfpm: found (${NFPM_BIN})"
+elif $BUILD_DEB || $BUILD_RPM; then
+  echo "nfpm: not found -- auto-installing..."
+  # The install's own output is kept: when it fails, the reason has to be on
+  # the screen, and under set -e a silenced failure would end the script with
+  # nothing to explain it.
+  if ! go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest; then
+    echo "ERROR: nfpm auto-install failed"
+    echo "  Install manually: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest"
+    exit 1
   fi
+  if ! NFPM_BIN=$(find_nfpm); then
+    echo "ERROR: nfpm was installed but cannot be found in GOBIN or on PATH"
+    exit 1
+  fi
+  NFPM_AVAILABLE=true
+  echo "nfpm: installed (${NFPM_BIN})"
 fi
 echo ""
 
@@ -317,7 +393,7 @@ build_one() {
 
   if (
     export GOOS="${goos}" GOARCH="${goarch}" CGO_ENABLED="0"
-    go build -ldflags "${LDFLAGS}" -trimpath -o "${output}" ./
+    go build -buildvcs=false -trimpath -ldflags "${LDFLAGS}" -o "${output}" ./
   ); then
     return 0
   else
@@ -358,9 +434,11 @@ package_nfpm() {
   base_name=$(basename "$binary_path")
   local pkg_file="${out_dir}/${base_name}.${format}"
 
-  # Generate nfpm config
+  # Generate nfpm config. The X's must end the template: BSD mktemp, as on
+  # macOS, takes anything after them literally and would reuse one fixed name
+  # for every run.
   local tmp_yaml
-  tmp_yaml=$(mktemp /tmp/nfpm_XXXXXX.yaml)
+  tmp_yaml=$(mktemp "${TMPDIR:-/tmp}/nfpm_XXXXXX") || return 1
   cat > "$tmp_yaml" <<NFPMEOF
 name: dnsieve
 arch: ${pkg_arch}
@@ -377,14 +455,15 @@ contents:
 NFPMEOF
 
   echo "  Packaging ${pkg_file}..."
-  if nfpm pkg --config "$tmp_yaml" --packager "$format" --target "$pkg_file"; then
-    local size
-    size=$(stat -f%z "$pkg_file" 2>/dev/null || stat -c%s "$pkg_file" 2>/dev/null || echo 0)
-    echo "    -> ${size} bytes"
-  else
+  if ! "$NFPM_BIN" pkg --config "$tmp_yaml" --packager "$format" --target "$pkg_file"; then
+    rm -f "$tmp_yaml"
     echo "    FAILED: ${pkg_file}"
+    return 1
   fi
   rm -f "$tmp_yaml"
+  local size
+  size=$(stat -f%z "$pkg_file" 2>/dev/null || stat -c%s "$pkg_file" 2>/dev/null || echo 0)
+  echo "    -> ${size} bytes"
 }
 
 if $NFPM_AVAILABLE && ($BUILD_DEB || $BUILD_RPM); then
@@ -402,11 +481,14 @@ if $NFPM_AVAILABLE && ($BUILD_DEB || $BUILD_RPM); then
     esac
     [ -z "$arch" ] && continue
 
+    # A package that failed to build ends the run, as a failed compile does:
+    # the release ships whatever is in build/linux, and "Build complete" must
+    # not be printed over a missing file.
     if $BUILD_DEB; then
-      package_nfpm "$bin" "$arch" "deb"
+      package_nfpm "$bin" "$arch" "deb" || exit 1
     fi
     if $BUILD_RPM; then
-      package_nfpm "$bin" "$arch" "rpm"
+      package_nfpm "$bin" "$arch" "rpm" || exit 1
     fi
   done
 fi

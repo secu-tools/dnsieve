@@ -136,8 +136,8 @@ macOS (launchd).
 # Windows
 .\build.ps1
 
-# Or use Make
-make build
+# Just this machine's binary
+./build.sh -native
 ```
 
 See [docs/compilation.md](docs/compilation.md) for full build instructions

@@ -75,3 +75,76 @@ jobs:
         with:
           name: dnsieve-${{ matrix.goos }}-${{ matrix.goarch }}
           path: build/dnsieve_*
+
+  # ---------------------------------------------------------------
+  # Build script verification -- Linux (ubuntu-latest)
+  # The matrix above builds with go directly, but release.yml ships
+  # what build.sh and build.ps1 produce, so the scripts are exercised
+  # the way the binary is: by running them.
+  # ---------------------------------------------------------------
+  build-scripts-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install nfpm
+        run: |
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest
+          echo "nfpm version: $(nfpm --version)"
+
+      - name: Build every target and package linux as deb and rpm
+        # One pass: the script starts by clearing build/, so a second call
+        # would discard what the first produced.
+        run: chmod +x build.sh && ./build.sh -all -deb -rpm
+
+      - name: Build script tests
+        run: go test -tags scripts -count=1 -timeout 900s ./tests/scripts/
+
+  # ---------------------------------------------------------------
+  # Build script verification -- Windows (windows-latest)
+  # ---------------------------------------------------------------
+  build-scripts-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install nfpm
+        run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest
+
+      - name: Build every target and package linux as deb and rpm
+        shell: pwsh
+        run: .\build.ps1 -all -deb -rpm
+
+      - name: Build script tests
+        run: go test -tags scripts -count=1 -timeout 900s ./tests/scripts/
+
+  # ---------------------------------------------------------------
+  # Build script verification -- macOS (macos-latest)
+  # ---------------------------------------------------------------
+  build-scripts-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install nfpm
+        run: |
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest
+          echo "nfpm version: $(nfpm --version)"
+
+      - name: Build every target and package linux as deb and rpm
+        run: chmod +x build.sh && ./build.sh -all -deb -rpm
+
+      - name: Build script tests
+        run: go test -tags scripts -count=1 -timeout 900s ./tests/scripts/

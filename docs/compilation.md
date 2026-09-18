@@ -27,29 +27,33 @@ All three scripts accept the same flags. Run the one for your OS:
 | `-windows` / `-linux` / `-darwin` | Select platform(s); combine freely |
 | `-amd64` / `-arm64` | Select architecture(s); combine freely |
 | `-all` | Build every platform/arch combination |
+| `-native` | Build this host's platform/arch only |
 | `-deb` / `-rpm` | Package linux builds as .deb/.rpm (combine with `-linux`) |
-| `-test` | Run unit + integration tests + fuzz seed corpus |
-| `-testall` | Run the full suite: smoke, unit, integration, fuzz, e2e |
+| `-test` | Run unit tests + fuzz seed corpus |
+| `-integration` | Run integration tests |
 | `-testsmoke` | Run smoke tests (builds a binary; needs network) |
 | `-teste2e` | Run end-to-end tests (needs network) |
-| `-coverage` | Run tests with a coverage report |
+| `-testscripts` | Run the build scripts against a copy of the tree (slow) |
+| `-testproviders` | Run live upstream provider tests (needs network) |
+| `-testrfc` | Run RFC compliance tests |
+| `-testall` | Run every suite above in order, except `-testproviders` and `-testrfc` |
+| `-coverage` | Run unit tests with an HTML coverage report |
 | `-clean` | Remove build artifacts |
 
 Example: `./build.sh -linux -arm64 -deb` builds linux/arm64 and packages it as `.deb`.
 
+For a quick local build, `./build.sh -native` produces just this machine's
+binary under `build/<os>/`.
+
 > [!NOTE]
 > With no flags, all three scripts build windows/amd64 + linux/amd64. Darwin
-> is always opt-in (`-darwin` or `-all`). All builds use `CGO_ENABLED=0`
-> (pure Go).
+> is always opt-in (`-darwin`, `-native` on a Mac, or `-all`). All builds use
+> `CGO_ENABLED=0` (pure Go).
 
-**Makefile** (Linux/macOS convenience wrapper; not flag-based):
-
-```bash
-make build          # Native build
-make cross          # All platforms (delegates to build.sh)
-make test           # Run unit tests
-make coverage       # Tests with coverage report
-```
+`-testproviders` and `-testrfc` are excluded from `-testall` because both query
+live upstream resolvers (1.1.1.1, 9.9.9.9 and friends) over UDP and TCP. They
+fail wherever outbound DNS is filtered, and `-testall` gates the release, so it
+must not depend on that. Run them by hand on an unrestricted network.
 
 ## Version Embedding
 
