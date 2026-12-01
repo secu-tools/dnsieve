@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"codeberg.org/miekg/dns"
+
+	"github.com/secu-tools/dnsieve/internal/testutil"
 )
 
 // Stable labels used for the two service smoke instances.  Short, lowercase,
@@ -195,7 +197,7 @@ func TestSmoke_ServiceInstall_DefaultConfig(t *testing.T) {
 	}
 
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
-	if !waitForPort(t, "tcp", addr, 30*time.Second) {
+	if !testutil.WaitForPort("tcp", addr, 30*time.Second) {
 		logJournalctl(t, serviceLabel1)
 		t.Fatalf("service %s did not start on %s within 30s", svcName(serviceLabel1), addr)
 	}
@@ -248,7 +250,7 @@ func TestSmoke_ServiceInstall_CustomLabelAndConfig(t *testing.T) {
 	}
 
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
-	if !waitForPort(t, "tcp", addr, 30*time.Second) {
+	if !testutil.WaitForPort("tcp", addr, 30*time.Second) {
 		logJournalctl(t, serviceLabel2)
 		t.Fatalf("service %s did not start on %s within 30s", svcName(serviceLabel2), addr)
 	}

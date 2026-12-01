@@ -63,7 +63,9 @@ var providers = []provider{
 
 	// DoT providers
 	{"Quad9-DoT", "dot", "dns.quad9.net:853"},
-	{"Cloudflare-Security-DoT", "dot", "1.1.1.2:853"},
+	// 1.1.1.2's certificate names security.cloudflare-dns.com, not the IP,
+	// so the hostname is what verifies (and is what the IP serves).
+	{"Cloudflare-Security-DoT", "dot", "security.cloudflare-dns.com:853"},
 	{"AdGuard-Default-DoT", "dot", "dns.adguard-dns.com:853"},
 	{"ControlD-Malware-DoT", "dot", "p2.freedns.controld.com:853"},
 

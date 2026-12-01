@@ -13,13 +13,16 @@ import (
 	"time"
 
 	"codeberg.org/miekg/dns"
-	"golang.org/x/net/idna"
 
 	"github.com/secu-tools/dnsieve/internal/config"
 	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 	"github.com/secu-tools/dnsieve/internal/edns"
 	"github.com/secu-tools/dnsieve/internal/logging"
 )
+
+// errQuestionMismatch reports an upstream reply whose question section does
+// not match the query it was sent for.
+var errQuestionMismatch = errors.New("response question does not match the query")
 
 // Result holds the outcome of a single upstream query.
 type Result struct {
@@ -124,7 +127,7 @@ func (r *Resolver) SlowThreshold() time.Duration {
 // On conversion failure the name is returned with only the trailing dot stripped.
 func normalizeDomain(name string) string {
 	name = strings.TrimSuffix(name, ".")
-	if ascii, err := idna.Lookup.ToASCII(name); err == nil {
+	if ascii, ok := dnsmsg.LookupASCII(name); ok {
 		return ascii
 	}
 	return name
@@ -169,7 +172,9 @@ func newClient(srv config.UpstreamServer, verifyCert bool, bootstrapIPs []string
 
 // FanOutResult holds the aggregated result of querying all upstreams.
 type FanOutResult struct {
-	// BestResponse is the response to send to the client.
+	// BestResponse is the response to send to the client. It is nil when no
+	// upstream returned a usable answer; the caller then builds a SERVFAIL
+	// from the client's own query.
 	BestResponse *dns.Msg
 	// Blocked is true if any upstream signalled a block.
 	Blocked bool
@@ -193,7 +198,9 @@ type FanOutResult struct {
 // timing/errors, and writes the Result into results[idx] under mu.
 // A signal is sent on blockDetected if the response is a block.
 func (r *Resolver) resolveUpstream(ctx context.Context, idx int, c Client, query *dns.Msg, qname string, results []*Result, mu *sync.Mutex, blockDetected chan<- struct{}) {
-	r.logger.Debugf("Upstream[%d] query %s -> %s", idx, qname, c)
+	if r.logger.DebugEnabled() {
+		r.logger.Debugf("Upstream[%d] query %s -> %s", idx, qname, c)
+	}
 
 	// RFC 6891: rebuild OPT record from scratch for upstream
 	isTCP := isClientTCP(c)
@@ -205,6 +212,11 @@ func (r *Resolver) resolveUpstream(ctx context.Context, idx int, c Client, query
 	start := time.Now()
 	resp, err := c.Query(ctx, upstreamQuery)
 	elapsed := time.Since(start)
+	if err == nil && !dnsmsg.MatchesQuestion(upstreamQuery, resp) {
+		// RFC 5452 s9.1: a reply for another question is never an answer to
+		// this one, and would be cached under this query's key.
+		resp, err = nil, errQuestionMismatch
+	}
 
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
@@ -230,8 +242,10 @@ func (r *Resolver) resolveUpstream(ctx context.Context, idx int, c Client, query
 		inspect = dnsmsg.InspectResult{ServFail: true}
 	}
 
-	r.logger.Debugf("Upstream[%d] %s: blocked=%v servfail=%v rcode=%d err=%v",
-		idx, c, inspect.Blocked, inspect.ServFail, inspect.Rcode, err)
+	if r.logger.DebugEnabled() {
+		r.logger.Debugf("Upstream[%d] %s: blocked=%v servfail=%v rcode=%d err=%v",
+			idx, c, inspect.Blocked, inspect.ServFail, inspect.Rcode, err)
+	}
 
 	res := &Result{
 		Index:      idx,
@@ -413,7 +427,6 @@ func (r *Resolver) selectResult(results []*Result) *FanOutResult {
 
 	out.BestResponse = pickBestResponse(results)
 	if out.BestResponse == nil {
-		out.BestResponse = makeServFail(results)
 		return out
 	}
 
@@ -437,26 +450,4 @@ func (r *Resolver) hasNXDomainDisagreement(results []*Result) bool {
 		}
 	}
 	return hasNX && hasNonNX
-}
-
-// makeServFail creates a SERVFAIL response when all upstreams fail.
-func makeServFail(results []*Result) *dns.Msg {
-	// Try to find a response to use for the header (Question/ID).
-	for _, res := range results {
-		if res != nil && res.Msg != nil {
-			resp := new(dns.Msg)
-			resp.ID = res.Msg.ID
-			resp.Question = res.Msg.Question
-			resp.Response = true
-			resp.RecursionAvailable = res.Msg.RecursionAvailable
-			resp.RecursionDesired = res.Msg.RecursionDesired
-			resp.Rcode = dns.RcodeServerFailure
-			return resp
-		}
-	}
-	// No template available -- return minimal SERVFAIL
-	msg := new(dns.Msg)
-	msg.Response = true
-	msg.Rcode = dns.RcodeServerFailure
-	return msg
 }

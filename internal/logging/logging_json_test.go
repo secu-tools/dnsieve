@@ -375,74 +375,7 @@ func TestJSONLogger_CacheHitEvent(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// InfofText / WarnfText suppression behaviour
-// ---------------------------------------------------------------------------
-
-func TestTextOnly_JSONMode(t *testing.T) {
-	var buf bytes.Buffer
-	l := jsonLogger(&buf)
-
-	l.InfofText("blocked domain %s", "evil.example")
-	l.WarnfText("slow upstream took %dms", 1200)
-
-	if buf.Len() > 0 {
-		t.Errorf("InfofText/WarnfText must produce no output in JSON-only mode, got:\n%s", buf.String())
-	}
-}
-
-func TestTextOnly_TextMode(t *testing.T) {
-	var buf bytes.Buffer
-	l := textLogger(&buf)
-
-	l.InfofText("blocked domain %s", "evil.example")
-	l.WarnfText("slow upstream took %dms", 1200)
-
-	out := buf.String()
-	if !strings.Contains(out, "blocked domain evil.example") {
-		t.Errorf("InfofText must appear in text mode, got:\n%s", out)
-	}
-	if !strings.Contains(out, "INFO") {
-		t.Error("InfofText must use INFO level in text mode")
-	}
-	if !strings.Contains(out, "slow upstream took 1200ms") {
-		t.Errorf("WarnfText must appear in text mode, got:\n%s", out)
-	}
-	if !strings.Contains(out, "WARN") {
-		t.Error("WarnfText must use WARN level in text mode")
-	}
-}
-
-func TestTextOnly_LevelFiltering(t *testing.T) {
-	var buf bytes.Buffer
-	l := NewWriterLogger(&buf, Config{StdoutMode: "error"}, "t")
-
-	l.InfofText("info text only message")
-	l.WarnfText("warn text only message")
-
-	if buf.Len() > 0 {
-		t.Errorf("InfofText/WarnfText must be suppressed when mode=error, got:\n%s", buf.String())
-	}
-}
-
-func TestTextOnly_WritesOnlyToTextNotJSON(t *testing.T) {
-	var jsonBuf, textBuf bytes.Buffer
-
-	jsonL := NewWriterLogger(&jsonBuf, Config{StdoutMode: "json", Synchronous: true}, "t")
-	textL := NewWriterLogger(&textBuf, Config{StdoutMode: "info", Synchronous: true}, "t")
-
-	jsonL.InfofText("should not appear in json buf")
-	textL.InfofText("should appear in text buf")
-
-	if jsonBuf.Len() > 0 {
-		t.Errorf("InfofText must not write to JSON output, got:\n%s", jsonBuf.String())
-	}
-	if !strings.Contains(textBuf.String(), "should appear in text buf") {
-		t.Errorf("InfofText must write to text output, got:\n%s", textBuf.String())
-	}
-}
-
-// ---------------------------------------------------------------------------
-// IsJSONEnabled / IsTextEnabled
+// IsJSONEnabled
 // ---------------------------------------------------------------------------
 
 func TestJSONLogger_IsJSONEnabled(t *testing.T) {
@@ -460,26 +393,6 @@ func TestJSONLogger_IsJSONEnabled(t *testing.T) {
 		l := NewWriterLogger(&buf, Config{StdoutMode: tc.mode}, "t")
 		if l.IsJSONEnabled() != tc.want {
 			t.Errorf("mode=%q: IsJSONEnabled()=%v, want %v", tc.mode, l.IsJSONEnabled(), tc.want)
-		}
-	}
-}
-
-func TestJSONLogger_IsTextEnabled(t *testing.T) {
-	cases := []struct {
-		mode string
-		want bool
-	}{
-		{"info", true},
-		{"debug", true},
-		{"warn", true},
-		{"json", false},
-		{"off", false},
-	}
-	for _, tc := range cases {
-		var buf bytes.Buffer
-		l := NewWriterLogger(&buf, Config{StdoutMode: tc.mode}, "t")
-		if l.IsTextEnabled() != tc.want {
-			t.Errorf("mode=%q: IsTextEnabled()=%v, want %v", tc.mode, l.IsTextEnabled(), tc.want)
 		}
 	}
 }
@@ -836,13 +749,13 @@ func TestJSONLogger_JSONModeIsInfoLevel(t *testing.T) {
 func TestLogger_SetLevelUpdatesMinLevel(t *testing.T) {
 	var buf bytes.Buffer
 	l := jsonLogger(&buf)
-	if l.minLevel != LevelInfo {
-		t.Errorf("expected minLevel=INFO after json construction, got %v", l.minLevel)
+	if Level(l.minLevel.Load()) != LevelInfo {
+		t.Errorf("expected minLevel=INFO after json construction, got %v", Level(l.minLevel.Load()))
 	}
 
 	l.SetLevel(LevelError)
-	if l.minLevel != LevelError {
-		t.Errorf("expected minLevel=ERROR after SetLevel(Error), got %v", l.minLevel)
+	if Level(l.minLevel.Load()) != LevelError {
+		t.Errorf("expected minLevel=ERROR after SetLevel(Error), got %v", Level(l.minLevel.Load()))
 	}
 
 	l.Warnf("should be suppressed")

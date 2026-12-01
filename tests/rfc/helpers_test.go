@@ -21,7 +21,13 @@ import (
 
 	"codeberg.org/miekg/dns"
 	"codeberg.org/miekg/dns/dnsutil"
-	rdata "codeberg.org/miekg/dns/rdata"
+
+	"github.com/secu-tools/dnsieve/internal/testutil"
+)
+
+// Shared test helpers; see internal/testutil.
+var (
+	makeQuery = testutil.Query
 )
 
 // -- helpers --
@@ -83,23 +89,4 @@ func verifyDOHResponse(t *testing.T, serverName string, dnsResp *dns.Msg) {
 		t.Errorf("%s returned 0 answers for example.com A", serverName)
 	}
 	t.Logf("%s: rcode=%s answers=%d", serverName, dns.RcodeToString[dnsResp.Rcode], len(dnsResp.Answer))
-}
-
-// makeQuery creates a standard DNS query. For unknown qtypes not recognized by
-// the library, it uses dns.RFC3597 to construct the question manually.
-func makeQuery(name string, qtype uint16) *dns.Msg {
-	q := dnsutil.SetQuestion(new(dns.Msg), name, qtype)
-	if q != nil {
-		q.RecursionDesired = true
-		return q
-	}
-	// dnsutil.SetQuestion returns nil for unknown qtypes; build manually.
-	q = new(dns.Msg)
-	q.ID = dns.ID()
-	q.RecursionDesired = true
-	q.Question = []dns.RR{&dns.RFC3597{
-		Hdr:     dns.Header{Name: dnsutil.Fqdn(name), Class: dns.ClassINET},
-		RFC3597: rdata.RFC3597{RRType: qtype},
-	}}
-	return q
 }

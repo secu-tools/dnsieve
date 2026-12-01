@@ -152,10 +152,7 @@ func loadTLSConfig(certFile, keyFile, certB64, keyB64 string) (*tls.Config, erro
 			tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
 			tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
 		},
-		CurvePreferences: []tls.CurveID{
-			tls.X25519,
-			tls.CurveP256,
-			tls.CurveP384,
-		},
+		// CurvePreferences is left unset so Go's defaults apply, which offer
+		// the X25519MLKEM768 post-quantum hybrid; see newUpstreamTLSConfig.
 	}, nil
 }

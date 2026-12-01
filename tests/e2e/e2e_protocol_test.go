@@ -15,6 +15,7 @@ import (
 	"codeberg.org/miekg/dns"
 
 	"github.com/secu-tools/dnsieve/internal/config"
+	"github.com/secu-tools/dnsieve/internal/testutil"
 )
 
 // ============================================================
@@ -231,7 +232,7 @@ func TestE2E_DoH_PlainHTTP_GET(t *testing.T) {
 
 // TestE2E_DoH_HTTPS tests DoH over TLS with a self-signed certificate.
 func TestE2E_DoH_HTTPS(t *testing.T) {
-	cert := generateSelfSignedCert(t)
+	cert := testutil.SelfSignedCert(t)
 	plainPort := findFreePort(t)
 	dohPort := findFreePort(t)
 
@@ -240,8 +241,8 @@ func TestE2E_DoH_HTTPS(t *testing.T) {
 	cfg.Downstream.DoH.ListenAddresses = []string{"127.0.0.1"}
 	cfg.Downstream.DoH.Port = dohPort
 	cfg.Downstream.DoH.UsePlaintextHTTP = false
-	cfg.TLS.CertBase64 = cert.certB64
-	cfg.TLS.KeyBase64 = cert.keyB64
+	cfg.TLS.CertBase64 = cert.CertB64
+	cfg.TLS.KeyBase64 = cert.KeyB64
 	cancel := startServer(t, cfg)
 	defer cancel()
 
@@ -385,7 +386,7 @@ func TestE2E_DoH_ContentType(t *testing.T) {
 
 // TestE2E_DoT_BasicQuery verifies A query resolution over DoT.
 func TestE2E_DoT_BasicQuery(t *testing.T) {
-	cert := generateSelfSignedCert(t)
+	cert := testutil.SelfSignedCert(t)
 	dotPort := findFreePort(t)
 
 	cfg := dotOnlyConfig(dotPort, cert)
@@ -404,7 +405,7 @@ func TestE2E_DoT_BasicQuery(t *testing.T) {
 
 // TestE2E_DoT_AAAA verifies AAAA query over DoT.
 func TestE2E_DoT_AAAA(t *testing.T) {
-	cert := generateSelfSignedCert(t)
+	cert := testutil.SelfSignedCert(t)
 	dotPort := findFreePort(t)
 	plainPort := findFreePort(t)
 
@@ -425,7 +426,7 @@ func TestE2E_DoT_AAAA(t *testing.T) {
 
 // TestE2E_DoT_MultipleQueries verifies multiple sequential queries over DoT.
 func TestE2E_DoT_MultipleQueries(t *testing.T) {
-	cert := generateSelfSignedCert(t)
+	cert := testutil.SelfSignedCert(t)
 	dotPort := findFreePort(t)
 	plainPort := findFreePort(t)
 
@@ -452,7 +453,7 @@ func TestE2E_DoT_MultipleQueries(t *testing.T) {
 
 // TestE2E_AllProtocols verifies plain, DoT, and DoH work concurrently.
 func TestE2E_AllProtocols(t *testing.T) {
-	cert := generateSelfSignedCert(t)
+	cert := testutil.SelfSignedCert(t)
 	plainPort := findFreePort(t)
 	dotPort := findFreePort(t)
 	dohPort := findFreePort(t)
@@ -468,8 +469,8 @@ func TestE2E_AllProtocols(t *testing.T) {
 	cfg.Downstream.DoH.ListenAddresses = []string{"127.0.0.1"}
 	cfg.Downstream.DoH.Port = dohPort
 	cfg.Downstream.DoH.UsePlaintextHTTP = true
-	cfg.TLS.CertBase64 = cert.certB64
-	cfg.TLS.KeyBase64 = cert.keyB64
+	cfg.TLS.CertBase64 = cert.CertB64
+	cfg.TLS.KeyBase64 = cert.KeyB64
 	cfg.UpstreamSettings.TimeoutMS = 5000
 
 	cancel := startServerReachable(t, cfg)

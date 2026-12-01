@@ -7,18 +7,11 @@ package smoke_test
 
 import (
 	"bytes"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
-	"crypto/x509/pkix"
-	"encoding/base64"
 	"encoding/binary"
-	"encoding/pem"
 	"fmt"
 	"io"
-	"math/big"
 	"net"
 	"net/http"
 	"testing"
@@ -26,56 +19,9 @@ import (
 
 	"codeberg.org/miekg/dns"
 	"codeberg.org/miekg/dns/dnsutil"
+
+	"github.com/secu-tools/dnsieve/internal/testutil"
 )
-
-// selfSignedCert holds an in-memory self-signed certificate and its base64-
-// encoded PEM representations for embedding in config files.
-type selfSignedCert struct {
-	certB64 string
-	keyB64  string
-	pool    *x509.CertPool
-}
-
-// generateCert creates a self-signed ECDSA certificate for 127.0.0.1.
-func generateCert(t *testing.T) *selfSignedCert {
-	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatalf("generate key: %v", err)
-	}
-
-	tmpl := &x509.Certificate{
-		SerialNumber:          big.NewInt(1),
-		Subject:               pkix.Name{CommonName: "dnsieve-smoke"},
-		NotBefore:             time.Now().Add(-time.Hour),
-		NotAfter:              time.Now().Add(24 * time.Hour),
-		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
-		KeyUsage:              x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
-		IsCA:                  true,
-		BasicConstraintsValid: true,
-	}
-
-	certDER, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatalf("create cert: %v", err)
-	}
-	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
-
-	keyBytes, err := x509.MarshalECPrivateKey(key)
-	if err != nil {
-		t.Fatalf("marshal key: %v", err)
-	}
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyBytes})
-
-	pool := x509.NewCertPool()
-	pool.AppendCertsFromPEM(certPEM)
-
-	return &selfSignedCert{
-		certB64: base64.StdEncoding.EncodeToString(certPEM),
-		keyB64:  base64.StdEncoding.EncodeToString(keyPEM),
-		pool:    pool,
-	}
-}
 
 // dohConfig returns a TOML config that enables plain DoH on dohPort.
 func dohConfig(plainPort, dohPort int) string {
@@ -113,7 +59,7 @@ max_entries = 1000
 }
 
 // dotConfig returns a TOML config that enables DoT with the given certificate.
-func dotConfig(plainPort, dotPort int, cert *selfSignedCert) string {
+func dotConfig(plainPort, dotPort int, cert *testutil.Cert) string {
 	return fmt.Sprintf(`[[upstream]]
 address = "https://dns.quad9.net/dns-query"
 protocol = "doh"
@@ -147,7 +93,7 @@ enabled = false
 [cache]
 enabled = true
 max_entries = 1000
-`, bootstrapIPFamilyTOML(), cert.certB64, cert.keyB64, plainPort, dotPort)
+`, bootstrapIPFamilyTOML(), cert.CertB64, cert.KeyB64, plainPort, dotPort)
 }
 
 // doHPost sends a DNS message to the DoH endpoint and returns the response.
@@ -305,7 +251,7 @@ func TestSmoke_DoH_POST(t *testing.T) {
 	cfgPath := writeConfig(t, dir, dohConfig(plainPort, dohPort))
 	startBinary(t, cfgPath, plainPort)
 
-	if !waitForPort(t, "tcp", fmt.Sprintf("127.0.0.1:%d", dohPort), 20*time.Second) {
+	if !testutil.WaitForPort("tcp", fmt.Sprintf("127.0.0.1:%d", dohPort), 20*time.Second) {
 		t.Fatal("DoH port did not open within 20s")
 	}
 
@@ -327,7 +273,7 @@ func TestSmoke_DoH_ContentType(t *testing.T) {
 	cfgPath := writeConfig(t, dir, dohConfig(plainPort, dohPort))
 	startBinary(t, cfgPath, plainPort)
 
-	if !waitForPort(t, "tcp", fmt.Sprintf("127.0.0.1:%d", dohPort), 20*time.Second) {
+	if !testutil.WaitForPort("tcp", fmt.Sprintf("127.0.0.1:%d", dohPort), 20*time.Second) {
 		t.Fatal("DoH port did not open within 20s")
 	}
 
@@ -364,17 +310,17 @@ func TestSmoke_DoH_ContentType(t *testing.T) {
 // TestSmoke_DoT_BasicQuery verifies a DNS A query over DoT against the binary.
 func TestSmoke_DoT_BasicQuery(t *testing.T) {
 	dir := smokeTempDir(t)
-	cert := generateCert(t)
+	cert := testutil.SelfSignedCert(t)
 	plainPort := findFreePort(t)
 	dotPort := findFreePort(t)
 	cfgPath := writeConfig(t, dir, dotConfig(plainPort, dotPort, cert))
 	startBinary(t, cfgPath, plainPort)
 
-	if !waitForPort(t, "tcp", fmt.Sprintf("127.0.0.1:%d", dotPort), 20*time.Second) {
+	if !testutil.WaitForPort("tcp", fmt.Sprintf("127.0.0.1:%d", dotPort), 20*time.Second) {
 		t.Fatal("DoT port did not open within 20s")
 	}
 
-	resp := doTQuery(t, dotPort, "example.com", dns.TypeA, cert.pool)
+	resp := doTQuery(t, dotPort, "example.com", dns.TypeA, cert.Pool)
 	if resp.Rcode != dns.RcodeSuccess {
 		t.Fatalf("DoT A: rcode=%s, want NOERROR", dns.RcodeToString[resp.Rcode])
 	}
@@ -388,7 +334,7 @@ func TestSmoke_DoT_BasicQuery(t *testing.T) {
 // concurrently through a single running binary instance.
 func TestSmoke_AllProtocols(t *testing.T) {
 	dir := smokeTempDir(t)
-	cert := generateCert(t)
+	cert := testutil.SelfSignedCert(t)
 	plainPort := findFreePort(t)
 	dohPort := findFreePort(t)
 	dotPort := findFreePort(t)
@@ -429,15 +375,15 @@ use_plaintext_http = true
 [cache]
 enabled = true
 max_entries = 1000
-`, bootstrapIPFamilyTOML(), cert.certB64, cert.keyB64, plainPort, dotPort, dohPort)
+`, bootstrapIPFamilyTOML(), cert.CertB64, cert.KeyB64, plainPort, dotPort, dohPort)
 
 	cfgPath := writeConfig(t, dir, cfg)
 	startBinary(t, cfgPath, plainPort)
 
-	if !waitForPort(t, "tcp", fmt.Sprintf("127.0.0.1:%d", dohPort), 20*time.Second) {
+	if !testutil.WaitForPort("tcp", fmt.Sprintf("127.0.0.1:%d", dohPort), 20*time.Second) {
 		t.Fatal("DoH port did not open within 20s")
 	}
-	if !waitForPort(t, "tcp", fmt.Sprintf("127.0.0.1:%d", dotPort), 20*time.Second) {
+	if !testutil.WaitForPort("tcp", fmt.Sprintf("127.0.0.1:%d", dotPort), 20*time.Second) {
 		t.Fatal("DoT port did not open within 20s")
 	}
 
@@ -456,7 +402,7 @@ max_entries = 1000
 	})
 
 	t.Run("DoT", func(t *testing.T) {
-		resp := doTQuery(t, dotPort, "example.com", dns.TypeA, cert.pool)
+		resp := doTQuery(t, dotPort, "example.com", dns.TypeA, cert.Pool)
 		if resp.Rcode != dns.RcodeSuccess {
 			t.Fatalf("DoT: rcode=%s", dns.RcodeToString[resp.Rcode])
 		}

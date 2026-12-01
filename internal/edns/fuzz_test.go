@@ -9,6 +9,7 @@ import (
 	"codeberg.org/miekg/dns/dnsutil"
 
 	"github.com/secu-tools/dnsieve/internal/config"
+	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 )
 
 // FuzzPrepareUpstreamQuery fuzzes the EDNS middleware with random DNS messages.
@@ -60,8 +61,7 @@ func FuzzProcessUpstreamResponse(f *testing.F) {
 
 	q := dnsutil.SetQuestion(new(dns.Msg), "example.com.", dns.TypeA)
 	q.RecursionDesired = true
-	resp := new(dns.Msg)
-	dnsutil.SetReply(resp, q)
+	resp := dnsmsg.NewReply(q)
 	if err := resp.Pack(); err == nil {
 		f.Add(resp.Data)
 	}
@@ -76,7 +76,7 @@ func FuzzProcessUpstreamResponse(f *testing.F) {
 			return
 		}
 		// Should not panic
-		m.ProcessUpstreamResponse(msg, "test")
+		m.ProcessUpstreamResponse(msg)
 	})
 }
 
@@ -97,8 +97,7 @@ func FuzzSynthesizeDNAME(f *testing.F) {
 		if err := msg.Unpack(); err != nil {
 			return
 		}
-		resp := new(dns.Msg)
-		dnsutil.SetReply(resp, msg)
+		resp := dnsmsg.NewReply(msg)
 		dname := &dns.DNAME{
 			Hdr: dns.Header{Name: "example.com.", Class: dns.ClassINET, TTL: 300},
 		}

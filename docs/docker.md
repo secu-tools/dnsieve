@@ -114,7 +114,7 @@ docker build -f docker/Dockerfile --build-arg VERSION=1.0.0 --build-arg BUILD_NU
 
 ## Image Details
 
-- **Base:** `alpine:3.20`
+- **Base:** `alpine:3.24`
 - **User:** `dnsieve` (UID 1000, non-root)
 - **Working directory:** `/app`
 - **Ports:** 5353/udp, 5353/tcp, 8853/tcp, 4433/tcp

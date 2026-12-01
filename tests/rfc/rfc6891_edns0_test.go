@@ -47,16 +47,15 @@ func TestRFC6891_EDNS0_Version0(t *testing.T) {
 		t.Fatalf("EDNS0 query: %v", err)
 	}
 
-	// Check that the response has EDNS0 OPT with version 0
-	for _, rr := range resp.Pseudo {
-		if opt, ok := rr.(*dns.OPT); ok {
-			if opt.Version() != 0 {
-				t.Errorf("RFC 6891: EDNS version = %d, want 0", opt.Version())
-			}
-			return
-		}
+	// Msg.Unpack hoists the OPT record into the message-level UDPSize and
+	// Version fields; Pseudo never holds a *dns.OPT after a wire round trip.
+	if resp.UDPSize == 0 {
+		t.Logf("RFC 6891: server processed EDNS0 query without OPT (rcode=%s)", dns.RcodeToString[resp.Rcode])
+		return
 	}
-	t.Logf("RFC 6891: server processed EDNS0 query (rcode=%s)", dns.RcodeToString[resp.Rcode])
+	if resp.Version != 0 {
+		t.Errorf("RFC 6891: EDNS version = %d, want 0", resp.Version)
+	}
 }
 
 // TestRFC6891_BufferSize verifies servers respect buffer size negotiation.
@@ -93,11 +92,8 @@ func TestRFC6891_EDNS0_UpstreamSupport(t *testing.T) {
 		t.Fatalf("EDNS0 query: %v", err)
 	}
 
-	for _, rr := range resp.Pseudo {
-		if respOpt, ok := rr.(*dns.OPT); ok {
-			t.Logf("EDNS0: UDPSize=%d, Version=%d", respOpt.UDPSize(), respOpt.Version())
-			return
-		}
+	if resp.UDPSize == 0 {
+		t.Fatal("RFC 6891: server should return an EDNS0 OPT record")
 	}
-	t.Error("RFC 6891: server should return EDNS0 OPT record in Pseudo section")
+	t.Logf("EDNS0: UDPSize=%d, Version=%d", resp.UDPSize, resp.Version)
 }

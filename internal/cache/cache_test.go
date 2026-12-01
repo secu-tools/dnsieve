@@ -11,15 +11,18 @@ import (
 	"codeberg.org/miekg/dns"
 	"codeberg.org/miekg/dns/dnsutil"
 	"codeberg.org/miekg/dns/rdata"
+
+	"github.com/secu-tools/dnsieve/internal/dnsmsg"
+	"github.com/secu-tools/dnsieve/internal/testutil"
 )
 
-func makeQuery(name string, qtype uint16) *dns.Msg {
-	return dnsutil.SetQuestion(new(dns.Msg), dnsutil.Fqdn(name), qtype)
-}
+// Shared test helpers; see internal/testutil.
+var (
+	makeQuery = testutil.Query
+)
 
 func makeResp(query *dns.Msg, ttl uint32) *dns.Msg {
-	resp := new(dns.Msg)
-	dnsutil.SetReply(resp, query)
+	resp := dnsmsg.NewReply(query)
 	resp.Answer = append(resp.Answer, &dns.A{
 		Hdr: dns.Header{Name: query.Question[0].Header().Name, Class: dns.ClassINET, TTL: ttl},
 		A:   rdata.A{Addr: netip.MustParseAddr("93.184.216.34")},
@@ -345,9 +348,13 @@ func TestMakeCachedResponse_WireFormatIDMatchesQuery(t *testing.T) {
 		t.Errorf("struct ID = %d, want 2222", cached.ID)
 	}
 
-	// Wire-format ID must also be updated (verifies Pack was called).
-	if len(cached.Data) == 0 {
-		t.Fatal("expected non-empty Data after MakeCachedResponse")
+	// The stored bytes carry the first client's ID. Data must be cleared so
+	// that WriteTo packs the updated fields instead of sending stale bytes.
+	if len(cached.Data) != 0 {
+		t.Fatalf("Data must be cleared, got %d stale bytes", len(cached.Data))
+	}
+	if err := cached.Pack(); err != nil {
+		t.Fatalf("Pack: %v", err)
 	}
 	wire := new(dns.Msg)
 	wire.Data = make([]byte, len(cached.Data))
@@ -791,8 +798,7 @@ func TestCacheKey_UnknownTypesAreDistinct(t *testing.T) {
 		RFC3597: rdata.RFC3597{RRType: 65533},
 	}}
 
-	resp1 := new(dns.Msg)
-	dnsutil.SetReply(resp1, q1)
+	resp1 := dnsmsg.NewReply(q1)
 	c.Put(q1, resp1, false, false)
 
 	// q2 should miss; it must not collide with q1.
@@ -800,8 +806,7 @@ func TestCacheKey_UnknownTypesAreDistinct(t *testing.T) {
 		t.Error("different unknown types must not share cache entries")
 	}
 
-	resp2 := new(dns.Msg)
-	dnsutil.SetReply(resp2, q2)
+	resp2 := dnsmsg.NewReply(q2)
 	c.Put(q2, resp2, false, false)
 
 	if c.Len() != 2 {
@@ -828,8 +833,7 @@ func TestCacheKey_UnknownClassesAreDistinct(t *testing.T) {
 		RFC3597: rdata.RFC3597{RRType: dns.TypeA},
 	}}
 
-	resp1 := new(dns.Msg)
-	dnsutil.SetReply(resp1, q1)
+	resp1 := dnsmsg.NewReply(q1)
 	c.Put(q1, resp1, false, false)
 
 	if entry, _ := c.Get(q2); entry != nil {
@@ -877,8 +881,7 @@ func TestCache_GetPut_UnknownTypeNoCollision(t *testing.T) {
 
 	for _, qtype := range []uint16{65534, 65533, 65000, 64000} {
 		q := makeUnknownQuery("rr-test.example.com", qtype)
-		resp := new(dns.Msg)
-		dnsutil.SetReply(resp, q)
+		resp := dnsmsg.NewReply(q)
 		c.Put(q, resp, false, false)
 	}
 
@@ -904,8 +907,7 @@ func TestComputeTTL_NXDOMAINWithSOA(t *testing.T) {
 	c := New(100, 3600, 5, 0)
 
 	query := makeQuery("nxdomain.example.com", dns.TypeA)
-	resp := new(dns.Msg)
-	dnsutil.SetReply(resp, query)
+	resp := dnsmsg.NewReply(query)
 	resp.Rcode = dns.RcodeNameError
 	resp.Ns = append(resp.Ns, &dns.SOA{
 		Hdr: dns.Header{Name: "example.com.", Class: dns.ClassINET, TTL: 900},
@@ -926,8 +928,7 @@ func TestComputeTTL_NoRecords(t *testing.T) {
 	c := New(100, 3600, 5, 0)
 
 	query := makeQuery("nodata.example.com", dns.TypeA)
-	resp := new(dns.Msg)
-	dnsutil.SetReply(resp, query)
+	resp := dnsmsg.NewReply(query)
 
 	ttl := c.computeTTL(resp, false)
 	if ttl != 5*time.Second {
@@ -966,8 +967,7 @@ func TestComputeTTL_MultipleRecords(t *testing.T) {
 	c := New(100, 3600, 5, 0)
 
 	query := makeQuery("multi.example.com", dns.TypeA)
-	resp := new(dns.Msg)
-	dnsutil.SetReply(resp, query)
+	resp := dnsmsg.NewReply(query)
 	resp.Answer = append(resp.Answer,
 		&dns.A{
 			Hdr: dns.Header{Name: "multi.example.com.", Class: dns.ClassINET, TTL: 300},
@@ -1301,5 +1301,114 @@ func TestCacheKeyFoldsASCIIOnly(t *testing.T) {
 	// ASCII case-insensitivity must still hold.
 	if got := cacheKey(wireRoundTripName(t, "BaNk.CoM.")); got != victim {
 		t.Errorf("ASCII case folding regressed: got %q, want %q", got, victim)
+	}
+}
+
+// TestEviction_HeapTracksReplaceAndInvalidate verifies that the expiry heap
+// stays in step with the entry map: replacing a key moves its expiry instead
+// of adding a second slot, replacing never evicts, and invalidated keys are
+// never chosen for eviction.
+func TestEviction_HeapTracksReplaceAndInvalidate(t *testing.T) {
+	c := New(3, 3600, 1, 0)
+	qa, qb, qc, qd := makeQuery("a.example.", dns.TypeA), makeQuery("b.example.", dns.TypeA),
+		makeQuery("c.example.", dns.TypeA), makeQuery("d.example.", dns.TypeA)
+
+	c.Put(qa, makeResp(qa, 100), false, false)
+	c.Put(qb, makeResp(qb, 200), false, false)
+	c.Put(qc, makeResp(qc, 300), false, false)
+
+	// Replacing a key at capacity must not evict anything, and must move "a"
+	// from the earliest expiry to the latest.
+	c.Put(qa, makeResp(qa, 900), false, false)
+	if c.Len() != 3 {
+		t.Fatalf("Len after replace = %d, want 3", c.Len())
+	}
+	if len(c.expiry) != c.Len() {
+		t.Fatalf("heap size %d != entry count %d after replace", len(c.expiry), c.Len())
+	}
+
+	// "b" now has the earliest expiry and must be the one evicted.
+	c.Put(qd, makeResp(qd, 400), false, false)
+	if e, _ := c.Get(qb); e != nil {
+		t.Error("b should have been evicted (earliest expiry)")
+	}
+	for _, q := range []*dns.Msg{qa, qc, qd} {
+		if e, _ := c.Get(q); e == nil {
+			t.Errorf("%s should still be cached", q.Question[0].Header().Name)
+		}
+	}
+
+	// Invalidate "c", then fill up again: the next eviction must not pick a
+	// slot that no longer has an entry.
+	if n := c.InvalidateIf(func(name string, _ *Entry) bool { return name == "c.example." }); n != 1 {
+		t.Fatalf("InvalidateIf removed %d, want 1", n)
+	}
+	if len(c.expiry) != c.Len() {
+		t.Fatalf("heap size %d != entry count %d after invalidate", len(c.expiry), c.Len())
+	}
+	c.Put(qb, makeResp(qb, 500), false, false)
+	c.Put(qc, makeResp(qc, 600), false, false) // at capacity: evicts d (400)
+	if e, _ := c.Get(qd); e != nil {
+		t.Error("d should have been evicted (earliest remaining expiry)")
+	}
+	if c.Len() != 3 || len(c.expiry) != 3 {
+		t.Errorf("Len=%d heap=%d, want 3 and 3", c.Len(), len(c.expiry))
+	}
+
+	c.Flush()
+	if c.Len() != 0 || len(c.expiry) != 0 {
+		t.Errorf("after Flush: Len=%d heap=%d, want 0 and 0", c.Len(), len(c.expiry))
+	}
+}
+
+// TestCacheKey_CDSegregated pins RFC 4035 s4.7: an answer fetched with
+// checking disabled (CD=1) skipped upstream DNSSEC validation and must not be
+// served to CD=0 clients, which rely on the upstream refusing bogus data.
+func TestCacheKey_CDSegregated(t *testing.T) {
+	c := New(100, 3600, 1, 0)
+	cdQuery := makeQuery("signed.example.com", dns.TypeA)
+	cdQuery.CheckingDisabled = true
+	c.Put(cdQuery, makeResp(cdQuery, 300), false, false)
+
+	plain := makeQuery("signed.example.com", dns.TypeA)
+	if e, _ := c.Get(plain); e != nil {
+		t.Fatal("a CD=1 answer must not be served to a CD=0 query")
+	}
+	if e, _ := c.Get(cdQuery); e == nil {
+		t.Fatal("a CD=1 query must hit its own entry")
+	}
+	if got := keyDomain(cacheKey(cdQuery)); got != "signed.example.com." {
+		t.Errorf("keyDomain = %q, want the bare name", got)
+	}
+}
+
+// TestSetKeyExtra pins that a key segment separates entries only for the
+// queries it returns one for.
+func TestSetKeyExtra(t *testing.T) {
+	c := New(100, 3600, 1, 0)
+	c.SetKeyExtra(func(q *dns.Msg) string {
+		if q.ID == 1 {
+			return "tag=a"
+		}
+		return ""
+	})
+	tagged := makeQuery("example.com", dns.TypeA)
+	tagged.ID = 1
+	plain := makeQuery("example.com", dns.TypeA)
+	plain.ID = 2
+
+	c.Put(tagged, makeResp(tagged, 300), false, false)
+	if e, _ := c.Get(plain); e != nil {
+		t.Fatal("an entry stored under a key segment must not serve other queries")
+	}
+	if e, _ := c.Get(tagged); e == nil {
+		t.Fatal("a query must hit the entry stored under its own key segment")
+	}
+	c.Put(plain, makeResp(plain, 300), false, false)
+	if c.Len() != 2 {
+		t.Errorf("Len = %d, want 2 separate entries", c.Len())
+	}
+	if n := c.InvalidateIf(func(name string, _ *Entry) bool { return name == "example.com." }); n != 2 {
+		t.Errorf("InvalidateIf by name removed %d entries, want both", n)
 	}
 }

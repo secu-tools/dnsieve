@@ -14,9 +14,10 @@ import (
 	"unicode/utf8"
 
 	"codeberg.org/miekg/dns"
-	"golang.org/x/net/idna"
 
 	"github.com/secu-tools/dnsieve/internal/cache"
+	"github.com/secu-tools/dnsieve/internal/dnsmsg"
+	"github.com/secu-tools/dnsieve/internal/edns"
 	"github.com/secu-tools/dnsieve/internal/logging"
 	"github.com/secu-tools/dnsieve/internal/upstream"
 )
@@ -26,7 +27,7 @@ import (
 // verbatim in DNS wire bytes from a non-conforming client) are converted
 // to their ACE form. On error the input is returned unchanged.
 func toPunycode(name string) string {
-	if ascii, err := idna.Lookup.ToASCII(name); err == nil {
+	if ascii, ok := dnsmsg.LookupASCII(name); ok {
 		return ascii
 	}
 	return name
@@ -37,7 +38,7 @@ func toPunycode(name string) string {
 // while preserving the trailing dot used in FQDN format.
 func normalizeQueryName(name string) string {
 	bare := strings.TrimSuffix(name, ".")
-	if ascii, err := idna.Lookup.ToASCII(bare); err == nil {
+	if ascii, ok := dnsmsg.LookupASCII(bare); ok {
 		return ascii + "."
 	}
 	return name
@@ -132,24 +133,16 @@ func buildClientInfo(query *dns.Msg, meta *ClientMeta) *logging.RequestInfo {
 		ci.Protocol = meta.Protocol
 	}
 
-	// Parse EDNS0 options from the OPT pseudo-section.
-	edns := &logging.ClientEDNS{Present: false}
-	for _, rr := range query.Pseudo {
-		opt, ok := rr.(*dns.OPT)
-		if !ok {
-			continue
-		}
-		edns.Present = true
-		edns.UDPSize = opt.UDPSize()
-		ci.DOBit = opt.Security()
-		for _, o := range opt.Options {
-			if _, ok := o.(*dns.PADDING); ok {
-				edns.PaddingRequested = true
-			}
-		}
-		break
+	// Msg.Unpack hoists the OPT record into the message-level UDPSize and
+	// Security fields and puts its options in Pseudo; Pseudo never holds a
+	// *dns.OPT for a query read off the wire.
+	ce := &logging.ClientEDNS{Present: edns.ClientHasEDNS(query)}
+	if ce.Present {
+		ce.UDPSize = query.UDPSize
+		ce.PaddingRequested = edns.ClientHasPadding(query)
+		ci.DOBit = query.Security
 	}
-	ci.EDNS = edns
+	ci.EDNS = ce
 	return ci
 }
 

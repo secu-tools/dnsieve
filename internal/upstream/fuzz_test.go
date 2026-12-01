@@ -15,6 +15,7 @@ import (
 	"codeberg.org/miekg/dns/rdata"
 
 	"github.com/secu-tools/dnsieve/internal/config"
+	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 	"github.com/secu-tools/dnsieve/internal/domainlist"
 	"github.com/secu-tools/dnsieve/internal/logging"
 )
@@ -58,8 +59,7 @@ func FuzzWhitelistIsWhitelisted(f *testing.F) {
 func FuzzResolveWithMockResponses(f *testing.F) {
 	// Seed with valid blocked response (0.0.0.0)
 	q := dnsutil.SetQuestion(new(dns.Msg), "example.com.", dns.TypeA)
-	blocked := new(dns.Msg)
-	dnsutil.SetReply(blocked, q)
+	blocked := dnsmsg.NewReply(q)
 	blocked.Answer = append(blocked.Answer, &dns.A{
 		Hdr: dns.Header{Name: "example.com.", Class: dns.ClassINET, TTL: 300},
 		A:   rdata.A{Addr: netip.AddrFrom4([4]byte{})},
@@ -69,24 +69,21 @@ func FuzzResolveWithMockResponses(f *testing.F) {
 	}
 
 	// Seed with NXDOMAIN (no authority)
-	nx := new(dns.Msg)
-	dnsutil.SetReply(nx, q)
+	nx := dnsmsg.NewReply(q)
 	nx.Rcode = dns.RcodeNameError
 	if err := nx.Pack(); err == nil {
 		f.Add(nx.Data)
 	}
 
 	// Seed with SERVFAIL
-	sf := new(dns.Msg)
-	dnsutil.SetReply(sf, q)
+	sf := dnsmsg.NewReply(q)
 	sf.Rcode = dns.RcodeServerFailure
 	if err := sf.Pack(); err == nil {
 		f.Add(sf.Data)
 	}
 
 	// Seed with normal response
-	normal := new(dns.Msg)
-	dnsutil.SetReply(normal, q)
+	normal := dnsmsg.NewReply(q)
 	normal.Answer = append(normal.Answer, &dns.A{
 		Hdr: dns.Header{Name: "example.com.", Class: dns.ClassINET, TTL: 300},
 		A:   rdata.A{Addr: netip.MustParseAddr("93.184.216.34")},
@@ -132,13 +129,18 @@ func FuzzResolveWithMockResponses(f *testing.F) {
 		// blocking the goroutine and causing a spurious deadline-exceeded failure.
 		result := r.Resolve(t.Context(), query)
 
-		if result.BestResponse == nil {
-			t.Error("Resolve must always return a non-nil BestResponse")
+		// A blocked result always carries the blocking upstream's answer.
+		if result.Blocked && result.BestResponse == nil {
+			t.Error("a blocked result must carry a response")
 		}
 		// Blocked and ServFail cannot both be true simultaneously
 		if result.Blocked && result.BestResponse != nil &&
 			result.BestResponse.Rcode == dns.RcodeServerFailure {
 			t.Error("result cannot be both blocked and SERVFAIL")
+		}
+		// Nothing usable must never be marked cacheable.
+		if result.BestResponse == nil && result.Cacheable {
+			t.Error("a result without a response must not be cacheable")
 		}
 	})
 }

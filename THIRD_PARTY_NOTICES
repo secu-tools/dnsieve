@@ -34,3 +34,9 @@ Repository: https://go.googlesource.com/net
 golang.org/x/sys
 License: BSD 3-Clause
 Repository: https://go.googlesource.com/sys
+
+------------------------------------------------------------------------
+
+golang.org/x/text
+License: BSD 3-Clause
+Repository: https://go.googlesource.com/text

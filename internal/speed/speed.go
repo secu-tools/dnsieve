@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"net/url"
 	"os"
 	"sort"
 	"strconv"
@@ -298,11 +299,13 @@ func extractAnswerIPs(msg *dns.Msg) []string {
 // setDomainStatus assigns Status on dr based on the inspection result.
 // SERVFAIL responses with an EDE InfoCode indicating blocking are classified
 // as BLOCKED rather than SERVFAIL (covers Quad9-style SERVFAIL blocks).
+// Other failures (FORMERR, NOTIMP, ...) report their own rcode.
 func setDomainStatus(dr *DomainResult, resp *dns.Msg, ir dnsmsg.InspectResult) {
+	servFail := ir.Rcode == dns.RcodeServerFailure || ir.Rcode == dns.RcodeBadCookie
 	switch {
-	case ir.ServFail && hasEDEBlocked(resp):
+	case servFail && hasEDEBlocked(resp):
 		dr.Status = "BLOCKED"
-	case ir.ServFail:
+	case servFail:
 		dr.Status = "SERVFAIL"
 	case ir.NXDomain && ir.Blocked:
 		dr.Status = "BLOCKED"
@@ -418,21 +421,17 @@ func createClient(srv config.UpstreamServer, verifyCert bool, bootstrapIPs []str
 
 func extractHost(address, protocol string) string {
 	if protocol == "doh" {
-		// Extract hostname from URL
-		addr := address
-		for _, prefix := range []string{"https://", "http://"} {
-			if strings.HasPrefix(addr, prefix) {
-				addr = addr[len(prefix):]
-				break
-			}
+		// url.Hostname strips the port and the brackets of an IPv6 literal
+		// ("https://[2606:4700::1111]/dns-query" -> "2606:4700::1111"); cutting
+		// at the first ':' would leave "[2606".
+		raw := address
+		if !strings.Contains(raw, "://") {
+			raw = "https://" + raw // tolerate a scheme-less "host/path"
 		}
-		if idx := strings.Index(addr, "/"); idx > 0 {
-			addr = addr[:idx]
+		if u, err := url.Parse(raw); err == nil && u.Hostname() != "" {
+			return u.Hostname()
 		}
-		if idx := strings.Index(addr, ":"); idx > 0 {
-			addr = addr[:idx]
-		}
-		return addr
+		return address
 	}
 	if protocol == "dot" {
 		host, _, err := net.SplitHostPort(address)

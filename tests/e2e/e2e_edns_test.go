@@ -41,7 +41,9 @@ func TestE2E_EDNS_ECS_Forward(t *testing.T) {
 	cancel := startServerReachable(t, cfg)
 	defer cancel()
 
-	resp := queryWithECS(t, port, "example.com", dns.TypeA, "192.0.2.0/24")
+	// A routable prefix: forward mode drops non-public subnets (private and
+	// documentation ranges such as 192.0.2.0/24) instead of passing them on.
+	resp := queryWithECS(t, port, "example.com", dns.TypeA, "8.8.4.0/24")
 	if resp.Rcode != dns.RcodeSuccess {
 		t.Fatalf("ECS forward: rcode=%s", dns.RcodeToString[resp.Rcode])
 	}
@@ -53,7 +55,9 @@ func TestE2E_EDNS_ECS_Substitute(t *testing.T) {
 	port := findFreePort(t)
 	cfg := plainConfig(port)
 	cfg.Privacy.ECS.Mode = "substitute"
-	cfg.Privacy.ECS.Subnet = "203.0.113.0/24"
+	// A routable prefix: Google Public DNS refuses ECS from documentation
+	// ranges such as 203.0.113.0/24.
+	cfg.Privacy.ECS.Subnet = "8.8.4.0/24"
 	cancel := startServerReachable(t, cfg)
 	defer cancel()
 
@@ -72,7 +76,7 @@ func TestE2E_EDNS_ECS_IPv6(t *testing.T) {
 	cancel := startServerReachable(t, cfg)
 	defer cancel()
 
-	resp := queryWithECS(t, port, "example.com", dns.TypeA, "2001:db8::/32")
+	resp := queryWithECS(t, port, "example.com", dns.TypeA, "2001:4860::/32")
 	if resp.Rcode != dns.RcodeSuccess {
 		t.Fatalf("ECS IPv6: rcode=%s", dns.RcodeToString[resp.Rcode])
 	}

@@ -8,12 +8,13 @@
 package cache
 
 import (
-	"fmt"
+	"container/heap"
 	"strings"
 	"sync"
 	"time"
 
 	"codeberg.org/miekg/dns"
+	"codeberg.org/miekg/dns/dnsutil"
 
 	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 )
@@ -28,6 +29,10 @@ type Entry struct {
 	DNSSEC      bool // true if this entry was cached from a DO=1 query
 	ExpiresAt   time.Time
 	InsertedAt  time.Time
+
+	// slot is this entry's position in the expiry heap. It is only read or
+	// written with Cache.mu held.
+	slot *expirySlot
 }
 
 // IsExpired reports whether this entry has passed its TTL.
@@ -35,10 +40,44 @@ func (e *Entry) IsExpired() bool {
 	return time.Now().After(e.ExpiresAt)
 }
 
+// expirySlot is one cache key's entry in the expiry heap.
+type expirySlot struct {
+	key       string
+	expiresAt time.Time
+	index     int
+}
+
+// expiryHeap is a min-heap of cache keys ordered by expiration time, so the
+// entry to evict is found in O(log n) instead of scanning the whole map under
+// the write lock on every insert at capacity.
+type expiryHeap []*expirySlot
+
+func (h expiryHeap) Len() int           { return len(h) }
+func (h expiryHeap) Less(i, j int) bool { return h[i].expiresAt.Before(h[j].expiresAt) }
+func (h expiryHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].index = i
+	h[j].index = j
+}
+func (h *expiryHeap) Push(x any) {
+	s := x.(*expirySlot)
+	s.index = len(*h)
+	*h = append(*h, s)
+}
+func (h *expiryHeap) Pop() any {
+	old := *h
+	n := len(old)
+	s := old[n-1]
+	old[n-1] = nil
+	*h = old[:n-1]
+	return s
+}
+
 // Cache is a concurrent-safe DNS response cache.
 type Cache struct {
 	mu           sync.RWMutex
 	entries      map[string]*Entry
+	expiry       expiryHeap // every key in entries, ordered by ExpiresAt
 	maxEntries   int
 	blockedTTL   time.Duration
 	minTTL       time.Duration
@@ -48,6 +87,10 @@ type Cache struct {
 	// refreshFunc is called in a background goroutine when a nearly-expired
 	// entry is served. The caller sets this after construction.
 	refreshFunc func(query *dns.Msg)
+
+	// keyExtra, when set, returns a segment appended to a query's cache key
+	// (empty for none). Set after construction, before the cache is used.
+	keyExtra func(query *dns.Msg) string
 }
 
 // New creates a new cache with the given settings.
@@ -73,6 +116,25 @@ func New(maxEntries int, blockedTTLSec, minTTLSec, renewPercent int) *Cache {
 	}
 }
 
+// SetKeyExtra sets a function whose non-empty result is appended to every
+// cache key, for query properties that change the upstream's answer beyond
+// the question, DO and CD (such as a forwarded ECS subnet). Call it before the
+// cache is used.
+func (c *Cache) SetKeyExtra(fn func(query *dns.Msg) string) {
+	c.keyExtra = fn
+}
+
+// key returns the cache key for query, including any keyExtra segment.
+func (c *Cache) key(query *dns.Msg) string {
+	k := cacheKey(query)
+	if k != "" && c.keyExtra != nil {
+		if x := c.keyExtra(query); x != "" {
+			k += "/" + x
+		}
+	}
+	return k
+}
+
 // SetRefreshFunc sets the callback invoked when a nearly-expired cache entry
 // is served. The function is called in a new goroutine and should resolve
 // the query and call Put with the fresh response.
@@ -80,36 +142,12 @@ func (c *Cache) SetRefreshFunc(fn func(query *dns.Msg)) {
 	c.refreshFunc = fn
 }
 
-// asciiLowerName case-folds a DNS name for use as a cache key.
-//
-// DNS name comparison is case-insensitive over ASCII only (RFC 4343 s3):
-// exactly the 26 unaccented letters, and no other octet. strings.ToLower is
-// Unicode-aware and folds runes such as U+212A KELVIN SIGN to 'k' and U+0130
-// to 'i'. The library copies question labels out of the wire verbatim without
-// escaping, so an attacker can put those bytes in a QNAME and collide with a
-// victim domain's key: "ban\u212a.com" would fold to "bank.com" and overwrite
-// the cached entry for a name it does not control. Folding octets rather than
-// runes keeps the key faithful to the wire name.
-func asciiLowerName(name string) string {
-	var b []byte
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		if c >= 'A' && c <= 'Z' {
-			if b == nil {
-				b = []byte(name)
-			}
-			b[i] = c + ('a' - 'A')
-		}
-	}
-	if b == nil {
-		return name
-	}
-	return string(b)
-}
-
 // cacheKey builds a canonical key from the DNS question section.
-// Format: "lowername/qtype/qclass" or "lowername/qtype/qclass/DO" for
-// DNSSEC-requesting queries (RFC 3225 DO bit cache segregation).
+// Format: "lowername/qtype/qclass", followed by "/DO" for DNSSEC-requesting
+// queries (RFC 3225 DO bit cache segregation) and "/CD" for queries with
+// checking disabled. CD=1 asks the upstream to skip DNSSEC validation, so its
+// answer may be data a validating upstream would have refused with SERVFAIL;
+// RFC 4035 s4.7 forbids serving it to CD=0 queries.
 func cacheKey(msg *dns.Msg) string {
 	if len(msg.Question) == 0 {
 		return ""
@@ -117,33 +155,21 @@ func cacheKey(msg *dns.Msg) string {
 	q := msg.Question[0]
 	qtype := dns.RRToType(q)
 	var b strings.Builder
-	b.WriteString(asciiLowerName(q.Header().Name))
+	b.WriteString(dnsmsg.LowerName(q.Header().Name))
 	b.WriteByte('/')
-	if s, ok := dns.TypeToString[qtype]; ok {
-		b.WriteString(s)
-	} else {
-		fmt.Fprintf(&b, "TYPE%d", qtype)
-	}
+	b.WriteString(dnsutil.TypeToString(qtype))
 	b.WriteByte('/')
-	if s, ok := dns.ClassToString[q.Header().Class]; ok {
-		b.WriteString(s)
-	} else {
-		fmt.Fprintf(&b, "CLASS%d", q.Header().Class)
-	}
-	if hasDOBit(msg) {
+	b.WriteString(dnsutil.ClassToString(q.Header().Class))
+	// Msg.Unpack hoists the OPT record's DO bit into the message-level
+	// Security field; Pseudo never holds a *dns.OPT for a query read off the
+	// wire, so the field is the only reliable source.
+	if msg.Security {
 		b.WriteString("/DO")
 	}
+	if msg.CheckingDisabled {
+		b.WriteString("/CD")
+	}
 	return b.String()
-}
-
-// hasDOBit checks whether the message has the DNSSEC OK (DO) bit set.
-func hasDOBit(msg *dns.Msg) bool {
-	// Msg.Unpack decomposes the OPT record: the DO bit is hoisted to the
-	// message-level Security field and Pseudo holds only the individual EDNS
-	// options, never a *dns.OPT. Scanning Pseudo therefore always reported
-	// false for a message read off the wire, so DO=1 and DO=0 queries shared
-	// one cache entry.
-	return msg != nil && msg.Security
 }
 
 // Get retrieves a cached response for the given query.
@@ -156,7 +182,7 @@ func hasDOBit(msg *dns.Msg) bool {
 // block status (domain unblocked or newly blocked) are detected proactively
 // rather than waiting for TTL expiry.
 func (c *Cache) Get(query *dns.Msg) (*Entry, bool) {
-	key := cacheKey(query)
+	key := c.key(query)
 	if key == "" {
 		return nil, false
 	}
@@ -170,7 +196,11 @@ func (c *Cache) Get(query *dns.Msg) (*Entry, bool) {
 	}
 	if entry.IsExpired() {
 		c.mu.Lock()
-		delete(c.entries, key)
+		// Another goroutine may have replaced the entry since the read lock
+		// was released; only remove the one that was found expired.
+		if c.entries[key] == entry {
+			c.removeLocked(key, entry)
+		}
 		c.mu.Unlock()
 		return nil, false
 	}
@@ -217,22 +247,15 @@ func (c *Cache) triggerRefresh(key string, query *dns.Msg) bool {
 // whitelisted marks entries that were resolved via the whitelist resolver.
 // The TTL is computed from the response records, clamped by config limits.
 func (c *Cache) Put(query *dns.Msg, resp *dns.Msg, blocked bool, whitelisted bool) {
-	key := cacheKey(query)
+	key := c.key(query)
 	if key == "" || resp == nil {
 		return
 	}
 
 	ttl := c.computeTTL(resp, blocked)
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	// Evict if at capacity
-	if len(c.entries) >= c.maxEntries {
-		c.evictOldest()
-	}
-
-	// Pack the response into wire-format bytes for independent storage.
+	// Pack the response into wire-format bytes for independent storage. This
+	// is done before taking the lock so readers are not blocked on it.
 	if err := resp.Pack(); err != nil {
 		return // silently skip uncacheable messages
 	}
@@ -240,14 +263,31 @@ func (c *Cache) Put(query *dns.Msg, resp *dns.Msg, blocked bool, whitelisted boo
 	copy(data, resp.Data)
 
 	now := time.Now()
-	c.entries[key] = &Entry{
+	entry := &Entry{
 		Data:        data,
 		Blocked:     blocked,
 		Whitelisted: whitelisted,
-		DNSSEC:      hasDOBit(query),
+		DNSSEC:      query.Security,
 		ExpiresAt:   now.Add(ttl),
 		InsertedAt:  now,
 	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if old, ok := c.entries[key]; ok {
+		// Replacing a key reuses its heap slot; nothing needs evicting.
+		entry.slot = old.slot
+		entry.slot.expiresAt = entry.ExpiresAt
+		heap.Fix(&c.expiry, entry.slot.index)
+	} else {
+		if len(c.entries) >= c.maxEntries {
+			c.evictOldest()
+		}
+		entry.slot = &expirySlot{key: key, expiresAt: entry.ExpiresAt}
+		heap.Push(&c.expiry, entry.slot)
+	}
+	c.entries[key] = entry
 }
 
 // computeTTL determines the cache TTL for a response.
@@ -269,26 +309,20 @@ func (c *Cache) computeTTL(msg *dns.Msg, blocked bool) time.Duration {
 }
 
 // evictOldest removes the entry with the earliest expiration time (TTL-priority
-// eviction). Expired entries are removed immediately when encountered.
-// Must be called with c.mu held.
+// eviction). An expired entry, if any, always has the earliest expiration, so
+// it goes first. Must be called with c.mu held.
 func (c *Cache) evictOldest() {
-	var oldestKey string
-	var oldestTime time.Time
-	first := true
-	for k, v := range c.entries {
-		if v.IsExpired() {
-			delete(c.entries, k)
-			return
-		}
-		if first || v.ExpiresAt.Before(oldestTime) {
-			oldestKey = k
-			oldestTime = v.ExpiresAt
-			first = false
-		}
+	if len(c.expiry) == 0 {
+		return
 	}
-	if oldestKey != "" {
-		delete(c.entries, oldestKey)
-	}
+	s := heap.Pop(&c.expiry).(*expirySlot)
+	delete(c.entries, s.key)
+}
+
+// removeLocked deletes key and its heap slot. Must be called with c.mu held.
+func (c *Cache) removeLocked(key string, e *Entry) {
+	heap.Remove(&c.expiry, e.slot.index)
+	delete(c.entries, key)
 }
 
 // Len returns the current number of entries in the cache.
@@ -302,6 +336,7 @@ func (c *Cache) Len() int {
 func (c *Cache) Flush() {
 	c.mu.Lock()
 	c.entries = make(map[string]*Entry)
+	c.expiry = nil
 	c.mu.Unlock()
 	// Clear in-flight refresh tracking so new refreshes can be triggered.
 	c.refreshing.Clear()
@@ -319,7 +354,7 @@ func (c *Cache) InvalidateIf(pred func(name string, entry *Entry) bool) int {
 	count := 0
 	for key, entry := range c.entries {
 		if pred(keyDomain(key), entry) {
-			delete(c.entries, key)
+			c.removeLocked(key, entry)
 			count++
 		}
 	}
@@ -327,7 +362,7 @@ func (c *Cache) InvalidateIf(pred func(name string, entry *Entry) bool) int {
 }
 
 // keyDomain extracts the domain FQDN from a cache key.
-// Cache keys have the form "lowername/qtype/qclass[/DO]".
+// Cache keys have the form "lowername/qtype/qclass[/DO][/CD][/extra]".
 func keyDomain(key string) string {
 	idx := strings.IndexByte(key, '/')
 	if idx < 0 {
@@ -356,7 +391,8 @@ func cloneMsg(m *dns.Msg) *dns.Msg {
 
 // MakeCachedResponse creates a DNS response from a cached entry,
 // adjusting the reply header to match the original query and updating
-// TTLs to reflect time remaining. Each call returns an independent copy.
+// TTLs to reflect time remaining. Each call returns an independent copy,
+// unpacked (Data is nil). It returns nil if the stored bytes do not unpack.
 func MakeCachedResponse(query *dns.Msg, entry *Entry) *dns.Msg {
 	// Unpack from stored wire bytes -- gives a fresh, independent message.
 	resp := new(dns.Msg)
@@ -387,12 +423,10 @@ func MakeCachedResponse(query *dns.Msg, entry *Entry) *dns.Msg {
 		}
 	}
 
-	// Re-pack so resp.Data reflects all field changes (ID, TTLs, Question).
-	// dns.Msg.WriteTo only calls Pack when len(Data)==0, so we must pack here
-	// to ensure the wire bytes are consistent with the updated struct fields.
-	if err := resp.Pack(); err != nil {
-		return nil
-	}
+	// Data still holds the stored bytes, which no longer match the fields
+	// changed above; clear it so it cannot be sent by mistake. The listeners
+	// pack once after their own EDNS changes.
+	resp.Data = nil
 
 	return resp
 }

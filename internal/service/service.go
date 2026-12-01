@@ -187,3 +187,35 @@ func readLine(reader *bufio.Reader) string {
 	}
 	return strings.TrimSpace(line)
 }
+
+// unsafeUnitChars are the characters a systemd unit file or an OpenWrt procd
+// init script cannot carry in an unquoted path: both split their command
+// lines on whitespace, systemd expands '%' specifiers, and the init script is
+// interpreted by the shell. Paths are written unquoted, so they are rejected
+// up front instead of producing a service that silently fails to start.
+const unsafeUnitChars = " \t\n\r\v\f\"'\\%$`;&|<>()*?[]{}#~!"
+
+// validateUnitPaths reports an error naming the first path that contains a
+// character in unsafeUnitChars or any other control character.
+func validateUnitPaths(paths ...string) error {
+	for _, p := range paths {
+		for _, r := range p {
+			if r < 0x20 || r == 0x7f || strings.ContainsRune(unsafeUnitChars, r) {
+				return fmt.Errorf("path %q contains %q, which cannot be used in a service definition; move it to a path without spaces or shell special characters", p, r)
+			}
+		}
+	}
+	return nil
+}
+
+// validateUnitText reports an error when s (a description written into a
+// service definition line) contains a line break or other control character,
+// which would end the line and start a new directive.
+func validateUnitText(s string) error {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("service label %q contains a control character", s)
+		}
+	}
+	return nil
+}

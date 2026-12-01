@@ -122,3 +122,35 @@ func TestResolveExePath_AutoDetect(t *testing.T) {
 		t.Error("resolveExePath() returned empty string")
 	}
 }
+
+// TestValidateUnitPaths pins that paths a systemd unit or OpenWrt init script
+// would split or expand are rejected before anything is written, instead of
+// producing a service that fails to start.
+func TestValidateUnitPaths(t *testing.T) {
+	for _, ok := range []string{"", "/usr/local/bin/dnsieve", "/etc/dnsieve/config.toml", "/opt/dns-ieve_2/v1.2+x@y:z"} {
+		if err := validateUnitPaths(ok); err != nil {
+			t.Errorf("validateUnitPaths(%q) = %v, want nil", ok, err)
+		}
+	}
+	for _, bad := range []string{
+		"/opt/my dns/config.toml", // whitespace splits the command line
+		"/etc/dnsieve%h/config",   // systemd specifier
+		"/tmp/$(reboot)",          // shell expansion in the init script
+		"/tmp/a;b",
+		"/tmp/quote\"d",
+		"/tmp/line\nExecStartPre=/bin/false",
+	} {
+		if err := validateUnitPaths("/usr/bin/dnsieve", bad); err == nil {
+			t.Errorf("validateUnitPaths(%q) = nil, want an error", bad)
+		}
+	}
+}
+
+func TestValidateUnitText(t *testing.T) {
+	if err := validateUnitText("DNSieve DNS Filtering Proxy (home lab)"); err != nil {
+		t.Errorf("plain label rejected: %v", err)
+	}
+	if err := validateUnitText("x\nExecStartPre=/bin/false"); err == nil {
+		t.Error("a label with a line break must be rejected")
+	}
+}

@@ -8,7 +8,6 @@ import (
 	"net/netip"
 
 	"codeberg.org/miekg/dns"
-	"codeberg.org/miekg/dns/dnsutil"
 	"codeberg.org/miekg/dns/rdata"
 )
 
@@ -81,8 +80,11 @@ func makeSynthesizedSOA(ownerName string) *dns.SOA {
 
 // InspectResult holds the outcome of inspecting a DNS response.
 type InspectResult struct {
-	Blocked   bool // A blocking signal was detected
-	ServFail  bool // Server failure (SERVFAIL rcode)
+	Blocked bool // A blocking signal was detected
+	// ServFail marks a server-side failure: the reply says nothing about the
+	// name, so it is never selected as an answer or cached. SERVFAIL is one;
+	// see InspectResponse for the full set.
+	ServFail  bool
 	NXDomain  bool // NXDOMAIN rcode (may or may not be block)
 	HasDNSSEC bool // Response contains DNSSEC data (RRSIG in Answer/Authority, or AD=1)
 	Rcode     int  // Raw DNS rcode
@@ -98,7 +100,16 @@ type InspectResult struct {
 //
 // NOT treated as blocked:
 //   - NXDOMAIN with Authority section (contains SOA) = genuine NXDOMAIN
-//   - SERVFAIL = server error (not a block signal)
+//
+// Server failures (ServFail), never an answer and never cached:
+//   - any rcode other than NOERROR, NXDOMAIN and REFUSED: SERVFAIL, FORMERR
+//     and NOTIMP (the upstream could not process the query), the dynamic
+//     update and DSO rcodes (meaningless for a query, so a sign of a broken
+//     upstream), the EDNS/TSIG/TKEY rcodes from 16 up including BADCOOKIE
+//     (RFC 7873 s5.4: retry), and unassigned values
+//   - TC=1: an incomplete answer (the plain-DNS client has already retried
+//     over TCP, and DoT/DoH never truncate)
+//   - an opcode other than QUERY, which is all DNSieve sends
 func InspectResponse(msg *dns.Msg) InspectResult {
 	if msg == nil {
 		return InspectResult{ServFail: true, Rcode: dns.RcodeServerFailure}
@@ -106,15 +117,13 @@ func InspectResponse(msg *dns.Msg) InspectResult {
 
 	result := InspectResult{Rcode: int(msg.Rcode)}
 
-	// SERVFAIL
-	if msg.Rcode == dns.RcodeServerFailure {
+	switch msg.Rcode {
+	case dns.RcodeSuccess, dns.RcodeNameError, dns.RcodeRefused:
+	default:
 		result.ServFail = true
 		return result
 	}
-
-	// BADCOOKIE (RFC 7873 Section 5.4): treat as a retryable server error.
-	// Must not be cached or selected as a valid upstream response.
-	if msg.Rcode == dns.RcodeBadCookie {
+	if msg.Truncated || msg.Opcode != dns.OpcodeQuery {
 		result.ServFail = true
 		return result
 	}
@@ -159,17 +168,6 @@ func InspectResponse(msg *dns.Msg) InspectResult {
 	return result
 }
 
-// InspectWireResponse parses raw wire-format DNS bytes and inspects them.
-// Returns the parsed message (if successful) and the inspection result.
-func InspectWireResponse(buf []byte) (*dns.Msg, InspectResult) {
-	msg := new(dns.Msg)
-	msg.Data = buf
-	if err := msg.Unpack(); err != nil {
-		return nil, InspectResult{ServFail: true, Rcode: dns.RcodeServerFailure}
-	}
-	return msg, InspectResponse(msg)
-}
-
 // hasDNSSECData returns true if the response carries DNSSEC data: either the
 // AD (Authenticated Data) bit is set (upstream has validated the chain), or
 // RRSIG records are present in the Answer or Authority section (upstream
@@ -212,8 +210,7 @@ func isBlockedIPv6(addr netip.Addr) bool {
 // The blockedBy parameter identifies the upstream that signalled the block
 // (e.g., "dns.quad9.net"). Pass empty string for cached blocked responses.
 func MakeBlockedResponse(query *dns.Msg, mode string, blockedBy string) *dns.Msg {
-	resp := new(dns.Msg)
-	dnsutil.SetReply(resp, query)
+	resp := NewReply(query)
 	resp.Authoritative = false
 	resp.RecursionAvailable = true
 
@@ -287,24 +284,6 @@ func MakeBlockedResponse(query *dns.Msg, mode string, blockedBy string) *dns.Msg
 	}
 
 	return resp
-}
-
-// AllServersAgree checks whether all non-error responses agree on being
-// NXDOMAIN. Returns true only if every result has NXDomain=true and
-// Blocked=false (genuine NXDOMAIN, not a block).
-func AllServersAgree(results []InspectResult) bool {
-	if len(results) == 0 {
-		return false
-	}
-	for _, r := range results {
-		if r.ServFail {
-			continue // skip server errors
-		}
-		if !r.NXDomain || r.Blocked {
-			return false // either not NXDOMAIN or a blocked NXDOMAIN (e.g. Quad9)
-		}
-	}
-	return true
 }
 
 // ExtractMinTTL returns the minimum TTL from all answer and authority

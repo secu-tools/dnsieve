@@ -12,6 +12,8 @@ import (
 
 	"codeberg.org/miekg/dns"
 	"codeberg.org/miekg/dns/dnsutil"
+
+	"github.com/secu-tools/dnsieve/internal/testutil"
 )
 
 // countingTLSServer starts a DoT test server that counts accepted connections.
@@ -20,7 +22,7 @@ import (
 func countingTLSServer(t *testing.T, handler func(q *dns.Msg) *dns.Msg) (addr string, accepts func() int64) {
 	t.Helper()
 	var count atomic.Int64
-	addr = startTLSDNSServerHook(t, generateSelfSignedCert(t), handler, func(net.Conn) {
+	addr = startTLSDNSServerHook(t, testutil.SelfSignedCert(t).TLS, handler, func(net.Conn) {
 		count.Add(1)
 	})
 	return addr, count.Load
@@ -123,7 +125,7 @@ func TestDoTConcurrentQueriesBoundedByPool(t *testing.T) {
 // redial transparently rather than surfacing an error.
 func TestDoTRecoversFromServerClosedConnection(t *testing.T) {
 	var conns sync.Map // net.Conn -> struct{}
-	addr := startTLSDNSServerHook(t, generateSelfSignedCert(t), makeSuccessResponse, func(conn net.Conn) {
+	addr := startTLSDNSServerHook(t, testutil.SelfSignedCert(t).TLS, makeSuccessResponse, func(conn net.Conn) {
 		conns.Store(conn, struct{}{})
 	})
 	c := newTestDoTClient(t, addr)
@@ -161,8 +163,8 @@ func TestDoTDoesNotPoolConnectionAfterError(t *testing.T) {
 		t.Fatal("expected an error when the server closes without responding")
 	}
 
-	if got := c.pool.get(addr); got != nil {
-		t.Error("a failed connection was returned to the pool")
+	if n := c.pool.liveLen(); n != 0 {
+		t.Errorf("the pool kept %d failed connection(s)", n)
 	}
 }
 
@@ -234,7 +236,7 @@ func TestDoTAbandonedClientReleasesConnections(t *testing.T) {
 		t.Fatalf("NewDoTClient: %v", err)
 	}
 	// Shorten the idle window so the test does not wait defaultIdleTimeout.
-	c.pool = newConnPool(defaultMaxIdleConns, 20*time.Millisecond)
+	c.pool.idleTimeout = 20 * time.Millisecond
 
 	if _, err := query(c, "example.com."); err != nil {
 		t.Fatalf("query: %v", err)
@@ -269,15 +271,18 @@ func TestDoTCloseReleasesPooledConnections(t *testing.T) {
 
 	c.Close()
 
-	if got := c.pool.get(addr); got != nil {
-		t.Error("Close() left a connection in the pool")
+	if n := c.pool.liveLen(); n != 0 {
+		t.Errorf("Close() left %d connection(s) in the pool", n)
+	}
+	if _, err := query(c, "example.com."); err == nil {
+		t.Error("a query after Close() must fail")
 	}
 	c.Close() // must be safe to call twice
 }
 
-// Guards the retry path: ExchangeWithConn aliases its reply buffer onto
-// msg.Data, so a failed attempt can leave the query bytes overwritten and the
-// retry would transmit them. Query clears Data so the retry re-packs.
+// Guards the retry path: a reply whose ID matches no query breaks the
+// connection, and the retry on a fresh connection must transmit this query,
+// not stale bytes from the failed attempt.
 func TestDoTRetryAfterPooledFailureSendsCorrectQuery(t *testing.T) {
 	var n atomic.Int64
 	var lastQname atomic.Value
@@ -341,5 +346,63 @@ func TestDoTQueryClearsDataForRepack(t *testing.T) {
 	// The answer must correspond to the question actually asked.
 	if len(resp.Question) > 0 && resp.Question[0].Header().Name != "check.example.com." {
 		t.Errorf("response question = %q, want check.example.com.", resp.Question[0].Header().Name)
+	}
+}
+
+// TestDoTPipelinesBurstOverTLS pins pipelining end to end over real TLS: a
+// cold burst of concurrent queries shares connections (maxPipelined queries
+// each) instead of opening one per query.
+func TestDoTPipelinesBurstOverTLS(t *testing.T) {
+	addr, accepts := countingTLSServer(t, makeSuccessResponse)
+	c := newTestDoTClient(t, addr)
+
+	const n = 2 * maxPipelined
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, err := query(c, "example.com.")
+			if err != nil {
+				t.Errorf("query: %v", err)
+				return
+			}
+			if len(resp.Answer) == 0 {
+				t.Error("empty response")
+			}
+		}()
+	}
+	wg.Wait()
+	if got := accepts(); got > 2 {
+		t.Errorf("server accepted %d connections for a burst of %d, want at most 2", got, n)
+	}
+}
+
+// TestDoTQueryRetriesWhenSharedConnectionDies pins the retry path under
+// pipelining: when the upstream drops a connection carrying several queries,
+// every one of them is retried once on a fresh connection and succeeds.
+func TestDoTQueryRetriesWhenSharedConnectionDies(t *testing.T) {
+	var n atomic.Int64
+	addr, accepts := countingTLSServer(t, func(q *dns.Msg) *dns.Msg {
+		if n.Add(1) == 1 {
+			return nil // the server closes the connection without answering
+		}
+		return makeSuccessResponse(q)
+	})
+	c := newTestDoTClient(t, addr)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := query(c, "example.com."); err != nil {
+				t.Errorf("query should succeed on retry, got: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := accepts(); got < 2 {
+		t.Errorf("server accepted %d connections, want a fresh one after the drop", got)
 	}
 }

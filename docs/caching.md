@@ -11,7 +11,7 @@ the cache sits in the query pipeline see
 ## Overview
 
 DNSieve keeps a single in-memory cache shared by all query paths, keyed by
-the DNS question (name + type + DO bit). Each entry stores the wire-format
+the DNS question (name + type + class, plus the DO and CD bits). Each entry stores the wire-format
 response plus metadata (expiry, Blocked / Whitelisted / DNSSEC flags).
 
 - **Single cache**: whitelist, blocked, and general responses share one map,
@@ -41,13 +41,15 @@ Each entry uses roughly 500-1500 bytes depending on response size:
 ## Cache Key Format
 
 ```
-<lowercased-fqdn>/<qtype>/<qclass>[/DO]
+<lowercased-fqdn>/<qtype>/<qclass>[/DO][/CD]
 ```
 
 Example: `example.com./A/IN`, or `example.com./A/IN/DO` for a DO=1 query.
 
-- **Case-insensitive**: names are lowercased (RFC 4343).
+- **Case-insensitive**: names are lowercased (RFC 4343), ASCII letters only.
 - **Type-segregated**: A and AAAA for the same name are separate entries.
+- **CD-segregated**: a CD=1 query asks the upstream to skip DNSSEC
+  validation, so its answer is never served to CD=0 clients (RFC 4035 s4.7).
 - **DO-bit segregated**: DO=0 and DO=1 queries use different keys (RFC 3225),
   so DNSSEC and non-DNSSEC clients never see each other's responses.
 - **Unknown types/classes**: encoded numerically as `TYPEn`/`CLASSn`.

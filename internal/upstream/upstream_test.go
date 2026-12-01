@@ -24,6 +24,12 @@ import (
 	"github.com/secu-tools/dnsieve/internal/domainlist"
 	"github.com/secu-tools/dnsieve/internal/edns"
 	"github.com/secu-tools/dnsieve/internal/logging"
+	"github.com/secu-tools/dnsieve/internal/testutil"
+)
+
+// Shared test helpers; see internal/testutil.
+var (
+	makeQuery = testutil.Query
 )
 
 // mockClient implements the Client interface for testing.
@@ -77,13 +83,8 @@ func (m *mockClient) String() string {
 }
 func (m *mockClient) Close() {}
 
-func makeQuery(name string, qtype uint16) *dns.Msg {
-	return dnsutil.SetQuestion(new(dns.Msg), dnsutil.Fqdn(name), qtype)
-}
-
 func makeNormalResp(query *dns.Msg) *dns.Msg {
-	resp := new(dns.Msg)
-	dnsutil.SetReply(resp, query)
+	resp := dnsmsg.NewReply(query)
 	resp.Answer = append(resp.Answer, &dns.A{
 		Hdr: dns.Header{Name: query.Question[0].Header().Name, Class: dns.ClassINET, TTL: 300},
 		A:   rdata.A{Addr: netip.MustParseAddr("93.184.216.34")},
@@ -92,8 +93,7 @@ func makeNormalResp(query *dns.Msg) *dns.Msg {
 }
 
 func makeBlockedResp(query *dns.Msg) *dns.Msg {
-	resp := new(dns.Msg)
-	dnsutil.SetReply(resp, query)
+	resp := dnsmsg.NewReply(query)
 	resp.Answer = append(resp.Answer, &dns.A{
 		Hdr: dns.Header{Name: query.Question[0].Header().Name, Class: dns.ClassINET, TTL: 300},
 		A:   rdata.A{Addr: netip.AddrFrom4([4]byte{})},
@@ -102,8 +102,7 @@ func makeBlockedResp(query *dns.Msg) *dns.Msg {
 }
 
 func makeNXDomainResp(query *dns.Msg, withSOA bool) *dns.Msg {
-	resp := new(dns.Msg)
-	dnsutil.SetReply(resp, query)
+	resp := dnsmsg.NewReply(query)
 	resp.Rcode = dns.RcodeNameError
 	if withSOA {
 		resp.Ns = append(resp.Ns, &dns.SOA{
@@ -286,14 +285,14 @@ func TestResolve_AllServerErrors(t *testing.T) {
 	r := newTestResolverWithClients(clients)
 	result := r.Resolve(context.Background(), query)
 
-	if result.BestResponse == nil {
-		t.Fatal("should still return SERVFAIL")
-	}
-	if result.BestResponse.Rcode != dns.RcodeServerFailure {
-		t.Error("should return SERVFAIL when all upstreams fail")
+	// No usable answer: BestResponse is nil and the server builds the
+	// SERVFAIL from the client's query.
+	if result.BestResponse != nil {
+		t.Fatalf("BestResponse should be nil when all upstreams fail, got rcode %s",
+			dns.RcodeToString[result.BestResponse.Rcode])
 	}
 	if result.Cacheable {
-		t.Error("SERVFAIL should not be cacheable")
+		t.Error("a total failure must not be cacheable")
 	}
 }
 
@@ -367,15 +366,13 @@ func TestResolve_SlowBlockDetection(t *testing.T) {
 func TestResolve_PriorityOrder(t *testing.T) {
 	query := makeQuery("example.com", dns.TypeA)
 
-	resp1 := new(dns.Msg)
-	dnsutil.SetReply(resp1, query)
+	resp1 := dnsmsg.NewReply(query)
 	resp1.Answer = append(resp1.Answer, &dns.A{
 		Hdr: dns.Header{Name: query.Question[0].Header().Name, Class: dns.ClassINET, TTL: 300},
 		A:   rdata.A{Addr: netip.MustParseAddr("1.1.1.1")},
 	})
 
-	resp2 := new(dns.Msg)
-	dnsutil.SetReply(resp2, query)
+	resp2 := dnsmsg.NewReply(query)
 	resp2.Answer = append(resp2.Answer, &dns.A{
 		Hdr: dns.Header{Name: query.Question[0].Header().Name, Class: dns.ClassINET, TTL: 300},
 		A:   rdata.A{Addr: netip.MustParseAddr("2.2.2.2")},
@@ -472,7 +469,7 @@ func TestResolve_UpstreamTimeoutWarning(t *testing.T) {
 }
 
 // TestResolve_SlowUpstreamWarningInJSONMode verifies that the slow upstream
-// warning now appears in JSON output (was previously WarnfText, JSON-only suppressed).
+// warning appears in JSON output.
 func TestResolve_SlowUpstreamWarningInJSONMode(t *testing.T) {
 	query := makeQuery("example.com", dns.TypeA)
 	clients := []Client{
@@ -661,14 +658,11 @@ func TestResolve_EmptyClients(t *testing.T) {
 	r := newTestResolverWithClients([]Client{})
 	result := r.Resolve(context.Background(), query)
 
-	if result.BestResponse == nil {
-		t.Fatal("expected non-nil response even with no clients")
-	}
-	if result.BestResponse.Rcode != dns.RcodeServerFailure {
-		t.Errorf("expected SERVFAIL with no clients, got rcode=%d", result.BestResponse.Rcode)
+	if result.BestResponse != nil {
+		t.Fatalf("expected no response with no clients, got rcode=%d", result.BestResponse.Rcode)
 	}
 	if result.Cacheable {
-		t.Error("SERVFAIL should not be cacheable")
+		t.Error("an empty result should not be cacheable")
 	}
 }
 
@@ -702,31 +696,6 @@ func TestNewPlainClient_EmptyAddress(t *testing.T) {
 	if err == nil {
 		t.Error("expected error for empty plain DNS address")
 	}
-}
-
-func TestResolve_SERVFAIL_QuestionPreserved(t *testing.T) {
-	// When all upstreams fail, the SERVFAIL returned by Resolve should carry
-	// the original query's question section.
-	query := makeQuery("fail.example.com", dns.TypeA)
-	query.ID = 9001
-
-	clients := []Client{
-		&mockClient{name: "err1", err: fmt.Errorf("timeout")},
-		&mockClient{name: "err2", err: fmt.Errorf("connection refused")},
-	}
-
-	r := newTestResolverWithClients(clients)
-	result := r.Resolve(context.Background(), query)
-
-	if result.BestResponse == nil {
-		t.Fatal("expected non-nil SERVFAIL response")
-	}
-	if result.BestResponse.Rcode != dns.RcodeServerFailure {
-		t.Errorf("expected SERVFAIL, got rcode=%d", result.BestResponse.Rcode)
-	}
-	// The SERVFAIL from selectResult may or may not have the Question set
-	// (makeServFail has no template when all fail); HandleQuery is responsible
-	// for filling it in. Just verify the resolver itself doesn't panic.
 }
 
 func inspectOK() dnsmsg.InspectResult { return dnsmsg.InspectResult{} }
@@ -845,8 +814,7 @@ func TestNewDoHClient_EmptyURL_Second(t *testing.T) {
 func TestResolve_IPv6_AAAA_Normal(t *testing.T) {
 	query := makeQuery("ipv6.example.com", dns.TypeAAAA)
 
-	resp := new(dns.Msg)
-	dnsutil.SetReply(resp, query)
+	resp := dnsmsg.NewReply(query)
 	resp.Answer = append(resp.Answer, &dns.AAAA{
 		Hdr:  dns.Header{Name: "ipv6.example.com.", Class: dns.ClassINET, TTL: 300},
 		AAAA: rdata.AAAA{Addr: netip.MustParseAddr("2001:db8::1")},
@@ -874,8 +842,7 @@ func TestResolve_IPv6_AAAA_Normal(t *testing.T) {
 func TestResolve_IPv6_AAAA_Blocked(t *testing.T) {
 	query := makeQuery("blocked6.example.com", dns.TypeAAAA)
 
-	resp := new(dns.Msg)
-	dnsutil.SetReply(resp, query)
+	resp := dnsmsg.NewReply(query)
 	resp.Answer = append(resp.Answer, &dns.AAAA{
 		Hdr:  dns.Header{Name: "blocked6.example.com.", Class: dns.ClassINET, TTL: 300},
 		AAAA: rdata.AAAA{Addr: netip.IPv6Unspecified()},
@@ -897,8 +864,7 @@ func TestResolve_IPv6_AAAA_Blocked(t *testing.T) {
 func TestResolve_IPv4_Blocked_ZeroAddr(t *testing.T) {
 	query := makeQuery("blocked4.example.com", dns.TypeA)
 
-	resp := new(dns.Msg)
-	dnsutil.SetReply(resp, query)
+	resp := dnsmsg.NewReply(query)
 	resp.Answer = append(resp.Answer, &dns.A{
 		Hdr: dns.Header{Name: "blocked4.example.com.", Class: dns.ClassINET, TTL: 300},
 		A:   rdata.A{Addr: netip.AddrFrom4([4]byte{})},
@@ -921,8 +887,7 @@ func TestResolve_IPv4_Blocked_ZeroAddr(t *testing.T) {
 // (AD=1), simulating an upstream that validated DNSSEC. AD=1 survives the
 // pack/unpack round-trip in mockClient.
 func makeDNSSECResp(query *dns.Msg, ip string) *dns.Msg {
-	resp := new(dns.Msg)
-	dnsutil.SetReply(resp, query)
+	resp := dnsmsg.NewReply(query)
 	resp.AuthenticatedData = true
 	resp.Answer = append(resp.Answer, &dns.A{
 		Hdr: dns.Header{Name: query.Question[0].Header().Name, Class: dns.ClassINET, TTL: 300},
@@ -1000,15 +965,13 @@ func TestResolve_DNSSEC_PrefersFirstDNSSEC(t *testing.T) {
 func TestResolve_DNSSEC_FallbackToFirstValid(t *testing.T) {
 	query := makeQuery("example.com", dns.TypeA)
 
-	resp1 := new(dns.Msg)
-	dnsutil.SetReply(resp1, query)
+	resp1 := dnsmsg.NewReply(query)
 	resp1.Answer = append(resp1.Answer, &dns.A{
 		Hdr: dns.Header{Name: query.Question[0].Header().Name, Class: dns.ClassINET, TTL: 300},
 		A:   rdata.A{Addr: netip.MustParseAddr("1.1.1.1")},
 	})
 
-	resp2 := new(dns.Msg)
-	dnsutil.SetReply(resp2, query)
+	resp2 := dnsmsg.NewReply(query)
 	resp2.Answer = append(resp2.Answer, &dns.A{
 		Hdr: dns.Header{Name: query.Question[0].Header().Name, Class: dns.ClassINET, TTL: 300},
 		A:   rdata.A{Addr: netip.MustParseAddr("2.2.2.2")},
@@ -1484,14 +1447,13 @@ func TestResolve_SlowUpstreamWarning_IDN_UsesPunycode(t *testing.T) {
 
 // makeBadCookieResp creates a response with RCODE 23 (BADCOOKIE).
 func makeBadCookieResp(query *dns.Msg) *dns.Msg {
-	resp := new(dns.Msg)
-	dnsutil.SetReply(resp, query)
+	resp := dnsmsg.NewReply(query)
 	resp.Rcode = dns.RcodeBadCookie
 	return resp
 }
 
 // TestResolve_BadCookie_NotCacheable verifies that when all upstreams return
-// BADCOOKIE, the result is SERVFAIL and not cacheable.
+// BADCOOKIE, no response is selected and the result is not cacheable.
 func TestResolve_BadCookie_NotCacheable(t *testing.T) {
 	query := makeQuery("example.com", dns.TypeA)
 	clients := []Client{
@@ -1502,11 +1464,10 @@ func TestResolve_BadCookie_NotCacheable(t *testing.T) {
 	r := newTestResolverWithClients(clients)
 	result := r.Resolve(context.Background(), query)
 
-	if result.BestResponse == nil {
-		t.Fatal("expected a SERVFAIL response")
-	}
-	if result.BestResponse.Rcode != dns.RcodeServerFailure {
-		t.Errorf("expected SERVFAIL, got %s", dns.RcodeToString[result.BestResponse.Rcode])
+	// BADCOOKIE is a retryable error, never an answer: nothing is selected
+	// and the server answers SERVFAIL from the client's query.
+	if result.BestResponse != nil {
+		t.Errorf("expected no response, got %s", dns.RcodeToString[result.BestResponse.Rcode])
 	}
 	if result.Cacheable {
 		t.Error("BADCOOKIE result should not be cacheable")
@@ -1539,7 +1500,7 @@ func TestResolve_BadCookie_OneGoodUpstream(t *testing.T) {
 }
 
 // TestResolve_BadCookie_AllUpstreams verifies that when ALL upstreams
-// return BADCOOKIE, the resolver produces SERVFAIL (not a cached error).
+// return BADCOOKIE, the resolver selects nothing (not a cached error).
 func TestResolve_BadCookie_AllUpstreams(t *testing.T) {
 	query := makeQuery("example.com", dns.TypeA)
 	clients := []Client{
@@ -1551,54 +1512,12 @@ func TestResolve_BadCookie_AllUpstreams(t *testing.T) {
 	r := newTestResolverWithClients(clients)
 	result := r.Resolve(context.Background(), query)
 
-	if result.BestResponse == nil {
-		t.Fatal("expected a response")
-	}
-	if result.BestResponse.Rcode != dns.RcodeServerFailure {
-		t.Errorf("expected SERVFAIL when all upstreams return BADCOOKIE, got %s",
+	if result.BestResponse != nil {
+		t.Errorf("expected no response when all upstreams return BADCOOKIE, got %s",
 			dns.RcodeToString[result.BestResponse.Rcode])
 	}
 	if result.Cacheable {
 		t.Error("all-BADCOOKIE result should not be cacheable")
-	}
-}
-
-// =============================================================================
-// makeServFail edge cases
-// =============================================================================
-
-// TestMakeServFail_AllNilResults verifies SERVFAIL is returned when all
-// results are nil (all upstreams timed out).
-func TestMakeServFail_AllNilResults(t *testing.T) {
-	result := makeServFail([]*Result{nil, nil, nil})
-	if result == nil {
-		t.Fatal("expected SERVFAIL response")
-	}
-	if result.Rcode != dns.RcodeServerFailure {
-		t.Errorf("expected SERVFAIL, got %s", dns.RcodeToString[result.Rcode])
-	}
-}
-
-// TestMakeServFail_WithTemplate verifies SERVFAIL preserves query ID and
-// question from the first available template.
-func TestMakeServFail_WithTemplate(t *testing.T) {
-	query := makeQuery("example.com", dns.TypeA)
-	resp := makeNormalResp(query)
-	resp.ID = 9999
-	results := []*Result{
-		nil,
-		{Msg: resp, Err: errors.New("upstream error")},
-	}
-
-	sf := makeServFail(results)
-	if sf == nil {
-		t.Fatal("expected SERVFAIL response")
-	}
-	if sf.ID != 9999 {
-		t.Errorf("expected ID=9999, got %d", sf.ID)
-	}
-	if sf.Rcode != dns.RcodeServerFailure {
-		t.Errorf("expected SERVFAIL rcode")
 	}
 }
 
@@ -1670,8 +1589,7 @@ type recordingWLClient struct{ got *dns.Msg }
 
 func (c *recordingWLClient) Query(_ context.Context, m *dns.Msg) (*dns.Msg, error) {
 	c.got = m
-	r := new(dns.Msg)
-	dnsutil.SetReply(r, m)
+	r := dnsmsg.NewReply(m)
 	return r, nil
 }
 func (c *recordingWLClient) String() string { return "https://whitelist.example/dns-query" }
@@ -1734,8 +1652,7 @@ func (c *slowCapturingClient) Query(ctx context.Context, m *dns.Msg) (*dns.Msg, 
 		return nil, ctx.Err()
 	}
 	close(c.done)
-	r := new(dns.Msg)
-	dnsutil.SetReply(r, m)
+	r := dnsmsg.NewReply(m)
 	return r, nil
 }
 func (c *slowCapturingClient) String() string { return "slow.example:853" }
@@ -1752,8 +1669,7 @@ func (c *slowCapturingClient) capturedCtx() context.Context {
 type blockedAnswerClient struct{}
 
 func (c *blockedAnswerClient) Query(_ context.Context, m *dns.Msg) (*dns.Msg, error) {
-	r := new(dns.Msg)
-	dnsutil.SetReply(r, m)
+	r := dnsmsg.NewReply(m)
 	r.Answer = append(r.Answer, &dns.A{
 		Hdr: dns.Header{Name: m.Question[0].Header().Name, Class: dns.ClassINET, TTL: 60},
 		A:   rdata.A{Addr: netip.AddrFrom4([4]byte{})},

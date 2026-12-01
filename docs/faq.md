@@ -35,7 +35,7 @@ No. DNSieve is a forwarding proxy and does not validate DNSSEC signatures. Howev
   signed records even when the client did not request DNSSEC.
 - When multiple upstreams respond, DNSieve prefers a DNSSEC response (RRSIG or
   AD=1) over an unsigned one.
-- Cache entries are segregated by the DO bit so DNSSEC-aware and non-DNSSEC
+- Cache entries are segregated by the DO and CD bits so DNSSEC-aware and non-DNSSEC
   clients both receive correct responses.
 
 See [docs/protocol.md -- DO Bit](protocol.md#do-bit-rfc-3225) for full details.

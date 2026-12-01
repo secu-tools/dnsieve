@@ -13,6 +13,7 @@ import (
 
 	"github.com/secu-tools/dnsieve/internal/cache"
 	"github.com/secu-tools/dnsieve/internal/config"
+	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 	"github.com/secu-tools/dnsieve/internal/logging"
 	"github.com/secu-tools/dnsieve/internal/upstream"
 )
@@ -68,8 +69,7 @@ func FuzzHandleQuery(f *testing.F) {
 		c := cache.New(100, 3600, 5, 0)
 
 		// Build a mock upstream that returns a normal response
-		mockResp := new(dns.Msg)
-		dnsutil.SetReply(mockResp, msg)
+		mockResp := dnsmsg.NewReply(msg)
 		if len(msg.Question) > 0 && dns.RRToType(msg.Question[0]) == dns.TypeA {
 			mockResp.Answer = append(mockResp.Answer, &dns.A{
 				Hdr: dns.Header{Name: msg.Question[0].Header().Name, Class: dns.ClassINET, TTL: 300},
@@ -120,8 +120,7 @@ func FuzzHandleQueryDomainNames(f *testing.F) {
 		logger := logging.NewStdoutOnly(logging.DefaultConfig(), "test-fuzz")
 		c := cache.New(100, 3600, 5, 0)
 
-		mockResp := new(dns.Msg)
-		dnsutil.SetReply(mockResp, query)
+		mockResp := dnsmsg.NewReply(query)
 		mockResp.Answer = append(mockResp.Answer, &dns.A{
 			Hdr: dns.Header{Name: query.Question[0].Header().Name, Class: dns.ClassINET, TTL: 300},
 			A:   rdata.A{Addr: netip.MustParseAddr("93.184.216.34")},
@@ -177,8 +176,7 @@ func FuzzHandleQueryWithCacheRefresh(f *testing.F) {
 		query.RecursionDesired = true
 
 		// Response with a 1s TTL so it quickly hits the refresh threshold.
-		mockResp := new(dns.Msg)
-		dnsutil.SetReply(mockResp, query)
+		mockResp := dnsmsg.NewReply(query)
 		if len(query.Question) > 0 {
 			mockResp.Answer = append(mockResp.Answer, &dns.A{
 				Hdr: dns.Header{Name: query.Question[0].Header().Name, Class: dns.ClassINET, TTL: 1},
@@ -246,8 +244,7 @@ func FuzzHandleQueryIPv6(f *testing.F) {
 		logger := logging.NewStdoutOnly(logging.DefaultConfig(), "fuzz-ipv6")
 		c := cache.New(100, 3600, 5, 0)
 
-		mockResp := new(dns.Msg)
-		dnsutil.SetReply(mockResp, msg)
+		mockResp := dnsmsg.NewReply(msg)
 		if len(msg.Question) > 0 {
 			switch dns.RRToType(msg.Question[0]) {
 			case dns.TypeAAAA:

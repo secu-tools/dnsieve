@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -130,10 +131,14 @@ type Logger struct {
 	currentSize int64
 	module      string
 
-	// minLevel is the cached minimum of stdoutMin and fileMin. It is used as
-	// an unguarded fast-path check in Infof/Warnf/etc. to avoid a mutex
-	// acquire when all outputs would filter the message anyway.
-	minLevel Level
+	// minLevel (the minimum of stdoutMin and fileMin), jsonOn and
+	// stdoutJSONOn are lock-free copies of the output settings, read on every
+	// query by Debugf/Infof/..., LogEvent and IsJSONEnabled without taking mu.
+	// They are atomic because rotate rewrites the outputs at runtime, under
+	// mu, while those readers run. updateMinLevel refreshes all three.
+	minLevel     atomic.Int32
+	jsonOn       atomic.Bool
+	stdoutJSONOn atomic.Bool
 
 	// stdout output
 	stdoutWriter io.Writer // non-nil when stdout is active
@@ -302,9 +307,10 @@ func (l *Logger) applyFileWriter(w io.Writer) {
 	l.fileMin = minLvl
 }
 
-// updateMinLevel refreshes the cached minLevel field to be the minimum
-// across all active output destinations. Must be called whenever the
-// stdout/file writers or their minimum levels change.
+// updateMinLevel refreshes the lock-free copies of the output settings:
+// minLevel, the minimum across all active output destinations, and the
+// JSON-enabled flags. Must be called whenever the stdout/file writers, their
+// formats or their minimum levels change.
 func (l *Logger) updateMinLevel() {
 	// LevelFatal is the ceiling: with no destination attached, nothing below
 	// Fatal is worth formatting.
@@ -315,7 +321,10 @@ func (l *Logger) updateMinLevel() {
 	if l.fileWriter != nil && l.fileMin < lvl {
 		lvl = l.fileMin
 	}
-	l.minLevel = lvl
+	l.minLevel.Store(int32(lvl))
+	stdoutJSON := l.stdoutWriter != nil && l.stdoutJSON
+	l.stdoutJSONOn.Store(stdoutJSON)
+	l.jsonOn.Store(stdoutJSON || (l.fileWriter != nil && l.fileJSON))
 }
 
 // SetLevel sets the minimum log level for all active output destinations.
@@ -331,11 +340,6 @@ func (l *Logger) SetLevel(level Level) {
 		l.fileMin = level
 	}
 	l.updateMinLevel()
-}
-
-// SetLevelFromString sets the minimum log level from a string.
-func (l *Logger) SetLevelFromString(s string) {
-	l.SetLevel(ParseLevel(s))
 }
 
 // openFile opens (or creates) the log file and configures the text/JSON writers.
@@ -459,7 +463,6 @@ type logEntry struct {
 	level    Level
 	msg      string        // raw message; used for text line formatting and general JSON events
 	event    *Event        // non-nil for structured dns_query events
-	textOnly bool          // when true, the entry is never written to JSON outputs
 	jsonOnly bool          // when true, the entry is never written to text outputs (dns_query events)
 	done     chan struct{} // non-nil: Flush sentinel; worker closes it when reached
 }
@@ -475,7 +478,7 @@ func (l *Logger) writeEntry(entry logEntry) {
 	if !entry.jsonOnly {
 		l.writeText(entry.level, l.formatLine(entry.level.String(), entry.msg))
 	}
-	if !entry.textOnly && (l.stdoutJSON || l.fileJSON) {
+	if l.stdoutJSON || l.fileJSON {
 		ev := entry.event
 		if ev == nil {
 			ev = NewGeneralEvent(entry.level, l.module, entry.msg)
@@ -525,44 +528,18 @@ func (l *Logger) logMsg(levelVal Level, msg string) {
 	l.enqueue(logEntry{level: levelVal, msg: msg})
 }
 
-// logTextOnly enqueues a message for writing only to text-format (non-JSON)
-// outputs. Used for verbose per-query messages already captured in JSON events.
-func (l *Logger) logTextOnly(levelVal Level, msg string) {
-	l.enqueue(logEntry{level: levelVal, msg: msg, textOnly: true})
-}
-
-// hasTextOutput returns true when at least one text-format (non-JSON) output
-// is active and accepts messages at the given level.
-// May be called without the mutex as an optimistic fast-path check.
-func (l *Logger) hasTextOutput(levelVal Level) bool {
-	if l.stdoutWriter != nil && !l.stdoutJSON && l.stdoutMin <= levelVal {
-		return true
-	}
-	if l.fileWriter != nil && !l.fileJSON && l.fileMin <= levelVal {
-		return true
-	}
-	return false
-}
-
 // IsJSONEnabled reports whether any JSON output destination is configured.
 // Callers may use this to skip building expensive structured event objects
 // when JSON logging is disabled.
 func (l *Logger) IsJSONEnabled() bool {
-	return (l.stdoutWriter != nil && l.stdoutJSON) || (l.fileWriter != nil && l.fileJSON)
+	return l.jsonOn.Load()
 }
 
 // IsStdoutJSONEnabled reports whether the stdout output is configured as JSON.
 // Callers use this to decide whether to suppress plain-text banner output and
 // emit structured JSON events instead, ensuring stdout is pure JSON.
 func (l *Logger) IsStdoutJSONEnabled() bool {
-	return l.stdoutWriter != nil && l.stdoutJSON
-}
-
-// IsTextEnabled reports whether any text-format (non-JSON) output is active.
-// Callers may use this to decide whether to emit verbose messages that are
-// already captured in structured JSON DNS events.
-func (l *Logger) IsTextEnabled() bool {
-	return (l.stdoutWriter != nil && !l.stdoutJSON) || (l.fileWriter != nil && !l.fileJSON)
+	return l.stdoutJSONOn.Load()
 }
 
 // LogEvent enqueues a structured event for async writing.
@@ -570,7 +547,7 @@ func (l *Logger) IsTextEnabled() bool {
 // If JSON is not enabled and the event is a dns_query type, it is dropped.
 // For all other event types: written to both text and JSON outputs.
 func (l *Logger) LogEvent(level Level, event *Event) {
-	if l.minLevel > level {
+	if Level(l.minLevel.Load()) > level {
 		return
 	}
 	jsonOnly := event.Type == TypeDNSQuery
@@ -581,9 +558,17 @@ func (l *Logger) LogEvent(level Level, event *Event) {
 	l.enqueue(logEntry{level: level, msg: event.Message, event: event, jsonOnly: jsonOnly})
 }
 
+// DebugEnabled reports whether DEBUG messages are written anywhere. Hot paths
+// check it before calling Debugf: Go builds a variadic call's arguments (and
+// heap-boxes most of them) before Debugf can return early, so a guarded call
+// costs nothing when debug logging is off.
+func (l *Logger) DebugEnabled() bool {
+	return Level(l.minLevel.Load()) <= LevelDebug
+}
+
 // Debugf logs a DEBUG-level formatted message.
 func (l *Logger) Debugf(format string, v ...any) {
-	if l.minLevel > LevelDebug {
+	if Level(l.minLevel.Load()) > LevelDebug {
 		return
 	}
 	l.logMsg(LevelDebug, fmt.Sprintf(format, v...))
@@ -591,7 +576,7 @@ func (l *Logger) Debugf(format string, v ...any) {
 
 // Infof logs an INFO-level formatted message.
 func (l *Logger) Infof(format string, v ...any) {
-	if l.minLevel > LevelInfo {
+	if Level(l.minLevel.Load()) > LevelInfo {
 		return
 	}
 	l.logMsg(LevelInfo, fmt.Sprintf(format, v...))
@@ -599,7 +584,7 @@ func (l *Logger) Infof(format string, v ...any) {
 
 // Warnf logs a WARN-level formatted message.
 func (l *Logger) Warnf(format string, v ...any) {
-	if l.minLevel > LevelWarn {
+	if Level(l.minLevel.Load()) > LevelWarn {
 		return
 	}
 	l.logMsg(LevelWarn, fmt.Sprintf(format, v...))
@@ -607,7 +592,7 @@ func (l *Logger) Warnf(format string, v ...any) {
 
 // Errorf logs an ERROR-level formatted message.
 func (l *Logger) Errorf(format string, v ...any) {
-	if l.minLevel > LevelError {
+	if Level(l.minLevel.Load()) > LevelError {
 		return
 	}
 	l.logMsg(LevelError, fmt.Sprintf(format, v...))
@@ -624,26 +609,6 @@ func (l *Logger) Fatalf(format string, v ...any) {
 	}
 	l.mu.Unlock()
 	os.Exit(1)
-}
-
-// InfofText logs an INFO message only to text-format (non-JSON) outputs.
-// Use for verbose per-query messages that are already captured in a
-// structured JSON DNS event, so they are not duplicated in JSON mode.
-func (l *Logger) InfofText(format string, v ...any) {
-	if !l.hasTextOutput(LevelInfo) {
-		return
-	}
-	l.logTextOnly(LevelInfo, fmt.Sprintf(format, v...))
-}
-
-// WarnfText logs a WARN message only to text-format (non-JSON) outputs.
-// Use for verbose per-query messages that are already captured in a
-// structured JSON DNS event, so they are not duplicated in JSON mode.
-func (l *Logger) WarnfText(format string, v ...any) {
-	if !l.hasTextOutput(LevelWarn) {
-		return
-	}
-	l.logTextOnly(LevelWarn, fmt.Sprintf(format, v...))
 }
 
 // Flush blocks until all pending log entries have been written to their

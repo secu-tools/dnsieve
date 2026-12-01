@@ -18,7 +18,8 @@ both sides:
 - Uses HTTP/2 POST with `Content-Type: application/dns-message`
 - DNS query ID is set to 0 in wire format per section 4.1
 - Responses are unpacked from `application/dns-message` body
-- TLS 1.2 minimum
+- TLS 1.2 minimum; Go's default key exchange, including the X25519MLKEM768
+  post-quantum hybrid
 - Per-upstream certificate verification (configurable)
 - One automatic retry on unexpected EOF: HTTP keep-alive connections can be
   closed by the server between requests; since `net/http` does not retry POST
@@ -32,6 +33,10 @@ both sides:
 - Default port: 853
 - TLS `ServerName` extracted from address for SNI
 - TLS 1.2 minimum
+- Connections are pooled and pipelined (RFC 7766): up to 32 queries share one
+  connection, and replies are matched to queries by ID in whatever order they
+  arrive. A connection that drops fails over every query on it to a fresh
+  connection once.
 
 ### Plain DNS (UDP/TCP)
 
@@ -66,9 +71,28 @@ reverse proxy setups.
 HTTP/2 is supported natively via Go's TLS HTTP server.
 
 Cache-Control header behaviour per RFC 8484 s5.1:
-- Successful responses: `Cache-Control: public, max-age=<min-TTL>`
-- SERVFAIL or REFUSED responses: `Cache-Control: no-store`
+- Answers (NOERROR, NXDOMAIN): `Cache-Control: public, max-age=<min-TTL>`
+- Every other rcode (SERVFAIL, REFUSED, FORMERR, NOTIMP, BADVERS, ...):
+  `Cache-Control: no-store`, matching what DNSieve's own cache keeps
 - All HTTP error responses (4xx, 5xx): `Cache-Control: no-store`
+
+## Query Header Handling
+
+Answers are cached and shared by every client, so no client decides what the
+upstream is asked beyond the question itself:
+
+- Only standard queries (opcode QUERY) are proxied. Other opcodes (NOTIFY,
+  UPDATE, IQUERY, STATUS, ...) are answered NOTIMP without contacting an
+  upstream.
+- The upstream query header is built by DNSieve: opcode QUERY, RD=1 and a
+  fresh random transaction ID (RFC 5452). Only the client's CD and AD bits are
+  passed on; CD is part of the cache key.
+- An upstream reply is accepted only if its question section matches the
+  query (name compared case-insensitively, type and class; RFC 5452 s9.1).
+- An EDNS version above 0 is answered BADVERS (RFC 6891 s6.1.3).
+- All three listeners apply the same request checks: a message that is not a
+  query is ignored (DoH: HTTP 400), and more than one question or a query for
+  RRSIG records is answered FORMERR.
 
 ## EDNS0 Processing
 
@@ -91,6 +115,18 @@ verbatim.
 
 ### ECS (RFC 7871)
 - Configurable: strip (default), forward, or substitute with a fixed subnet
+- forward: only a publicly routable client subnet is passed on. A private,
+  CGNAT, loopback, link-local, ULA or documentation subnet is dropped: it
+  only exposes internal addressing, and Google Public DNS answers it REFUSED.
+  A /0 (the client opting out) is passed on as is.
+- forward: answers are cached per forwarded subnet (RFC 7871 s7.3), so one
+  client's location-specific answer is never served to another.
+- A reply carries an ECS option only in forward mode, and only to a client
+  that sent one; in substitute mode the configured subnet is never shown to
+  clients.
+- substitute: use a publicly routable subnet. Google Public DNS answers REFUSED
+  to ECS carrying a non-public subnet, including the RFC 5737 documentation
+  ranges, and DNSieve treats REFUSED as a block signal.
 
 ### Cookies (RFC 7873)
 

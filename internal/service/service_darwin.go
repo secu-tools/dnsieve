@@ -4,6 +4,7 @@
 package service
 
 import (
+	"encoding/xml"
 	"fmt"
 	"os"
 	"os/exec"
@@ -29,7 +30,7 @@ func platformInstall(cfg ServiceConfig) error {
 	args := cfg.ServerArgs()
 	var argElements string
 	for _, a := range args {
-		argElements += fmt.Sprintf("\t\t<string>%s</string>\n", a)
+		argElements += fmt.Sprintf("\t\t<string>%s</string>\n", xmlEscape(a))
 	}
 
 	logDir := "/var/log/dnsieve"
@@ -57,7 +58,7 @@ func platformInstall(cfg ServiceConfig) error {
 	<string>%s/%s_stderr.log</string>
 </dict>
 </plist>
-`, label, exe, argElements, logDir, name, logDir, name)
+`, xmlEscape(label), xmlEscape(exe), argElements, xmlEscape(logDir), xmlEscape(name), xmlEscape(logDir), xmlEscape(name))
 
 	os.MkdirAll(logDir, 0750)
 
@@ -127,4 +128,12 @@ func findDNSieveServicesDarwin(dir string) []darwinService {
 		})
 	}
 	return services
+}
+
+// xmlEscape escapes s for use as plist <string> content, so a path containing
+// '&' or '<' yields a valid property list instead of one launchd rejects.
+func xmlEscape(s string) string {
+	var b strings.Builder
+	_ = xml.EscapeText(&b, []byte(s)) // strings.Builder writes never fail
+	return b.String()
 }

@@ -85,16 +85,18 @@ timeout_ms = 2000            # Per-upstream query timeout
 min_wait_ms = 200            # Minimum wait for block consensus
 verify_certificates = true   # Global TLS cert verification
 bootstrap_dns = "9.9.9.9:53,149.112.112.112:53"  # Bootstrap DNS for DoH/DoT hostname resolution
-max_idle_conns = 128         # Idle connections kept per upstream (DoT/DoH)
+max_idle_conns = 128         # Connections kept per upstream (DoT/DoH)
 ```
 
 ### Connection pooling (`max_idle_conns`)
 
 DNSieve reuses TLS connections to DoT and DoH upstreams instead of handshaking
-per lookup. One in-flight query holds one connection, so this cap must cover
-the widest burst of simultaneous lookups; connections above it are closed after
-a single query and re-handshaked on the next burst, which costs upstream
-bandwidth.
+per lookup, and pipelines DoT queries (RFC 7766): each connection carries up to
+32 lookups at once, with replies matched by ID in whatever order they arrive.
+`max_idle_conns` caps how many connections are kept per upstream, so one
+upstream serves up to 32 x `max_idle_conns` simultaneous lookups before
+connections are shared beyond 32. A burst of 64 lookups opens two connections,
+not 64.
 
 | Deployment | Value |
 |---|---|
@@ -199,6 +201,9 @@ upstream_ttl = -1   # default: disabled (one-time startup resolution)
 A single TLS certificate is shared by both DoT and DoH downstream listeners.
 TLS 1.2+ is enforced with strong AEAD cipher suites only (AES-GCM,
 ChaCha20-Poly1305). Weak algorithms (RC4, 3DES, MD5-based) are not supported.
+Key exchange uses Go's defaults, which include the X25519MLKEM768
+post-quantum hybrid. If a middlebox cannot handle the larger TLS handshake,
+setting the environment variable `GODEBUG=tlsmlkem=0` turns it off.
 
 ```toml
 [tls]
@@ -599,7 +604,7 @@ queries to upstream servers. The proxy rebuilds the OPT record from scratch
 ```toml
 [privacy.ecs]
 mode = "strip"              # "strip", "forward", or "substitute"
-# subnet = "203.0.113.0/24" # Required when mode = "substitute"
+# subnet = "1.2.3.0/24"     # Required when mode = "substitute"; use your public /24
 
 [privacy.cookies]
 mode = "reoriginate"        # "strip" or "reoriginate"
@@ -617,8 +622,8 @@ upstream_padding = true     # Add RFC 8467 block-length padding to encrypted ups
 | Mode          | Behaviour                                                 |
 |---------------|-----------------------------------------------------------|
 | `"strip"`     | Remove ECS from all forwarded queries (default, best for privacy) |
-| `"forward"`   | Forward client ECS verbatim to upstreams                  |
-| `"substitute"`| Replace client ECS with the configured `subnet`           |
+| `"forward"`   | Forward a client's ECS to upstreams if its subnet is publicly routable; answers are cached per subnet |
+| `"substitute"`| Replace client ECS with the configured `subnet`, which must be publicly routable (Google Public DNS refuses private and documentation ranges, and REFUSED counts as a block) |
 
 ### DNS Cookies (RFC 7873)
 

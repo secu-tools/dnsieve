@@ -923,3 +923,55 @@ func hasError(errs []string, fragment string) bool {
 	}
 	return false
 }
+
+// TestValidate_SubstituteSubnetWarnings pins the warnings for an ECS
+// substitute subnet that will not work as intended. They stay warnings, so an
+// existing configuration keeps starting.
+func TestValidate_SubstituteSubnetWarnings(t *testing.T) {
+	for _, tc := range []struct {
+		subnet  string
+		warning string // substring expected in a warning; "" for none
+	}{
+		{"1.2.3.0/24", ""},
+		{"2001:4860::/56", ""},
+		{"203.0.113.0/24", "not publicly routable"},
+		{"192.168.1.0/24", "not publicly routable"},
+		{"2001:db8::/32", "not publicly routable"},
+		{"fd00::/56", "not publicly routable"},
+		{"not-a-subnet", "not a valid CIDR prefix"},
+	} {
+		cfg := DefaultConfig()
+		cfg.Privacy.ECS.Mode = "substitute"
+		cfg.Privacy.ECS.Subnet = tc.subnet
+		warns, errs := cfg.Validate()
+		if len(errs) != 0 {
+			t.Errorf("%s: errors %v, want warnings only", tc.subnet, errs)
+		}
+		var found bool
+		for _, w := range warns {
+			if strings.Contains(w, "privacy.ecs.subnet") {
+				found = true
+				if tc.warning == "" || !strings.Contains(w, tc.warning) {
+					t.Errorf("%s: unexpected warning %q", tc.subnet, w)
+				}
+			}
+		}
+		if tc.warning != "" && !found {
+			t.Errorf("%s: no warning, want one containing %q", tc.subnet, tc.warning)
+		}
+	}
+}
+
+// TestGeneratedConfig_ECSExampleIsRoutable pins that the generated config's
+// commented ECS example is a publicly routable prefix: a documentation range
+// there would be refused by Google Public DNS if uncommented.
+func TestGeneratedConfig_ECSExampleIsRoutable(t *testing.T) {
+	content := DefaultConfigContent()
+	for _, bad := range []string{"203.0.113.", "198.51.100.", "192.0.2.", "2001:db8:"} {
+		for _, line := range strings.Split(content, "\n") {
+			if strings.Contains(line, "subnet") && strings.Contains(line, bad) {
+				t.Errorf("generated config suggests a documentation-range subnet: %q", strings.TrimSpace(line))
+			}
+		}
+	}
+}

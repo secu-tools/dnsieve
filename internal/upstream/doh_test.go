@@ -21,6 +21,8 @@ import (
 	"codeberg.org/miekg/dns"
 	"codeberg.org/miekg/dns/dnsutil"
 	"codeberg.org/miekg/dns/rdata"
+
+	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 )
 
 // doHRoundTripFunc is an http.RoundTripper backed by a plain function.
@@ -35,8 +37,7 @@ func (f doHRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 // response to the given query.
 func makeDNSResponseBytes(t *testing.T, query *dns.Msg) []byte {
 	t.Helper()
-	resp := new(dns.Msg)
-	dnsutil.SetReply(resp, query)
+	resp := dnsmsg.NewReply(query)
 	resp.Answer = append(resp.Answer, &dns.A{
 		Hdr: dns.Header{Name: query.Question[0].Header().Name, Class: dns.ClassINET, TTL: 300},
 		A:   rdata.A{Addr: netip.MustParseAddr("1.2.3.4")},
@@ -366,8 +367,7 @@ func TestDoHClient_AAAAQuery(t *testing.T) {
 	query := dnsutil.SetQuestion(new(dns.Msg), "example.com.", dns.TypeAAAA)
 
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		resp := new(dns.Msg)
-		dnsutil.SetReply(resp, query)
+		resp := dnsmsg.NewReply(query)
 		resp.Answer = append(resp.Answer, &dns.AAAA{
 			Hdr:  dns.Header{Name: "example.com.", Class: dns.ClassINET, TTL: 300},
 			AAAA: rdata.AAAA{Addr: netip.MustParseAddr("2001:db8::1")},
@@ -403,8 +403,7 @@ func TestDoHClient_NXDomainResponse(t *testing.T) {
 	query := dnsutil.SetQuestion(new(dns.Msg), "nonexistent.example.com.", dns.TypeA)
 
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		resp := new(dns.Msg)
-		dnsutil.SetReply(resp, query)
+		resp := dnsmsg.NewReply(query)
 		resp.Rcode = dns.RcodeNameError
 		if err := resp.Pack(); err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
@@ -516,8 +515,7 @@ func TestDoHClient_DNSIDZeroInWireFormat(t *testing.T) {
 		httpClient: &http.Client{
 			Transport: doHRoundTripFunc(func(r *http.Request) (*http.Response, error) {
 				capturedBody, _ = io.ReadAll(r.Body)
-				dnsResp := new(dns.Msg)
-				dnsutil.SetReply(dnsResp, query)
+				dnsResp := dnsmsg.NewReply(query)
 				dnsResp.ID = 0
 				httpResp, err := makeDoHHTTPResponse(dnsResp)
 				if err != nil {
@@ -555,8 +553,7 @@ func TestDoHClient_ResponseIDRestored(t *testing.T) {
 
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Return a response with ID=0, as a conforming DoH server would.
-		resp := new(dns.Msg)
-		dnsutil.SetReply(resp, query)
+		resp := dnsmsg.NewReply(query)
 		resp.ID = 0
 		if err := resp.Pack(); err != nil {
 			w.WriteHeader(http.StatusInternalServerError)

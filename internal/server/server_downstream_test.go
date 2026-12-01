@@ -32,18 +32,12 @@ package server
 import (
 	"bytes"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/pem"
 	"fmt"
 	"io"
-	"math/big"
 	"net"
 	"net/http"
 	"net/netip"
@@ -56,79 +50,19 @@ import (
 	"codeberg.org/miekg/dns/rdata"
 
 	"github.com/secu-tools/dnsieve/internal/config"
+	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 	"github.com/secu-tools/dnsieve/internal/logging"
+	"github.com/secu-tools/dnsieve/internal/testutil"
+)
+
+// Shared test helpers; see internal/testutil.
+var (
+	downstreamFreePort = testutil.FreePort
 )
 
 // ---- certificate helper -----------------------------------------------------
 
-// downstreamCert holds base64-encoded PEM cert/key for the server config and
-// an x509.CertPool that TLS clients can use to verify the certificate.
-type downstreamCert struct {
-	certB64 string
-	keyB64  string
-	pool    *x509.CertPool
-}
-
-// genDownstreamCert generates a self-signed ECDSA P-256 certificate valid for
-// 127.0.0.1.  The cert and key are returned as base64-encoded PEM because
-// that is the format server.loadTLSConfig expects.
-func genDownstreamCert(t *testing.T) downstreamCert {
-	t.Helper()
-
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatalf("genDownstreamCert: generate key: %v", err)
-	}
-
-	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "dnsieve-test"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
-	}
-
-	certDER, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatalf("genDownstreamCert: create cert: %v", err)
-	}
-
-	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
-
-	keyDER, err := x509.MarshalECPrivateKey(key)
-	if err != nil {
-		t.Fatalf("genDownstreamCert: marshal key: %v", err)
-	}
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
-
-	leaf, err := x509.ParseCertificate(certDER)
-	if err != nil {
-		t.Fatalf("genDownstreamCert: parse cert: %v", err)
-	}
-	pool := x509.NewCertPool()
-	pool.AddCert(leaf)
-
-	return downstreamCert{
-		certB64: base64.StdEncoding.EncodeToString(certPEM),
-		keyB64:  base64.StdEncoding.EncodeToString(keyPEM),
-		pool:    pool,
-	}
-}
-
 // ---- port and wait helpers --------------------------------------------------
-
-// downstreamFreePort returns an available local TCP port by binding port 0 and
-// immediately releasing it.
-func downstreamFreePort(t *testing.T) int {
-	t.Helper()
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("downstreamFreePort: %v", err)
-	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	ln.Close()
-	return port
-}
 
 // waitForTCPPort polls addr until a TCP connection succeeds or 3 seconds pass.
 func waitForTCPPort(t *testing.T, addr string) {
@@ -324,10 +258,7 @@ func sendDoHGet(t *testing.T, baseURL string, q *dns.Msg, hc *http.Client) *dns.
 // (RFC 8914). Use this in tests that verify EDE presence in responses.
 func makeQueryWithOPT(name string, qtype uint16) *dns.Msg {
 	q := dnsutil.SetQuestion(new(dns.Msg), dnsutil.Fqdn(name), qtype)
-	opt := &dns.OPT{}
-	opt.Hdr.Name = "."
-	opt.SetUDPSize(1232) // advertise EDNS0 support per RFC 9715
-	q.Pseudo = append(q.Pseudo, opt)
+	q.UDPSize = 1232 // advertise EDNS0 support per RFC 9715; Pack emits the OPT
 	return q
 }
 
@@ -356,15 +287,15 @@ func startPlainListenerOnPort(t *testing.T, handler *Handler, port int) {
 
 // startDoTListenerOnPort starts ServeDoT on 127.0.0.1:<port> using the
 // provided self-signed certificate.
-func startDoTListenerOnPort(t *testing.T, handler *Handler, port int, cd downstreamCert) {
+func startDoTListenerOnPort(t *testing.T, handler *Handler, port int, cd *testutil.Cert) {
 	t.Helper()
 
 	cfg := config.DefaultConfig()
 	cfg.Downstream.DoT.Enabled = true
 	cfg.Downstream.DoT.ListenAddresses = []string{"127.0.0.1"}
 	cfg.Downstream.DoT.Port = port
-	cfg.TLS.CertBase64 = cd.certB64
-	cfg.TLS.KeyBase64 = cd.keyB64
+	cfg.TLS.CertBase64 = cd.CertB64
+	cfg.TLS.KeyBase64 = cd.KeyB64
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -381,7 +312,7 @@ func startDoTListenerOnPort(t *testing.T, handler *Handler, port int, cd downstr
 // startDoHListenerOnPort starts ServeDoH on 127.0.0.1:<port> and returns the
 // base URL for sending queries.  plainHTTP=true uses HTTP; false uses HTTPS
 // with the provided certificate.  cd may be nil when plainHTTP is true.
-func startDoHListenerOnPort(t *testing.T, handler *Handler, port int, plainHTTP bool, cd *downstreamCert) string {
+func startDoHListenerOnPort(t *testing.T, handler *Handler, port int, plainHTTP bool, cd *testutil.Cert) string {
 	t.Helper()
 
 	cfg := config.DefaultConfig()
@@ -391,8 +322,8 @@ func startDoHListenerOnPort(t *testing.T, handler *Handler, port int, plainHTTP 
 	cfg.Downstream.DoH.UsePlaintextHTTP = plainHTTP
 
 	if !plainHTTP && cd != nil {
-		cfg.TLS.CertBase64 = cd.certB64
-		cfg.TLS.KeyBase64 = cd.keyB64
+		cfg.TLS.CertBase64 = cd.CertB64
+		cfg.TLS.KeyBase64 = cd.KeyB64
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -562,13 +493,13 @@ func TestServeDoT_SuccessfulQuery(t *testing.T) {
 	q := makeQuery("example.com", dns.TypeA)
 	handler := newTestHandler(t, []*dns.Msg{makeNormalResp(q)})
 
-	cert := genDownstreamCert(t)
+	cert := testutil.SelfSignedCert(t)
 	port := downstreamFreePort(t)
 	startDoTListenerOnPort(t, handler, port, cert)
 
 	resp := sendDoTQuery(
 		t, fmt.Sprintf("127.0.0.1:%d", port),
-		makeQuery("example.com", dns.TypeA), cert.pool,
+		makeQuery("example.com", dns.TypeA), cert.Pool,
 	)
 	if resp.Rcode != dns.RcodeSuccess {
 		t.Fatalf("DoT A: rcode=%s, want NOERROR", dns.RcodeToString[resp.Rcode])
@@ -584,13 +515,13 @@ func TestServeDoT_BlockedQuery(t *testing.T) {
 	q := makeQuery("blocked.example.com", dns.TypeA)
 	handler := newTestHandler(t, []*dns.Msg{makeBlockedResp(q)})
 
-	cert := genDownstreamCert(t)
+	cert := testutil.SelfSignedCert(t)
 	port := downstreamFreePort(t)
 	startDoTListenerOnPort(t, handler, port, cert)
 
 	resp := sendDoTQuery(
 		t, fmt.Sprintf("127.0.0.1:%d", port),
-		makeQueryWithOPT("blocked.example.com", dns.TypeA), cert.pool,
+		makeQueryWithOPT("blocked.example.com", dns.TypeA), cert.Pool,
 	)
 	if resp.Rcode != dns.RcodeSuccess {
 		t.Fatalf("DoT blocked: rcode=%s, want NOERROR (null mode)", dns.RcodeToString[resp.Rcode])
@@ -606,13 +537,13 @@ func TestServeDoT_IDEchoed(t *testing.T) {
 	q := makeQuery("example.com", dns.TypeA)
 	handler := newTestHandler(t, []*dns.Msg{makeNormalResp(q)})
 
-	cert := genDownstreamCert(t)
+	cert := testutil.SelfSignedCert(t)
 	port := downstreamFreePort(t)
 	startDoTListenerOnPort(t, handler, port, cert)
 
 	msg := makeQuery("example.com", dns.TypeA)
 	msg.ID = 0x1234
-	resp := sendDoTQuery(t, fmt.Sprintf("127.0.0.1:%d", port), msg, cert.pool)
+	resp := sendDoTQuery(t, fmt.Sprintf("127.0.0.1:%d", port), msg, cert.Pool)
 	if resp.ID != 0x1234 {
 		t.Errorf("DoT: response ID=%04x, want 1234", resp.ID)
 	}
@@ -624,7 +555,7 @@ func TestServeDoT_MultipleSequential(t *testing.T) {
 	q := makeQuery("seq.example.com", dns.TypeA)
 	handler := newTestHandler(t, []*dns.Msg{makeNormalResp(q)})
 
-	cert := genDownstreamCert(t)
+	cert := testutil.SelfSignedCert(t)
 	port := downstreamFreePort(t)
 	startDoTListenerOnPort(t, handler, port, cert)
 
@@ -632,7 +563,7 @@ func TestServeDoT_MultipleSequential(t *testing.T) {
 	for i := range 3 {
 		msg := makeQuery("seq.example.com", dns.TypeA)
 		msg.ID = uint16(200 + i)
-		resp := sendDoTQuery(t, addr, msg, cert.pool)
+		resp := sendDoTQuery(t, addr, msg, cert.Pool)
 		if resp.Rcode != dns.RcodeSuccess {
 			t.Errorf("DoT seq %d: rcode=%s", i, dns.RcodeToString[resp.Rcode])
 		}
@@ -792,15 +723,15 @@ func TestServeDoH_HTTPS_POST(t *testing.T) {
 	q := makeQuery("example.com", dns.TypeA)
 	handler := newTestHandler(t, []*dns.Msg{makeNormalResp(q)})
 
-	cert := genDownstreamCert(t)
+	cert := testutil.SelfSignedCert(t)
 	port := downstreamFreePort(t)
-	baseURL := startDoHListenerOnPort(t, handler, port, false, &cert)
+	baseURL := startDoHListenerOnPort(t, handler, port, false, cert)
 
 	hc := &http.Client{
 		Timeout: 5 * time.Second,
 		Transport: &http.Transport{
 			TLSClientConfig: &tls.Config{
-				RootCAs:    cert.pool,
+				RootCAs:    cert.Pool,
 				ServerName: "127.0.0.1",
 			},
 		},
@@ -820,15 +751,15 @@ func TestServeDoH_HTTPS_BlockedQuery(t *testing.T) {
 	q := makeQuery("blocked.example.com", dns.TypeA)
 	handler := newTestHandler(t, []*dns.Msg{makeBlockedResp(q)})
 
-	cert := genDownstreamCert(t)
+	cert := testutil.SelfSignedCert(t)
 	port := downstreamFreePort(t)
-	baseURL := startDoHListenerOnPort(t, handler, port, false, &cert)
+	baseURL := startDoHListenerOnPort(t, handler, port, false, cert)
 
 	hc := &http.Client{
 		Timeout: 5 * time.Second,
 		Transport: &http.Transport{
 			TLSClientConfig: &tls.Config{
-				RootCAs:    cert.pool,
+				RootCAs:    cert.Pool,
 				ServerName: "127.0.0.1",
 			},
 		},
@@ -848,8 +779,7 @@ func TestServePlain_BlockedAAAA(t *testing.T) {
 	q := makeQuery("blocked6.example.com", dns.TypeAAAA)
 
 	// Simulate an upstream returning :: for a blocked AAAA query.
-	upstreamResp := new(dns.Msg)
-	dnsutil.SetReply(upstreamResp, q)
+	upstreamResp := dnsmsg.NewReply(q)
 	upstreamResp.Answer = append(upstreamResp.Answer, &dns.AAAA{
 		Hdr:  dns.Header{Name: "blocked6.example.com.", Class: dns.ClassINET, TTL: 300},
 		AAAA: rdata.AAAA{Addr: netip.IPv6Unspecified()},

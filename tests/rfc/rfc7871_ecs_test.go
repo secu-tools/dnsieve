@@ -16,6 +16,12 @@ import (
 
 // -- RFC 7871: EDNS Client Subnet --
 
+// ecsTestPrefix is a routable /24 (Google's own 8.8.4.0/24). Google Public
+// DNS answers REFUSED to ECS carrying a non-public prefix: private, CGNAT,
+// loopback, link-local and the RFC 5737 documentation ranges such as
+// 203.0.113.0/24, so a documentation prefix made these tests fail everywhere.
+const ecsTestPrefix = "8.8.4.0"
+
 // TestRFC7871_ECS_PresentInResponse tests that ECS-capable servers include
 // SUBNET in their response when we send an ECS query.
 func TestRFC7871_ECS_PresentInResponse(t *testing.T) {
@@ -27,7 +33,7 @@ func TestRFC7871_ECS_PresentInResponse(t *testing.T) {
 		Family:  1,
 		Netmask: 24,
 		Scope:   0,
-		Address: netip.MustParseAddr("203.0.113.0"),
+		Address: netip.MustParseAddr(ecsTestPrefix),
 	}
 	query.Pseudo = append(query.Pseudo, ecs)
 
@@ -85,7 +91,7 @@ func TestRFC7871_ECS_ScopeZeroOnQuery(t *testing.T) {
 		Family:  1,
 		Netmask: 24,
 		Scope:   0, // RFC 7871 s6: SCOPE must be 0 in queries
-		Address: netip.MustParseAddr("198.51.100.0"),
+		Address: netip.MustParseAddr(ecsTestPrefix),
 	}
 	query.Pseudo = append(query.Pseudo, ecs)
 

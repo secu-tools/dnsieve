@@ -176,29 +176,9 @@ func toASCII(domain string) string {
 func ParseReader(r io.Reader, mode Mode) (*DomainSet, error) {
 	exact := make(map[string]struct{})
 	wildcard := make(map[string]struct{})
-	var dedup int
 
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, scannerBufSize), scannerBufSize)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || line[0] == '#' || line[0] == '!' {
-			continue
-		}
-		// Silently skip [Adblock Plus] and similar filter-list headers.
-		if line[0] == '[' {
-			continue
-		}
-
-		domain := extractDomain(line, mode)
-		if domain == "" {
-			continue
-		}
-
-		addEntry(domain, exact, wildcard, &dedup)
-	}
-
-	if err := scanner.Err(); err != nil {
+	_, dedup, err := parseLines(r, mode, exact, wildcard, nil)
+	if err != nil {
 		return nil, fmt.Errorf("scan domain list: %w", err)
 	}
 
@@ -761,8 +741,22 @@ func loadFile(path string, mode Mode, exact, wildcard map[string]struct{}, logDe
 	}
 	defer f.Close()
 
-	base := filepath.Base(path)
-	scanner := bufio.NewScanner(f)
+	var onInvalid func(lineNum int, line string)
+	if logDebug != nil {
+		base := filepath.Base(path)
+		onInvalid = func(lineNum int, line string) {
+			logDebug("%s: line %d invalid, skipping: %q", base, lineNum, line)
+		}
+	}
+	return parseLines(f, mode, exact, wildcard, onInvalid)
+}
+
+// parseLines reads domain entries from r into the provided maps. It is the
+// single parser behind both ParseReader and file loading. onInvalid may be
+// nil; when non-nil it is called for each line that is neither a domain, a
+// comment, nor a silently skipped rule.
+func parseLines(r io.Reader, mode Mode, exact, wildcard map[string]struct{}, onInvalid func(lineNum int, line string)) (invalid, dedup int, err error) {
+	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, scannerBufSize), scannerBufSize)
 	lineNum := 0
 	for scanner.Scan() {
@@ -791,8 +785,8 @@ func loadFile(path string, mode Mode, exact, wildcard map[string]struct{}, logDe
 				continue
 			}
 			invalid++
-			if logDebug != nil {
-				logDebug("%s: line %d invalid, skipping: %q", base, lineNum, line)
+			if onInvalid != nil {
+				onInvalid(lineNum, line)
 			}
 			continue
 		}

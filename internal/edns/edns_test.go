@@ -13,17 +13,18 @@ import (
 	"codeberg.org/miekg/dns/svcb"
 
 	"github.com/secu-tools/dnsieve/internal/config"
+	"github.com/secu-tools/dnsieve/internal/dnsmsg"
+	"github.com/secu-tools/dnsieve/internal/testutil"
+)
+
+// Shared test helpers; see internal/testutil.
+var (
+	makeQuery = testutil.Query
 )
 
 func defaultTestConfig() *config.Config {
 	cfg := config.DefaultConfig()
 	return cfg
-}
-
-func makeQuery(name string, qtype uint16) *dns.Msg {
-	q := dnsutil.SetQuestion(new(dns.Msg), name, qtype)
-	q.RecursionDesired = true
-	return q
 }
 
 // makeQueryWithDO builds a DO=1 query the way one arrives off the wire.
@@ -91,9 +92,10 @@ func TestPrepareUpstreamQuery_RebuildOPT(t *testing.T) {
 	cfg := defaultTestConfig()
 	m := NewMiddleware(cfg)
 
-	// Client query with a 4096 buffer in Pseudo
+	// Client query with a 4096 buffer and an EDNS0 option of its own
 	q := makeQuery("example.com.", dns.TypeA)
 	q.UDPSize = 4096
+	q.Pseudo = append(q.Pseudo, &dns.PADDING{Padding: "0000"})
 
 	out := m.PrepareUpstreamQuery(q, "upstream1", false)
 
@@ -101,10 +103,11 @@ func TestPrepareUpstreamQuery_RebuildOPT(t *testing.T) {
 	if out.UDPSize != MaxUDPPayload {
 		t.Errorf("UDP size = %d, want %d", out.UDPSize, MaxUDPPayload)
 	}
-	// Client's Pseudo should have been stripped
+	// The client's EDNS0 options must not be copied upstream; the proxy
+	// rebuilds its own (and never pads plain UDP, RFC 7830 s3.1).
 	for _, rr := range out.Pseudo {
-		if _, ok := rr.(*dns.OPT); ok {
-			t.Error("client OPT should not be in upstream Pseudo (library handles OPT via UDPSize/Security fields)")
+		if _, ok := rr.(*dns.PADDING); ok {
+			t.Error("client PADDING option must not be forwarded upstream")
 		}
 	}
 }
@@ -185,15 +188,17 @@ func TestECS_Forward(t *testing.T) {
 	cfg.Privacy.ECS.Mode = "forward"
 	m := NewMiddleware(cfg)
 
-	q := makeQueryWithECS("example.com.", dns.TypeA, "192.168.1.1", 24)
+	// A publicly routable subnet is passed on as the client sent it. (A
+	// private one is not; see TestForwardedECS_OnlyPublicSubnets.)
+	q := makeQueryWithECS("example.com.", dns.TypeA, "8.8.4.1", 24)
 	out := m.PrepareUpstreamQuery(q, "upstream1", false)
 
 	ecs := findPseudoType[*dns.SUBNET](out)
 	if ecs == nil {
 		t.Fatal("ECS should be forwarded in forward mode")
 	}
-	if ecs.Address.String() != "192.168.1.1" {
-		t.Errorf("ECS address = %s, want 192.168.1.1", ecs.Address)
+	if ecs.Address.String() != "8.8.4.1" || ecs.Netmask != 24 {
+		t.Errorf("ECS = %s/%d, want 8.8.4.1/24", ecs.Address, ecs.Netmask)
 	}
 }
 
@@ -336,7 +341,7 @@ func TestCookies_ResponseStripping(t *testing.T) {
 
 	resp := new(dns.Msg)
 	resp.Pseudo = append(resp.Pseudo, &dns.COOKIE{Cookie: "testcookie123456"})
-	m.ProcessUpstreamResponse(resp, "upstream1")
+	m.ProcessUpstreamResponse(resp)
 
 	if findPseudoType[*dns.COOKIE](resp) != nil {
 		t.Error("cookies should be stripped from response in strip mode")
@@ -480,7 +485,7 @@ func TestEDE_ForwardedAsIs(t *testing.T) {
 	ede := &dns.EDE{InfoCode: 15, ExtraText: "Blocked"}
 	resp.Pseudo = append(resp.Pseudo, ede)
 
-	m.ProcessUpstreamResponse(resp, "upstream1")
+	m.ProcessUpstreamResponse(resp)
 
 	found := findPseudoType[*dns.EDE](resp)
 	if found == nil {
@@ -496,22 +501,20 @@ func TestEDE_ForwardedAsIs(t *testing.T) {
 
 // --- RFC 9715: Fragmentation Avoidance ---
 
-func TestNeedsTruncation_SmallResponse(t *testing.T) {
-	resp := new(dns.Msg)
-	resp.Response = true
-	dnsutil.SetReply(resp, makeQuery("example.com.", dns.TypeA))
-
-	if NeedsTruncation(resp, false, 1232) {
-		t.Error("small response should not need truncation")
-	}
-}
-
-func TestNeedsTruncation_TCP_NoTruncation(t *testing.T) {
-	resp := new(dns.Msg)
-	resp.Response = true
-
-	if NeedsTruncation(resp, true, 1232) {
-		t.Error("TCP responses should never be truncated")
+func TestUDPResponseLimit(t *testing.T) {
+	for _, tc := range []struct {
+		clientUDPSize uint16
+		want          int
+	}{
+		{0, 512},      // non-EDNS client: RFC 1035 limit
+		{512, 512},    // EDNS minimum
+		{1232, 1232},  // RFC 9715 recommendation
+		{4096, 1232},  // larger advertisements are capped
+		{65535, 1232}, // even the maximum
+	} {
+		if got := UDPResponseLimit(tc.clientUDPSize); got != tc.want {
+			t.Errorf("UDPResponseLimit(%d) = %d, want %d", tc.clientUDPSize, got, tc.want)
+		}
 	}
 }
 
@@ -535,8 +538,7 @@ func TestMakeTruncatedResponse(t *testing.T) {
 func TestDNAME_Synthesis(t *testing.T) {
 	q := makeQuery("x.example.com.", dns.TypeA)
 
-	resp := new(dns.Msg)
-	dnsutil.SetReply(resp, q)
+	resp := dnsmsg.NewReply(q)
 
 	dname := &dns.DNAME{
 		Hdr: dns.Header{
@@ -567,8 +569,7 @@ func TestDNAME_Synthesis(t *testing.T) {
 func TestDNAME_NoSynthesis_WhenCNAMEExists(t *testing.T) {
 	q := makeQuery("x.example.com.", dns.TypeA)
 
-	resp := new(dns.Msg)
-	dnsutil.SetReply(resp, q)
+	resp := dnsmsg.NewReply(q)
 
 	dname := &dns.DNAME{
 		Hdr: dns.Header{Name: "example.com.", Class: dns.ClassINET, TTL: 300},
@@ -591,8 +592,7 @@ func TestDNAME_NoSynthesis_WhenCNAMEExists(t *testing.T) {
 func TestDNAME_NoSynthesis_OwnerItself(t *testing.T) {
 	q := makeQuery("example.com.", dns.TypeA)
 
-	resp := new(dns.Msg)
-	dnsutil.SetReply(resp, q)
+	resp := dnsmsg.NewReply(q)
 
 	dname := &dns.DNAME{
 		Hdr: dns.Header{Name: "example.com.", Class: dns.ClassINET, TTL: 300},
@@ -691,7 +691,7 @@ func TestProcessUpstreamResponse_StripsCookiesAndKeepalive(t *testing.T) {
 		&dns.EDE{InfoCode: 1, ExtraText: "test"},
 	)
 
-	m.ProcessUpstreamResponse(resp, "upstream1")
+	m.ProcessUpstreamResponse(resp)
 
 	// Cookies should be stripped
 	if findPseudoType[*dns.COOKIE](resp) != nil {
@@ -710,7 +710,7 @@ func TestProcessUpstreamResponse_StripsCookiesAndKeepalive(t *testing.T) {
 func TestProcessUpstreamResponse_NilSafe(t *testing.T) {
 	cfg := defaultTestConfig()
 	m := NewMiddleware(cfg)
-	m.ProcessUpstreamResponse(nil, "upstream1") // should not panic
+	m.ProcessUpstreamResponse(nil) // should not panic
 }
 
 // --- MaxUDPPayload Constant ---
@@ -887,7 +887,7 @@ func TestCookies_Reoriginate_ResponseCookiesStrippedFromClient(t *testing.T) {
 	resp := new(dns.Msg)
 	resp.Pseudo = append(resp.Pseudo, &dns.COOKIE{Cookie: "abcdef0123456789aabbcc"})
 
-	m.ProcessUpstreamResponse(resp, "upstream1")
+	m.ProcessUpstreamResponse(resp)
 
 	if findPseudoType[*dns.COOKIE](resp) != nil {
 		t.Error("cookies must be stripped from responses sent to clients (reoriginate mode)")
@@ -1382,10 +1382,10 @@ func TestDDR_CaseInsensitive(t *testing.T) {
 	}
 }
 
-// TestNeedsTruncation_NonEDNS_UsesDefault512 verifies that non-EDNS clients
+// TestUDPResponseLimit_NonEDNS_UsesDefault512 verifies that non-EDNS clients
 // (clientUDPSize == 0) use the RFC 6891 default of 512 bytes for the
 // truncation threshold, not an unlimited size.
-func TestNeedsTruncation_NonEDNS_UsesDefault512(t *testing.T) {
+func TestUDPResponseLimit_NonEDNS_UsesDefault512(t *testing.T) {
 	// Build a response that exceeds 512 bytes but is under 1232.
 	q := makeQuery("example.com.", dns.TypeTXT)
 	resp := new(dns.Msg)
@@ -1401,31 +1401,19 @@ func TestNeedsTruncation_NonEDNS_UsesDefault512(t *testing.T) {
 		resp.Answer = append(resp.Answer, txt)
 	}
 
+	if err := resp.Pack(); err != nil {
+		t.Fatalf("pack: %v", err)
+	}
+	size := len(resp.Data)
+
 	// clientUDPSize == 0 -> non-EDNS -> 512-byte limit.
-	if !NeedsTruncation(resp, false, 0) {
-		t.Error("response > 512 bytes should require truncation for non-EDNS client (clientUDPSize=0)")
+	if size <= UDPResponseLimit(0) {
+		t.Errorf("response of %d bytes should require truncation for non-EDNS client (clientUDPSize=0)", size)
 	}
 
 	// clientUDPSize == 1232 -> EDNS -> 1232-byte limit; same response should fit.
-	if NeedsTruncation(resp, false, 1232) {
+	if size > UDPResponseLimit(1232) {
 		t.Error("response < 1232 bytes should NOT require truncation for EDNS client (clientUDPSize=1232)")
-	}
-}
-
-// TestNeedsTruncation_TCP_AlwaysFalse verifies TCP never triggers truncation
-// regardless of response size, per RFC 5966.
-func TestNeedsTruncation_TCP_AlwaysFalse(t *testing.T) {
-	resp := new(dns.Msg)
-	resp.Response = true
-	for i := 0; i < 20; i++ {
-		txt := &dns.TXT{
-			Hdr: dns.Header{Name: "example.com.", Class: dns.ClassINET, TTL: 300},
-			TXT: rdata.TXT{Txt: []string{strings.Repeat("y", 64)}},
-		}
-		resp.Answer = append(resp.Answer, txt)
-	}
-	if NeedsTruncation(resp, true, 0) {
-		t.Error("TCP responses must never be truncated (RFC 5966)")
 	}
 }
 
@@ -1573,7 +1561,7 @@ func TestPadding_UpstreamPaddingStrippedFromResponse(t *testing.T) {
 
 	resp := new(dns.Msg)
 	resp.Pseudo = append(resp.Pseudo, &dns.PADDING{Padding: strings.Repeat("00", 60)})
-	m.ProcessUpstreamResponse(resp, "upstream1")
+	m.ProcessUpstreamResponse(resp)
 
 	if findPseudoType[*dns.PADDING](resp) != nil {
 		t.Error("upstream PADDING must be stripped from the response forwarded to clients")

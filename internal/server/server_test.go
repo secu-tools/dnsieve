@@ -29,7 +29,15 @@ import (
 	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 	"github.com/secu-tools/dnsieve/internal/domainlist"
 	"github.com/secu-tools/dnsieve/internal/logging"
+	"github.com/secu-tools/dnsieve/internal/testutil"
 	"github.com/secu-tools/dnsieve/internal/upstream"
+)
+
+// Shared test helpers; see internal/testutil.
+var (
+	makeQuery     = testutil.Query
+	hasEDEBlocked = testutil.HasEDEBlocked
+	findFreePort  = testutil.FreePort
 )
 
 // mockUpstreamClient implements the upstream.Client interface for testing.
@@ -134,13 +142,8 @@ func testDomainList(t *testing.T, entries []string) *domainlist.DomainList {
 	return dl
 }
 
-func makeQuery(name string, qtype uint16) *dns.Msg {
-	return dnsutil.SetQuestion(new(dns.Msg), dnsutil.Fqdn(name), qtype)
-}
-
 func makeNormalResp(query *dns.Msg) *dns.Msg {
-	resp := new(dns.Msg)
-	dnsutil.SetReply(resp, query)
+	resp := dnsmsg.NewReply(query)
 	resp.Answer = append(resp.Answer, &dns.A{
 		Hdr: dns.Header{Name: query.Question[0].Header().Name, Class: dns.ClassINET, TTL: 300},
 		A:   rdata.A{Addr: netip.MustParseAddr("93.184.216.34")},
@@ -149,24 +152,12 @@ func makeNormalResp(query *dns.Msg) *dns.Msg {
 }
 
 func makeBlockedResp(query *dns.Msg) *dns.Msg {
-	resp := new(dns.Msg)
-	dnsutil.SetReply(resp, query)
+	resp := dnsmsg.NewReply(query)
 	resp.Answer = append(resp.Answer, &dns.A{
 		Hdr: dns.Header{Name: query.Question[0].Header().Name, Class: dns.ClassINET, TTL: 300},
 		A:   rdata.A{Addr: netip.AddrFrom4([4]byte{})},
 	})
 	return resp
-}
-
-// hasEDEBlocked reports whether the message contains an EDE option with
-// InfoCode == ExtendedErrorBlocked (15) per RFC 8914.
-func hasEDEBlocked(msg *dns.Msg) bool {
-	for _, rr := range msg.Pseudo {
-		if ede, ok := rr.(*dns.EDE); ok && ede.InfoCode == dns.ExtendedErrorBlocked {
-			return true
-		}
-	}
-	return false
 }
 
 func TestHandleQuery_EmptyQuestion(t *testing.T) {
@@ -211,8 +202,7 @@ func TestHandleQuery_BlockedQuery(t *testing.T) {
 func TestHandleQuery_CacheHit(t *testing.T) {
 	query := makeQuery("cached.example.com", dns.TypeA)
 
-	resp1Body := new(dns.Msg)
-	dnsutil.SetReply(resp1Body, query)
+	resp1Body := dnsmsg.NewReply(query)
 	resp1Body.Answer = append(resp1Body.Answer, &dns.A{
 		Hdr: dns.Header{Name: "cached.example.com.", Class: dns.ClassINET, TTL: 300},
 		A:   rdata.A{Addr: netip.MustParseAddr("1.2.3.4")},
@@ -262,8 +252,7 @@ func TestHandleQuery_AAAA_Blocked(t *testing.T) {
 	query := makeQuery("malware.example.com", dns.TypeAAAA)
 
 	// Simulate what an upstream like Quad9 sends when blocking an AAAA query.
-	upstreamBlocked := new(dns.Msg)
-	dnsutil.SetReply(upstreamBlocked, query)
+	upstreamBlocked := dnsmsg.NewReply(query)
 	upstreamBlocked.Answer = append(upstreamBlocked.Answer, &dns.AAAA{
 		Hdr:  dns.Header{Name: "malware.example.com.", Class: dns.ClassINET, TTL: 300},
 		AAAA: rdata.AAAA{Addr: netip.IPv6Unspecified()},
@@ -318,8 +307,7 @@ func TestHandleQuery_AllUpstreamsFail(t *testing.T) {
 func TestHandleQuery_CacheDisabled(t *testing.T) {
 	query := makeQuery("nocache.example.com", dns.TypeA)
 
-	normalResp := new(dns.Msg)
-	dnsutil.SetReply(normalResp, query)
+	normalResp := dnsmsg.NewReply(query)
 	normalResp.Answer = append(normalResp.Answer, &dns.A{
 		Hdr: dns.Header{Name: "nocache.example.com.", Class: dns.ClassINET, TTL: 300},
 		A:   rdata.A{Addr: netip.MustParseAddr("10.0.0.1")},
@@ -419,8 +407,7 @@ func TestHandleQuery_WhitelistBypassing(t *testing.T) {
 	// Whitelisted domain should use whitelist resolver, not blocking upstreams.
 	query := makeQuery("safe.example.com", dns.TypeA)
 
-	wlResponse := new(dns.Msg)
-	dnsutil.SetReply(wlResponse, query)
+	wlResponse := dnsmsg.NewReply(query)
 	wlResponse.Answer = append(wlResponse.Answer, &dns.A{
 		Hdr: dns.Header{Name: "safe.example.com.", Class: dns.ClassINET, TTL: 300},
 		A:   rdata.A{Addr: netip.MustParseAddr("5.5.5.5")},
@@ -471,6 +458,10 @@ func TestDecodeBase64URL(t *testing.T) {
 		{"empty string", "", false, 0},
 		{"invalid base64", "!@#$%", true, 0},
 		{"3-char raw base64url", "AAE", false, 2},
+		// RFC 8484 s4.1 clients omit padding, but padded input is tolerated.
+		{"padded base64url", "AAE=", false, 2},
+		{"padding only", "==", false, 0},
+		{"standard alphabet rejected", "AA+/", true, 0},
 	}
 
 	for _, tt := range tests {
@@ -495,8 +486,7 @@ func TestComputeMaxAge(t *testing.T) {
 
 	// Message with TTL 300 -> 300
 	query := makeQuery("example.com", dns.TypeA)
-	resp := new(dns.Msg)
-	dnsutil.SetReply(resp, query)
+	resp := dnsmsg.NewReply(query)
 	resp.Answer = append(resp.Answer, &dns.A{
 		Hdr: dns.Header{Name: "example.com.", Class: dns.ClassINET, TTL: 300},
 		A:   rdata.A{Addr: netip.MustParseAddr("1.2.3.4")},
@@ -506,8 +496,7 @@ func TestComputeMaxAge(t *testing.T) {
 	}
 
 	// Message with TTL 0 -> 1 (minimum enforced)
-	resp2 := new(dns.Msg)
-	dnsutil.SetReply(resp2, query)
+	resp2 := dnsmsg.NewReply(query)
 	resp2.Answer = append(resp2.Answer, &dns.A{
 		Hdr: dns.Header{Name: "example.com.", Class: dns.ClassINET, TTL: 0},
 		A:   rdata.A{Addr: netip.MustParseAddr("1.2.3.4")},
@@ -541,8 +530,7 @@ func TestHandleQuery_NonWhitelistedGoesNormal(t *testing.T) {
 	resolver := upstream.NewResolverFromClients(clients, 2*time.Second, 50*time.Millisecond, logger)
 
 	// Whitelist resolver returns something different -- should NOT be used.
-	wlResp := new(dns.Msg)
-	dnsutil.SetReply(wlResp, query)
+	wlResp := dnsmsg.NewReply(query)
 	wlResp.Answer = append(wlResp.Answer, &dns.A{
 		Hdr: dns.Header{Name: "normal.example.com.", Class: dns.ClassINET, TTL: 300},
 		A:   rdata.A{Addr: netip.MustParseAddr("9.9.9.9")},
@@ -781,6 +769,14 @@ func TestHandleQuery_AllUpstreamsFail_QuestionPreserved(t *testing.T) {
 	}
 	if !resp.Response {
 		t.Error("SERVFAIL must have QR=1")
+	}
+	// The header is built from the client's query, not from an upstream
+	// message: RD is echoed and RA is set (RFC 1035 s4.1.1).
+	if resp.RecursionDesired != query.RecursionDesired {
+		t.Errorf("SERVFAIL RD = %v, want the query's %v", resp.RecursionDesired, query.RecursionDesired)
+	}
+	if !resp.RecursionAvailable {
+		t.Error("SERVFAIL must have RA=1")
 	}
 }
 
@@ -1043,8 +1039,7 @@ func TestServePlain_IPv6_UDPQuery(t *testing.T) {
 // TestHandleQuery_IPv4_A verifies that an IPv4 A record is returned correctly.
 func TestHandleQuery_IPv4_A(t *testing.T) {
 	query := makeQuery("ipv4.example.com", dns.TypeA)
-	resp := new(dns.Msg)
-	dnsutil.SetReply(resp, query)
+	resp := dnsmsg.NewReply(query)
 	resp.Answer = append(resp.Answer, &dns.A{
 		Hdr: dns.Header{Name: "ipv4.example.com.", Class: dns.ClassINET, TTL: 300},
 		A:   rdata.A{Addr: netip.MustParseAddr("192.0.2.1")},
@@ -1072,8 +1067,7 @@ func TestHandleQuery_IPv4_A(t *testing.T) {
 // legitimate address is returned and not incorrectly classified as blocked.
 func TestHandleQuery_IPv6_AAAA_Normal(t *testing.T) {
 	query := makeQuery("ipv6.example.com", dns.TypeAAAA)
-	resp := new(dns.Msg)
-	dnsutil.SetReply(resp, query)
+	resp := dnsmsg.NewReply(query)
 	resp.Answer = append(resp.Answer, &dns.AAAA{
 		Hdr:  dns.Header{Name: "ipv6.example.com.", Class: dns.ClassINET, TTL: 300},
 		AAAA: rdata.AAAA{Addr: netip.MustParseAddr("2001:db8::1")},
@@ -1101,8 +1095,7 @@ func TestHandleQuery_IPv6_AAAA_Normal(t *testing.T) {
 // a block indicator and the proxy returns the configured blocking mode response.
 func TestHandleQuery_IPv6_AAAA_Blocked_Unspecified(t *testing.T) {
 	query := makeQuery("blocked6.example.com", dns.TypeAAAA)
-	resp := new(dns.Msg)
-	dnsutil.SetReply(resp, query)
+	resp := dnsmsg.NewReply(query)
 	resp.Answer = append(resp.Answer, &dns.AAAA{
 		Hdr:  dns.Header{Name: "blocked6.example.com.", Class: dns.ClassINET, TTL: 300},
 		AAAA: rdata.AAAA{Addr: netip.IPv6Unspecified()},
@@ -1128,15 +1121,13 @@ func TestHandleQuery_MixedIPv4IPv6(t *testing.T) {
 	queryA := makeQuery("dual.example.com", dns.TypeA)
 	queryAAAA := makeQuery("dual.example.com", dns.TypeAAAA)
 
-	respA := new(dns.Msg)
-	dnsutil.SetReply(respA, queryA)
+	respA := dnsmsg.NewReply(queryA)
 	respA.Answer = append(respA.Answer, &dns.A{
 		Hdr: dns.Header{Name: "dual.example.com.", Class: dns.ClassINET, TTL: 300},
 		A:   rdata.A{Addr: netip.MustParseAddr("198.51.100.1")},
 	})
 
-	respAAAA := new(dns.Msg)
-	dnsutil.SetReply(respAAAA, queryAAAA)
+	respAAAA := dnsmsg.NewReply(queryAAAA)
 	respAAAA.Answer = append(respAAAA.Answer, &dns.AAAA{
 		Hdr:  dns.Header{Name: "dual.example.com.", Class: dns.ClassINET, TTL: 300},
 		AAAA: rdata.AAAA{Addr: netip.MustParseAddr("2001:db8::cafe")},
@@ -1310,19 +1301,6 @@ func TestHandleQuery_QR_BitAlwaysSet(t *testing.T) {
 // Multi-address binding tests
 // ---------------------------------------------------------------------------
 
-// findFreePort allocates a TCP listener on 127.0.0.1:0 and returns the
-// assigned port, closing the listener so the port is available for the test.
-func findFreePort(t *testing.T) int {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("find free port: %v", err)
-	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	ln.Close()
-	return port
-}
-
 // TestServePlainAddresses_MultiAddress verifies that ServePlain correctly binds
 // to two addresses and each answers DNS queries independently.
 func TestServePlainAddresses_MultiAddress(t *testing.T) {
@@ -1495,8 +1473,8 @@ func TestServeDoTAddresses_EmptyAddresses(t *testing.T) {
 // fails to bind, the already-started first server is shut down so no
 // goroutines or sockets are leaked.
 func TestServeDoT_PartialBindFailure(t *testing.T) {
-	cert := genDownstreamCert(t)
-	tlsCfg, tlsErr := loadTLSConfig("", "", cert.certB64, cert.keyB64)
+	cert := testutil.SelfSignedCert(t)
+	tlsCfg, tlsErr := loadTLSConfig("", "", cert.CertB64, cert.KeyB64)
 	if tlsErr != nil {
 		t.Fatalf("loadTLSConfig: %v", tlsErr)
 	}
@@ -1864,8 +1842,7 @@ func TestHandleQuery_GenuineNXDomain_NotBlocked(t *testing.T) {
 	query := makeQuery("nonexistent.example.com", dns.TypeA)
 
 	// Build genuine NXDOMAIN response: NXDOMAIN + SOA in Authority.
-	nxResp := new(dns.Msg)
-	dnsutil.SetReply(nxResp, query)
+	nxResp := dnsmsg.NewReply(query)
 	nxResp.Rcode = dns.RcodeNameError
 	nxResp.Ns = append(nxResp.Ns, &dns.SOA{
 		Hdr: dns.Header{Name: "example.com.", Class: dns.ClassINET, TTL: 900},
@@ -1906,8 +1883,7 @@ func TestHandleQuery_GenuineNXDomain_NotBlocked(t *testing.T) {
 // return BADCOOKIE, the handler returns SERVFAIL to the client.
 func TestHandleQuery_BADCOOKIE_ReturnsServFail(t *testing.T) {
 	query := makeQuery("example.com", dns.TypeA)
-	badCookieResp := new(dns.Msg)
-	dnsutil.SetReply(badCookieResp, query)
+	badCookieResp := dnsmsg.NewReply(query)
 	badCookieResp.Rcode = dns.RcodeBadCookie
 
 	handler := newTestHandler(t, []*dns.Msg{badCookieResp})
@@ -2183,8 +2159,7 @@ func TestHandleQuery_LocalBlacklistLogsInfo(t *testing.T) {
 func TestHandleQuery_WhitelistPreemptsBlacklist(t *testing.T) {
 	query := makeQuery("shared.example.com", dns.TypeA)
 
-	wlResponse := new(dns.Msg)
-	dnsutil.SetReply(wlResponse, query)
+	wlResponse := dnsmsg.NewReply(query)
 	wlResponse.Answer = append(wlResponse.Answer, &dns.A{
 		Hdr: dns.Header{Name: "shared.example.com.", Class: dns.ClassINET, TTL: 300},
 		A:   rdata.A{Addr: netip.MustParseAddr("7.7.7.7")},
@@ -2376,10 +2351,7 @@ func TestServePlain_EDNS_HasOPTInResponse(t *testing.T) {
 	// Send a query WITH an OPT record (EDNS-capable client).
 	ednsQuery := makeQuery("example.com", dns.TypeA)
 	ednsQuery.RecursionDesired = true
-	opt := new(dns.OPT)
-	opt.Hdr.Name = "."
-	opt.SetUDPSize(1232)
-	ednsQuery.Pseudo = append(ednsQuery.Pseudo, opt)
+	ednsQuery.UDPSize = 1232 // Pack emits the OPT record from this field
 
 	c := new(dns.Client)
 	queryCtx, queryCancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -2457,8 +2429,7 @@ func TestHandleQuery_WhitelistCacheHit(t *testing.T) {
 	// First query should hit whitelist resolver; second should be served from cache.
 	query := makeQuery("safe.example.com", dns.TypeA)
 
-	wlResp := new(dns.Msg)
-	dnsutil.SetReply(wlResp, query)
+	wlResp := dnsmsg.NewReply(query)
 	wlResp.Answer = append(wlResp.Answer, &dns.A{
 		Hdr: dns.Header{Name: "safe.example.com.", Class: dns.ClassINET, TTL: 300},
 		A:   rdata.A{Addr: netip.MustParseAddr("5.5.5.5")},
@@ -2538,8 +2509,7 @@ func TestHandleQuery_WhitelistCacheOnlyServesWhitelistedEntry(t *testing.T) {
 	blockedResp := makeBlockedResp(query)
 	c.Put(query, blockedResp, true, false) // whitelisted=false
 
-	wlResp := new(dns.Msg)
-	dnsutil.SetReply(wlResp, query)
+	wlResp := dnsmsg.NewReply(query)
 	wlResp.Answer = append(wlResp.Answer, &dns.A{
 		Hdr: dns.Header{Name: "flip.example.com.", Class: dns.ClassINET, TTL: 300},
 		A:   rdata.A{Addr: netip.MustParseAddr("9.9.9.9")},
@@ -2576,8 +2546,7 @@ func TestHandleQuery_WhitelistCacheDisabledFlowsToResolver(t *testing.T) {
 
 	c := cache.New(0, 1, 1, 0)
 
-	wlResp := new(dns.Msg)
-	dnsutil.SetReply(wlResp, query)
+	wlResp := dnsmsg.NewReply(query)
 	wlResp.Answer = append(wlResp.Answer, &dns.A{
 		Hdr: dns.Header{Name: "safe.example.com.", Class: dns.ClassINET, TTL: 300},
 		A:   rdata.A{Addr: netip.MustParseAddr("1.1.1.1")},
@@ -2613,8 +2582,7 @@ func TestHandleQuery_WhitelistCacheRespectsTTL(t *testing.T) {
 
 	c := cache.New(100, 3600, 60, 0)
 
-	wlResp := new(dns.Msg)
-	dnsutil.SetReply(wlResp, query)
+	wlResp := dnsmsg.NewReply(query)
 	wlResp.Answer = append(wlResp.Answer, &dns.A{
 		Hdr: dns.Header{Name: "safe.example.com.", Class: dns.ClassINET, TTL: 10}, // short TTL
 		A:   rdata.A{Addr: netip.MustParseAddr("5.5.5.5")},
@@ -3039,8 +3007,7 @@ func TestHandleQuery_WhitelistReloadWildcard_MultipleQtypesBothInvalidated(t *te
 	qAAAA := makeQuery("abc.example.com", dns.TypeAAAA)
 
 	respA := makeNormalResp(qA)
-	respAAAA := new(dns.Msg)
-	dnsutil.SetReply(respAAAA, qAAAA)
+	respAAAA := dnsmsg.NewReply(qAAAA)
 	respAAAA.Answer = append(respAAAA.Answer, &dns.AAAA{
 		Hdr:  dns.Header{Name: qAAAA.Question[0].Header().Name, Class: dns.ClassINET, TTL: 300},
 		AAAA: rdata.AAAA{Addr: netip.MustParseAddr("2001:db8::1")},
@@ -3746,11 +3713,10 @@ func TestJSONEvent_UpstreamAddress_NoProtocolWrapper(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 // makeBlockedRespWithEDE constructs a blocked response carrying an EDE
-// option with a non-empty ExtraText. This is used to exercise the code path
-// where cache.Put can corrupt EDE.ExtraText via the dns library's pack bug.
+// option with a non-empty ExtraText, to check that the text survives the
+// cache.Put/Pack round trip into the JSON event.
 func makeBlockedRespWithEDE(query *dns.Msg, ede string) *dns.Msg {
-	resp := new(dns.Msg)
-	dnsutil.SetReply(resp, query)
+	resp := dnsmsg.NewReply(query)
 	resp.Rcode = dns.RcodeSuccess
 	resp.Answer = append(resp.Answer, &dns.A{
 		Hdr: dns.Header{Name: query.Question[0].Header().Name, Class: dns.ClassINET, TTL: 300},
@@ -3761,8 +3727,8 @@ func makeBlockedRespWithEDE(query *dns.Msg, ede string) *dns.Msg {
 }
 
 // TestJSONEvent_EDEText_NotNullBytes verifies that the EDE text in a blocked
-// upstream event does not contain null bytes even when cache.Put is called.
-// Regression test for the dns library bug where Pack() mutates EDE.ExtraText.
+// upstream event does not contain null bytes even when cache.Put is called
+// (cache.Put packs the response that the event describes).
 func TestJSONEvent_EDEText_NotNullBytes(t *testing.T) {
 	query := makeQuery("blocked-ede.example.com", dns.TypeA)
 	var buf syncBuf
@@ -3937,7 +3903,7 @@ func TestJSONEvent_EarlyBlockedReturn_EDEText_NotCorrupted(t *testing.T) {
 	logger := logging.NewWriterLogger(&buf, logging.Config{StdoutMode: "json", Synchronous: true}, "test")
 
 	cfg := config.DefaultConfig()
-	cfg.Cache.Enabled = true // triggers cache.Put which can corrupt EDE
+	cfg.Cache.Enabled = true // exercise cache.Put (and its Pack) on this path
 	c := cache.New(100, 3600, 5, 0)
 
 	blockedResp := makeBlockedRespWithEDE(query, edeText)
@@ -4052,11 +4018,11 @@ func TestBuildBlacklistDecisionInfo_BlockSource(t *testing.T) {
 // buildUpstreamInfos: EDE null-byte stripping
 // ---------------------------------------------------------------------------
 
-// TestBuildUpstreamInfos_EDENullBytes verifies that null bytes in EDE
-// ExtraText (caused by the dns library's Pack mutation bug) are stripped.
+// TestBuildUpstreamInfos_EDENullBytes verifies that trailing null bytes in an
+// upstream's EDE ExtraText (some upstreams NUL-pad the text) are stripped.
 func TestBuildUpstreamInfos_EDENullBytes(t *testing.T) {
 	msg := new(dns.Msg)
-	// Simulate what happens after Pack() corrupts ExtraText with null bytes.
+	// An upstream that NUL-pads the EDE text.
 	corruptedText := "Blocked\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
 	msg.Pseudo = []dns.RR{&dns.EDE{InfoCode: 15, ExtraText: corruptedText}}
 
@@ -4247,8 +4213,7 @@ func TestJSONEvent_IDN_Unicode_NormalizedInDomain(t *testing.T) {
 	cfg.Cache.Enabled = false
 	c := cache.New(100, 3600, 5, 0)
 
-	resp := new(dns.Msg)
-	dnsutil.SetReply(resp, query)
+	resp := dnsmsg.NewReply(query)
 	resp.Rcode = dns.RcodeSuccess
 
 	client := &mockUpstreamClient{name: "9.9.9.9:53", response: resp}
@@ -4312,8 +4277,7 @@ func newWhitelistTestHandler(t *testing.T, resp *dns.Msg, entries []string) (*Ha
 func TestWhitelistDoesNotCacheServerFailure(t *testing.T) {
 	q := makeQuery("allowed.example.com", dns.TypeA)
 
-	servfail := new(dns.Msg)
-	dnsutil.SetReply(servfail, q)
+	servfail := dnsmsg.NewReply(q)
 	servfail.Rcode = dns.RcodeServerFailure
 
 	h, c := newWhitelistTestHandler(t, servfail, []string{"allowed.example.com"})
@@ -4342,9 +4306,7 @@ func TestWhitelistDoesNotCacheServerFailure(t *testing.T) {
 
 // TestUpstreamFailureResponseAppliesNSIDSubstitute pins that the SERVFAIL a
 // client receives when every upstream fails still carries the substituted
-// NSID. selectResult always fills BestResponse (makeServFail never returns
-// nil), so this answer travels the normal return path, and the substitution
-// has to survive there.
+// NSID.
 func TestUpstreamFailureResponseAppliesNSIDSubstitute(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.Privacy.NSID.Mode = "substitute"
@@ -4368,8 +4330,7 @@ func TestUpstreamFailureResponseAppliesNSIDSubstitute(t *testing.T) {
 		t.Fatalf("precondition: expected SERVFAIL, got %s", dns.RcodeToString[resp.Rcode])
 	}
 
-	// SetReply copies the client's Pseudo section, so an NSID option is
-	// present either way; only its value proves the substitution ran.
+	// Only the option's value proves the substitution ran.
 	want := hex.EncodeToString([]byte("dnsieve-test"))
 	var got []string
 	for _, rr := range resp.Pseudo {

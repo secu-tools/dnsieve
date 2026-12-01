@@ -11,6 +11,8 @@ import (
 	"codeberg.org/miekg/dns"
 	"codeberg.org/miekg/dns/dnsutil"
 	"codeberg.org/miekg/dns/rdata"
+
+	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 )
 
 // FuzzCacheRenewPercent tests that arbitrary renew_percent values and TTLs
@@ -49,8 +51,7 @@ func FuzzCacheRenewPercent(f *testing.F) {
 				}
 			}()
 			// Simulate a successful refresh by putting a response
-			resp := new(dns.Msg)
-			dnsutil.SetReply(resp, q)
+			resp := dnsmsg.NewReply(q)
 			resp.Answer = append(resp.Answer, &dns.A{
 				Hdr: dns.Header{Name: "fuzz.example.com.", Class: dns.ClassINET, TTL: 300},
 				A:   rdata.A{Addr: netip.MustParseAddr("1.2.3.4")},
@@ -59,8 +60,7 @@ func FuzzCacheRenewPercent(f *testing.F) {
 		})
 
 		query := dnsutil.SetQuestion(new(dns.Msg), "fuzz.example.com.", dns.TypeA)
-		resp := new(dns.Msg)
-		dnsutil.SetReply(resp, query)
+		resp := dnsmsg.NewReply(query)
 		if ttlSecs > 0 {
 			resp.Answer = append(resp.Answer, &dns.A{
 				Hdr: dns.Header{Name: "fuzz.example.com.", Class: dns.ClassINET, TTL: uint32(ttlSecs)},
@@ -131,8 +131,7 @@ func FuzzCacheKeys(f *testing.F) {
 			return
 		}
 
-		resp := new(dns.Msg)
-		dnsutil.SetReply(resp, q)
+		resp := dnsmsg.NewReply(q)
 
 		// Should never panic
 		c.Put(q, resp, false, false)
@@ -164,8 +163,7 @@ func FuzzCacheConcurrentRefresh(f *testing.F) {
 		c := New(50, 3600, 1, renewPercent)
 		c.SetRefreshFunc(func(q *dns.Msg) {
 			// Minimal refresh: re-put the same entry
-			resp := new(dns.Msg)
-			dnsutil.SetReply(resp, q)
+			resp := dnsmsg.NewReply(q)
 			resp.Answer = append(resp.Answer, &dns.A{
 				Hdr: dns.Header{Name: q.Question[0].Header().Name, Class: dns.ClassINET, TTL: 300},
 				A:   rdata.A{Addr: netip.MustParseAddr("1.1.1.1")},
@@ -174,8 +172,7 @@ func FuzzCacheConcurrentRefresh(f *testing.F) {
 		})
 
 		query := dnsutil.SetQuestion(new(dns.Msg), dnsutil.Fqdn(domain), dns.TypeA)
-		resp := new(dns.Msg)
-		dnsutil.SetReply(resp, query)
+		resp := dnsmsg.NewReply(query)
 		resp.Answer = append(resp.Answer, &dns.A{
 			Hdr: dns.Header{Name: query.Question[0].Header().Name, Class: dns.ClassINET, TTL: 1},
 			A:   rdata.A{Addr: netip.MustParseAddr("2.2.2.2")},

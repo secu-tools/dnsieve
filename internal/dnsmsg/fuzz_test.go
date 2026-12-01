@@ -23,8 +23,7 @@ func FuzzInspectWireResponse(f *testing.F) {
 	}
 
 	// Response message
-	resp := new(dns.Msg)
-	dnsutil.SetReply(resp, query)
+	resp := NewReply(query)
 	resp.Answer = append(resp.Answer, &dns.A{
 		Hdr: dns.Header{Name: "example.com.", Class: dns.ClassINET, TTL: 300},
 		A:   rdata.A{Addr: netip.MustParseAddr("93.184.216.34")},
@@ -36,8 +35,7 @@ func FuzzInspectWireResponse(f *testing.F) {
 	}
 
 	// NXDOMAIN with SOA
-	nxResp := new(dns.Msg)
-	dnsutil.SetReply(nxResp, query)
+	nxResp := NewReply(query)
 	nxResp.Rcode = dns.RcodeNameError
 	nxResp.Ns = append(nxResp.Ns, &dns.SOA{
 		Hdr: dns.Header{Name: "example.com.", Class: dns.ClassINET, TTL: 900},
@@ -59,8 +57,7 @@ func FuzzInspectWireResponse(f *testing.F) {
 	f.Add([]byte{0xff, 0xff, 0xff, 0xff})
 
 	// BADCOOKIE response (RCODE 23 = 0x17, extended rcode in OPT)
-	badCookieResp := new(dns.Msg)
-	dnsutil.SetReply(badCookieResp, query)
+	badCookieResp := NewReply(query)
 	badCookieResp.Rcode = dns.RcodeBadCookie
 	if err := badCookieResp.Pack(); err == nil {
 		wireBadCookie := make([]byte, len(badCookieResp.Data))
@@ -69,8 +66,7 @@ func FuzzInspectWireResponse(f *testing.F) {
 	}
 
 	// REFUSED response
-	refusedResp := new(dns.Msg)
-	dnsutil.SetReply(refusedResp, query)
+	refusedResp := NewReply(query)
 	refusedResp.Rcode = dns.RcodeRefused
 	if err := refusedResp.Pack(); err == nil {
 		wireRefused := make([]byte, len(refusedResp.Data))

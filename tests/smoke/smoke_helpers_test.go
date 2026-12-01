@@ -16,6 +16,13 @@ import (
 
 	"codeberg.org/miekg/dns"
 	"codeberg.org/miekg/dns/dnsutil"
+
+	"github.com/secu-tools/dnsieve/internal/testutil"
+)
+
+// Shared test helpers; see internal/testutil.
+var (
+	findFreePort = testutil.FreePort
 )
 
 // probeIPv6 returns true when the test host can open a TCP connection to a
@@ -50,55 +57,6 @@ func smokeTempDir(t *testing.T) string {
 		t.Fatalf("create test temp dir: %v", err)
 	}
 	return dir
-}
-
-// findFreePort returns an available local port for use as a DNS listener.
-// It verifies that BOTH TCP and UDP are bindable on the chosen port, because
-// on Windows some ports are in the OS-reserved/excluded range for UDP even
-// when TCP is free (e.g. Hyper-V, WSL2, Docker reservations).
-//
-// The TCP listener is held open while checking UDP, so both are verified to
-// be simultaneously available. The listeners are closed before returning.
-func findFreePort(t *testing.T) int {
-	t.Helper()
-	for range 150 {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			continue
-		}
-		port := ln.Addr().(*net.TCPAddr).Port
-		addr := fmt.Sprintf("127.0.0.1:%d", port)
-
-		// Verify UDP is also bindable on the same port while TCP is still held,
-		// proving both are simultaneously available on this port.
-		checkUDP, err := net.ListenPacket("udp4", addr)
-		if err != nil {
-			ln.Close()
-			continue
-		}
-		checkUDP.Close()
-		ln.Close()
-
-		return port
-	}
-	t.Fatal("find free port: could not find an available port after 150 attempts")
-	return 0
-}
-
-// waitForPort probes addr over network until it accepts connections or
-// the deadline elapses.
-func waitForPort(t *testing.T, network, addr string, timeout time.Duration) bool {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		conn, err := net.DialTimeout(network, addr, 100*time.Millisecond)
-		if err == nil {
-			conn.Close()
-			return true
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	return false
 }
 
 // queryUDP sends a DNS query for name to 127.0.0.1:<port> over UDP.

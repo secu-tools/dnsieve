@@ -18,6 +18,7 @@ import (
 	"codeberg.org/miekg/dns/rdata"
 
 	"github.com/secu-tools/dnsieve/internal/config"
+	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 	"github.com/secu-tools/dnsieve/internal/logging"
 	"github.com/secu-tools/dnsieve/internal/upstream"
 )
@@ -33,6 +34,9 @@ func TestExtractHost_DoH(t *testing.T) {
 		{"http://dns.example.com/dns-query", "dns.example.com"},
 		{"dns.example.com/dns-query", "dns.example.com"},
 		{"https://example.com", "example.com"},
+		// IPv6 literals: brackets and port are stripped, not cut at the first ':'.
+		{"https://[2606:4700::1111]/dns-query", "2606:4700::1111"},
+		{"https://[2001:db8::1]:8443/dns-query", "2001:db8::1"},
 	}
 
 	for _, tt := range tests {
@@ -256,8 +260,7 @@ func (m *mockSpeedClient) String() string { return "mock-speed" }
 func (m *mockSpeedClient) Close() {}
 
 func makeNormalSpeedResp(query *dns.Msg) *dns.Msg {
-	resp := new(dns.Msg)
-	dnsutil.SetReply(resp, query)
+	resp := dnsmsg.NewReply(query)
 	resp.Answer = append(resp.Answer, &dns.A{
 		Hdr: dns.Header{Name: query.Question[0].Header().Name, Class: dns.ClassINET, TTL: 300},
 		A:   rdata.A{Addr: netip.MustParseAddr("93.184.216.34")},
@@ -266,8 +269,7 @@ func makeNormalSpeedResp(query *dns.Msg) *dns.Msg {
 }
 
 func makeServfailResp(query *dns.Msg) *dns.Msg {
-	resp := new(dns.Msg)
-	dnsutil.SetReply(resp, query)
+	resp := dnsmsg.NewReply(query)
 	resp.Rcode = dns.RcodeServerFailure
 	return resp
 }
@@ -381,8 +383,7 @@ func TestQueryDomain_SetsEDNS0(t *testing.T) {
 // SERVFAIL+EDE(Blocked), hasEDEBlocked fires, and the result is BLOCKED.
 func TestQueryDomain_SERVFAIL_EDE_ViaUDP(t *testing.T) {
 	localAddr := startMockUDPServer(t, func(query *dns.Msg) *dns.Msg {
-		resp := new(dns.Msg)
-		dnsutil.SetReply(resp, query)
+		resp := dnsmsg.NewReply(query)
 		resp.Rcode = dns.RcodeServerFailure
 		// Only include EDE when the client signals EDNS0 support (UDPSize > 0).
 		// This mirrors real resolver behaviour: EDE requires EDNS0 (RFC 8914 s.4).
@@ -496,8 +497,7 @@ func serveUDPPackets(ln net.PacketConn, handler udpHandlerFn) {
 }
 
 func makeNormalUDPResponse(query *dns.Msg) *dns.Msg {
-	resp := new(dns.Msg)
-	dnsutil.SetReply(resp, query)
+	resp := dnsmsg.NewReply(query)
 	if len(query.Question) > 0 {
 		resp.Answer = append(resp.Answer, &dns.A{
 			Hdr: dns.Header{Name: query.Question[0].Header().Name, Class: dns.ClassINET, TTL: 60},
@@ -541,8 +541,7 @@ func TestRunStartupTest_UDPServer(t *testing.T) {
 
 func TestRunStartupTest_SlowServer(t *testing.T) {
 	localAddr := startMockUDPServer(t, func(query *dns.Msg) *dns.Msg {
-		resp := new(dns.Msg)
-		dnsutil.SetReply(resp, query)
+		resp := dnsmsg.NewReply(query)
 		return resp
 	})
 
@@ -558,8 +557,7 @@ func TestRunStartupTest_SlowServer(t *testing.T) {
 
 func TestRunStartupTest_AllQuerysFail(t *testing.T) {
 	localAddr := startMockUDPServer(t, func(query *dns.Msg) *dns.Msg {
-		resp := new(dns.Msg)
-		dnsutil.SetReply(resp, query)
+		resp := dnsmsg.NewReply(query)
 		resp.Rcode = dns.RcodeServerFailure
 		return resp
 	})
@@ -708,8 +706,7 @@ func TestRunInteractiveTest_UsesSuppliedDomains(t *testing.T) {
 
 func TestRunInteractiveTest_AllFail(t *testing.T) {
 	localAddr := startMockUDPServer(t, func(query *dns.Msg) *dns.Msg {
-		resp := new(dns.Msg)
-		dnsutil.SetReply(resp, query)
+		resp := dnsmsg.NewReply(query)
 		resp.Rcode = dns.RcodeServerFailure
 		return resp
 	})
@@ -768,8 +765,7 @@ func TestRunStartupTest_ConnError(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func makeNXDomainResp(query *dns.Msg, withSOA bool) *dns.Msg {
-	resp := new(dns.Msg)
-	dnsutil.SetReply(resp, query)
+	resp := dnsmsg.NewReply(query)
 	resp.Rcode = dns.RcodeNameError
 	if withSOA {
 		resp.Ns = append(resp.Ns, &dns.SOA{
@@ -789,8 +785,7 @@ func makeNXDomainResp(query *dns.Msg, withSOA bool) *dns.Msg {
 }
 
 func makeBlockedNullResp(query *dns.Msg) *dns.Msg {
-	resp := new(dns.Msg)
-	dnsutil.SetReply(resp, query)
+	resp := dnsmsg.NewReply(query)
 	resp.Answer = append(resp.Answer, &dns.A{
 		Hdr: dns.Header{Name: query.Question[0].Header().Name, Class: dns.ClassINET, TTL: 300},
 		A:   rdata.A{Addr: netip.AddrFrom4([4]byte{})},
@@ -799,15 +794,13 @@ func makeBlockedNullResp(query *dns.Msg) *dns.Msg {
 }
 
 func makeRefusedResp(query *dns.Msg) *dns.Msg {
-	resp := new(dns.Msg)
-	dnsutil.SetReply(resp, query)
+	resp := dnsmsg.NewReply(query)
 	resp.Rcode = dns.RcodeRefused
 	return resp
 }
 
 func makeNODATAResp(query *dns.Msg) *dns.Msg {
-	resp := new(dns.Msg)
-	dnsutil.SetReply(resp, query)
+	resp := dnsmsg.NewReply(query)
 	// NOERROR with empty answer section
 	return resp
 }
@@ -1359,8 +1352,7 @@ func TestPrintDomainResults_HeaderColumnsAligned(t *testing.T) {
 
 func TestRunInteractiveTest_BlockedDomains(t *testing.T) {
 	localAddr := startMockUDPServer(t, func(query *dns.Msg) *dns.Msg {
-		resp := new(dns.Msg)
-		dnsutil.SetReply(resp, query)
+		resp := dnsmsg.NewReply(query)
 		// Return 0.0.0.0 for all queries to simulate a sinkhole.
 		resp.Answer = append(resp.Answer, &dns.A{
 			Hdr: dns.Header{Name: query.Question[0].Header().Name, Class: dns.ClassINET, TTL: 300},
@@ -1390,8 +1382,7 @@ func TestRunInteractiveTest_MixedRcodes(t *testing.T) {
 	calls := 0
 	localAddr := startMockUDPServer(t, func(query *dns.Msg) *dns.Msg {
 		calls++
-		resp := new(dns.Msg)
-		dnsutil.SetReply(resp, query)
+		resp := dnsmsg.NewReply(query)
 		switch calls % 4 {
 		case 0: // OK with normal A record
 			resp.Answer = append(resp.Answer, &dns.A{
@@ -1438,8 +1429,7 @@ func TestRunInteractiveTest_MixedRcodes(t *testing.T) {
 
 func TestRunStartupTest_BlockedUpstream(t *testing.T) {
 	localAddr := startMockUDPServer(t, func(query *dns.Msg) *dns.Msg {
-		resp := new(dns.Msg)
-		dnsutil.SetReply(resp, query)
+		resp := dnsmsg.NewReply(query)
 		resp.Answer = append(resp.Answer, &dns.A{
 			Hdr: dns.Header{Name: query.Question[0].Header().Name, Class: dns.ClassINET, TTL: 60},
 			A:   rdata.A{Addr: netip.AddrFrom4([4]byte{})},
@@ -1618,8 +1608,7 @@ func TestBuildDomainResult_EDECode_DNSSEC_Bogus(t *testing.T) {
 }
 
 func makeServfailEDEResp(query *dns.Msg, code uint16) *dns.Msg {
-	resp := new(dns.Msg)
-	dnsutil.SetReply(resp, query)
+	resp := dnsmsg.NewReply(query)
 	resp.Rcode = dns.RcodeServerFailure
 	resp.Pseudo = append(resp.Pseudo, &dns.EDE{InfoCode: code, ExtraText: "policy"})
 	return resp
@@ -1893,8 +1882,7 @@ func TestTruncateDomain_ExactlyThreeDots(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func makeAAAAResp(query *dns.Msg) *dns.Msg {
-	resp := new(dns.Msg)
-	dnsutil.SetReply(resp, query)
+	resp := dnsmsg.NewReply(query)
 	resp.Answer = append(resp.Answer, &dns.AAAA{
 		Hdr:  dns.Header{Name: query.Question[0].Header().Name, Class: dns.ClassINET, TTL: 300},
 		AAAA: rdata.AAAA{Addr: netip.MustParseAddr("2606:2800:220:1:248:1893:25c8:1946")},
@@ -2111,8 +2099,7 @@ func TestQueryDomain_TimingCapturesRoundTrip(t *testing.T) {
 	const delay = 30 * time.Millisecond
 	localAddr := startMockUDPServer(t, func(query *dns.Msg) *dns.Msg {
 		time.Sleep(delay)
-		resp := new(dns.Msg)
-		dnsutil.SetReply(resp, query)
+		resp := dnsmsg.NewReply(query)
 		return resp
 	})
 

@@ -3,6 +3,7 @@
 package logging
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
@@ -147,34 +148,6 @@ func TestLogger_LevelFiltering(t *testing.T) {
 	}
 }
 
-func TestLogger_SetLevelFromString(t *testing.T) {
-	tmpDir := t.TempDir()
-	old := customLogDir
-	defer func() { customLogDir = old }()
-	customLogDir = tmpDir
-
-	logger, err := New("str_level.log", DefaultConfig(), "test")
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer logger.Close()
-
-	logger.SetLevelFromString("error")
-	logger.Infof("should be hidden")
-	logger.Errorf("should be visible")
-
-	// Verify by checking what was written
-	logger.Close()
-	data, _ := os.ReadFile(filepath.Join(tmpDir, "str_level.log"))
-	content := string(data)
-	if strings.Contains(content, "should be hidden") {
-		t.Error("INFO should be hidden at ERROR level")
-	}
-	if !strings.Contains(content, "should be visible") {
-		t.Error("ERROR should be visible")
-	}
-}
-
 func TestLogger_FormatLine(t *testing.T) {
 	logger := &Logger{module: "server"}
 	line := logger.formatLine("INFO", "test message")
@@ -288,5 +261,69 @@ func TestLogger_Rotation(t *testing.T) {
 	}
 	if _, err := os.Stat(backupPath); os.IsNotExist(err) {
 		t.Error("backup log .1 should exist after rotation")
+	}
+}
+
+// TestLogger_DebugEnabled pins that DebugEnabled agrees with whether Debugf
+// writes anything, for every output mode, so a guarded call site logs
+// exactly what an unguarded one did.
+func TestLogger_DebugEnabled(t *testing.T) {
+	for _, mode := range []string{"debug", "info", "warn", "error", "json", "off", ""} {
+		var buf bytes.Buffer
+		l := NewWriterLogger(&buf, Config{StdoutMode: mode, Synchronous: true}, "test")
+		l.Debugf("probe %d", 1)
+		wrote := strings.Contains(buf.String(), "probe 1")
+		if l.DebugEnabled() != wrote {
+			t.Errorf("mode %q: DebugEnabled()=%v but Debugf wrote=%v", mode, l.DebugEnabled(), wrote)
+		}
+		if want := mode == "debug"; l.DebugEnabled() != want {
+			t.Errorf("mode %q: DebugEnabled()=%v, want %v", mode, l.DebugEnabled(), want)
+		}
+	}
+}
+
+// TestLogger_RotationRacesLockFreeReaders pins that log rotation, which
+// rewrites the output settings at runtime under mu, does not race with the
+// per-query readers that skip the lock (Debugf, IsJSONEnabled, LogEvent).
+// Run with -race: before those reads were atomic this reported a data race.
+func TestLogger_RotationRacesLockFreeReaders(t *testing.T) {
+	tmpDir := t.TempDir()
+	old := customLogDir
+	defer func() { customLogDir = old }()
+	customLogDir = tmpDir
+
+	logger, err := New("race.log", Config{MaxBackups: 2, FileMode: "json", StdoutMode: "off"}, "test")
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer logger.Close()
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			logger.Debugf("q %d", 1)
+			_ = logger.IsJSONEnabled()
+			_ = logger.IsStdoutJSONEnabled()
+			_ = logger.DebugEnabled()
+		}
+	}()
+	for i := 0; i < 50; i++ {
+		logger.mu.Lock()
+		logger.rotate()
+		logger.mu.Unlock()
+	}
+	close(stop)
+	<-done
+
+	if !logger.IsJSONEnabled() || logger.IsStdoutJSONEnabled() {
+		t.Errorf("after rotation: IsJSONEnabled=%v IsStdoutJSONEnabled=%v, want true and false",
+			logger.IsJSONEnabled(), logger.IsStdoutJSONEnabled())
 	}
 }

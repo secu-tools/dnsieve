@@ -6,7 +6,6 @@ import (
 	"context"
 	"fmt"
 	"net"
-	"time"
 
 	"codeberg.org/miekg/dns"
 )
@@ -30,20 +29,15 @@ func NewPlainClient(address string) (*PlainClient, error) {
 // Query sends a DNS query via UDP and falls back to TCP if the response
 // is truncated.
 func (c *PlainClient) Query(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
-	transport := &dns.Transport{}
-	if deadline, ok := ctx.Deadline(); ok {
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			return nil, context.DeadlineExceeded
-		}
-		transport.ReadTimeout = remaining
-		transport.WriteTimeout = remaining
-		transport.Dialer = &net.Dialer{Timeout: remaining}
-	} else {
-		transport.ReadTimeout = defaultQueryTimeout
-		transport.WriteTimeout = defaultQueryTimeout
+	timeout, err := queryTimeout(ctx)
+	if err != nil {
+		return nil, err
 	}
-	client := &dns.Client{Transport: transport}
+	client := &dns.Client{Transport: &dns.Transport{
+		ReadTimeout:  timeout,
+		WriteTimeout: timeout,
+		Dialer:       &net.Dialer{Timeout: timeout},
+	}}
 
 	resp, _, err := client.Exchange(ctx, msg, "udp", c.address)
 	if err != nil {
@@ -61,11 +55,11 @@ func (c *PlainClient) Query(ctx context.Context, msg *dns.Msg) (*dns.Msg, error)
 	return resp, nil
 }
 
-// String returns the upstream address for this plain DNS client.
 // Close implements Client. Plain DNS dials per query, so there is nothing to
 // release.
 func (c *PlainClient) Close() {}
 
+// String returns the upstream address for this plain DNS client.
 func (c *PlainClient) String() string {
 	return c.address
 }

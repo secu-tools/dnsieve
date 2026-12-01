@@ -15,6 +15,8 @@ import (
 	"codeberg.org/miekg/dns"
 	"codeberg.org/miekg/dns/dnsutil"
 	"codeberg.org/miekg/dns/rdata"
+
+	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 )
 
 // --- ParseBootstrapDNSAddrs ---
@@ -108,8 +110,7 @@ func startMockBootstrapServer(t *testing.T, replyIP string, srvFail bool) string
 				continue
 			}
 
-			resp := new(dns.Msg)
-			dnsutil.SetReply(resp, q)
+			resp := dnsmsg.NewReply(q)
 			resp.Response = true
 			if srvFail {
 				resp.Rcode = dns.RcodeServerFailure
@@ -399,8 +400,7 @@ func TestNewDoTClient_WithBootstrap_FallsBackOnFail(t *testing.T) {
 func TestLookupHostViaBootstrap_ARecordQuery(t *testing.T) {
 	// Start a mock UDP DNS server that responds to A queries.
 	addr, cleanup := startCustomBootstrapServer(t, func(msg *dns.Msg) *dns.Msg {
-		resp := new(dns.Msg)
-		dnsutil.SetReply(resp, msg)
+		resp := dnsmsg.NewReply(msg)
 		resp.Answer = append(resp.Answer, &dns.A{
 			Hdr: dns.Header{Name: msg.Question[0].Header().Name, Class: dns.ClassINET, TTL: 60},
 			A:   rdata.A{Addr: netip.MustParseAddr("1.2.3.4")},
@@ -425,8 +425,7 @@ func TestLookupHostViaBootstrap_ARecordQuery(t *testing.T) {
 // when no A record exists for the queried host.
 func TestLookupHostViaBootstrap_NoARecord(t *testing.T) {
 	addr, cleanup := startCustomBootstrapServer(t, func(msg *dns.Msg) *dns.Msg {
-		resp := new(dns.Msg)
-		dnsutil.SetReply(resp, msg)
+		resp := dnsmsg.NewReply(msg)
 		// Return empty answer (no A records)
 		return resp
 	})
@@ -445,8 +444,7 @@ func TestLookupHostViaBootstrap_NoARecord(t *testing.T) {
 // error when the DNS server responds with a non-success rcode.
 func TestLookupHostViaBootstrap_ServerError(t *testing.T) {
 	addr, cleanup := startCustomBootstrapServer(t, func(msg *dns.Msg) *dns.Msg {
-		resp := new(dns.Msg)
-		dnsutil.SetReply(resp, msg)
+		resp := dnsmsg.NewReply(msg)
 		resp.Rcode = dns.RcodeServerFailure
 		return resp
 	})
@@ -466,16 +464,14 @@ func TestLookupHostViaBootstrap_ServerError(t *testing.T) {
 func TestResolveViaBootstrap_MultipleAddrs(t *testing.T) {
 	// First server fails, second succeeds.
 	addr1, cleanup1 := startCustomBootstrapServer(t, func(msg *dns.Msg) *dns.Msg {
-		resp := new(dns.Msg)
-		dnsutil.SetReply(resp, msg)
+		resp := dnsmsg.NewReply(msg)
 		resp.Rcode = dns.RcodeServerFailure
 		return resp
 	})
 	defer cleanup1()
 
 	addr2, cleanup2 := startCustomBootstrapServer(t, func(msg *dns.Msg) *dns.Msg {
-		resp := new(dns.Msg)
-		dnsutil.SetReply(resp, msg)
+		resp := dnsmsg.NewReply(msg)
 		resp.Answer = append(resp.Answer, &dns.A{
 			Hdr: dns.Header{Name: msg.Question[0].Header().Name, Class: dns.ClassINET, TTL: 60},
 			A:   rdata.A{Addr: netip.MustParseAddr("5.6.7.8")},
@@ -568,8 +564,7 @@ func startMockBootstrapServerAAAA(t *testing.T, replyIPv6 string) string {
 			if err := q.Unpack(); err != nil {
 				continue
 			}
-			resp := new(dns.Msg)
-			dnsutil.SetReply(resp, q)
+			resp := dnsmsg.NewReply(q)
 			resp.Response = true
 			if len(q.Question) > 0 {
 				switch dns.RRToType(q.Question[0]) {
@@ -638,8 +633,7 @@ func startMockBootstrapServerAOnly(t *testing.T, replyIP string) string {
 			if err := q.Unpack(); err != nil {
 				continue
 			}
-			resp := new(dns.Msg)
-			dnsutil.SetReply(resp, q)
+			resp := dnsmsg.NewReply(q)
 			resp.Response = true
 			if len(q.Question) > 0 && dns.RRToType(q.Question[0]) == dns.TypeA {
 				resp.Rcode = dns.RcodeSuccess
@@ -687,8 +681,7 @@ func TestLookupHostViaBootstrap_AOnly(t *testing.T) {
 func TestLookupHostViaBootstrap_BothRespond(t *testing.T) {
 	// Server responds to both A and AAAA.
 	addr, cleanup := startCustomBootstrapServer(t, func(msg *dns.Msg) *dns.Msg {
-		resp := new(dns.Msg)
-		dnsutil.SetReply(resp, msg)
+		resp := dnsmsg.NewReply(msg)
 		resp.Response = true
 		if len(msg.Question) > 0 {
 			switch dns.RRToType(msg.Question[0]) {

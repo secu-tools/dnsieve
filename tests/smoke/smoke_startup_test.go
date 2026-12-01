@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"codeberg.org/miekg/dns"
+
+	"github.com/secu-tools/dnsieve/internal/testutil"
 )
 
 // TestSmoke_BinaryExists verifies the binary was built and is executable.
@@ -93,7 +95,7 @@ func TestSmoke_StartupAndShutdown(t *testing.T) {
 	}
 
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
-	if !waitForPort(t, "tcp", addr, 30*time.Second) {
+	if !testutil.WaitForPort("tcp", addr, 30*time.Second) {
 		cmd.Process.Kill()
 		t.Fatalf("server did not start listening on %s within 30s", addr)
 	}

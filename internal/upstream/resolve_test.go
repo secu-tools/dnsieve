@@ -13,49 +13,38 @@ import (
 	"time"
 
 	"codeberg.org/miekg/dns"
-	"codeberg.org/miekg/dns/dnsutil"
 	"codeberg.org/miekg/dns/rdata"
 
 	"github.com/secu-tools/dnsieve/internal/config"
+	"github.com/secu-tools/dnsieve/internal/dnsmsg"
+	"github.com/secu-tools/dnsieve/internal/testutil"
 )
 
 // --- newHostResolver construction ---
 
 func TestNewHostResolver_DisabledMode_ReturnsNil(t *testing.T) {
-	hr, err := newHostResolver("dns.example.com", "853", []string{"127.0.0.1:53"}, "auto", resolveDisabled, 10, nil)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	hr := newHostResolver("dns.example.com", "853", []string{"127.0.0.1:53"}, "auto", resolveDisabled, 10, nil)
 	if hr != nil {
 		t.Error("expected nil resolver for resolveDisabled mode")
 	}
 }
 
 func TestNewHostResolver_NumericIP_ReturnsNil(t *testing.T) {
-	hr, err := newHostResolver("9.9.9.9", "853", []string{"127.0.0.1:53"}, "auto", resolveByTTL, 10, nil)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	hr := newHostResolver("9.9.9.9", "853", []string{"127.0.0.1:53"}, "auto", resolveByTTL, 10, nil)
 	if hr != nil {
 		t.Error("expected nil resolver for numeric IP host")
 	}
 }
 
 func TestNewHostResolver_NoBootstrapIPs_ReturnsNil(t *testing.T) {
-	hr, err := newHostResolver("dns.example.com", "853", nil, "auto", resolveByTTL, 10, nil)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	hr := newHostResolver("dns.example.com", "853", nil, "auto", resolveByTTL, 10, nil)
 	if hr != nil {
 		t.Error("expected nil resolver when no bootstrap IPs provided")
 	}
 }
 
 func TestNewHostResolver_IPv6Numeric_ReturnsNil(t *testing.T) {
-	hr, err := newHostResolver("2620:fe::fe", "853", []string{"9.9.9.9:53"}, "auto", resolveByTTL, 10, nil)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	hr := newHostResolver("2620:fe::fe", "853", []string{"9.9.9.9:53"}, "auto", resolveByTTL, 10, nil)
 	if hr != nil {
 		t.Error("expected nil resolver for numeric IPv6 host")
 	}
@@ -65,10 +54,7 @@ func TestNewHostResolver_TTLMode_ResolvesOnConstruction(t *testing.T) {
 	// Start a mock bootstrap server returning a known IP.
 	bootstrapAddr := startMockBootstrapServer(t, "1.2.3.4", false)
 
-	hr, err := newHostResolver("dns.example.com", "853", []string{bootstrapAddr}, "auto", resolveByTTL, 10, nil)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	hr := newHostResolver("dns.example.com", "853", []string{bootstrapAddr}, "auto", resolveByTTL, 10, nil)
 	if hr == nil {
 		t.Fatal("expected non-nil resolver")
 	}
@@ -82,10 +68,7 @@ func TestNewHostResolver_TTLMode_ResolvesOnConstruction(t *testing.T) {
 func TestNewHostResolver_IntervalMode_ResolvesOnConstruction(t *testing.T) {
 	bootstrapAddr := startMockBootstrapServer(t, "5.6.7.8", false)
 
-	hr, err := newHostResolver("dns.example.com", "443", []string{bootstrapAddr}, "auto", 60, 10, nil)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	hr := newHostResolver("dns.example.com", "443", []string{bootstrapAddr}, "auto", 60, 10, nil)
 	if hr == nil {
 		t.Fatal("expected non-nil resolver")
 	}
@@ -98,10 +81,7 @@ func TestNewHostResolver_IntervalMode_ResolvesOnConstruction(t *testing.T) {
 
 func TestNewHostResolver_BootstrapFail_FallsBackToHostname(t *testing.T) {
 	// Bootstrap at port 1 is unreachable.
-	hr, err := newHostResolver("dns.example.com", "853", []string{"127.0.0.1:1"}, "auto", resolveByTTL, 10, nil)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	hr := newHostResolver("dns.example.com", "853", []string{"127.0.0.1:1"}, "auto", resolveByTTL, 10, nil)
 	if hr == nil {
 		t.Fatal("expected non-nil resolver even on bootstrap failure")
 	}
@@ -118,9 +98,9 @@ func TestNewHostResolver_BootstrapFail_FallsBackToHostname(t *testing.T) {
 func TestHostResolver_Addr_ReturnsCachedBeforeExpiry(t *testing.T) {
 	bootstrapAddr := startMockBootstrapServer(t, "10.0.0.1", false)
 
-	hr, err := newHostResolver("host.example.com", "53", []string{bootstrapAddr}, "auto", 3600, 10, nil)
-	if err != nil || hr == nil {
-		t.Fatalf("newHostResolver: err=%v hr=%v", err, hr)
+	hr := newHostResolver("host.example.com", "53", []string{bootstrapAddr}, "auto", 3600, 10, nil)
+	if hr == nil {
+		t.Fatal("newHostResolver returned nil")
 	}
 
 	// Multiple Addr() calls should all return the same address without hitting bootstrap.
@@ -140,9 +120,9 @@ func TestHostResolver_Addr_SyncRefreshOnExpiry(t *testing.T) {
 
 	// Use ipv4 to avoid the AAAA race in lookupHostViaBootstrap which makes
 	// queryCount nondeterministic when both A and AAAA are sent in parallel.
-	hr, err := newHostResolver("host.example.com", "53", []string{serverAddr}, "ipv4", resolveByTTL, 10, nil)
-	if err != nil || hr == nil {
-		t.Fatalf("newHostResolver: err=%v hr=%v", err, hr)
+	hr := newHostResolver("host.example.com", "53", []string{serverAddr}, "ipv4", resolveByTTL, 10, nil)
+	if hr == nil {
+		t.Fatal("newHostResolver returned nil")
 	}
 
 	// Force-expire the address.
@@ -171,9 +151,9 @@ func TestHostResolver_Addr_BackgroundRefreshTriggered(t *testing.T) {
 
 	// Use renewPercent=10 so background refresh triggers at 10% remaining.
 	// ipv4 keeps queryCount deterministic (no parallel AAAA query).
-	hr, err := newHostResolver("host.example.com", "53", []string{serverAddr}, "ipv4", resolveByTTL, 10, nil)
-	if err != nil || hr == nil {
-		t.Fatalf("newHostResolver: err=%v hr=%v", err, hr)
+	hr := newHostResolver("host.example.com", "53", []string{serverAddr}, "ipv4", resolveByTTL, 10, nil)
+	if hr == nil {
+		t.Fatal("newHostResolver returned nil")
 	}
 
 	// Set up state: not yet expired but within 10% remaining.
@@ -206,9 +186,9 @@ func TestHostResolver_Addr_BackgroundRefreshNotTriggered_WhenAboveThreshold(t *t
 	var queryCount atomic.Int32
 	serverAddr := startCountingBootstrapServer(t, []string{"10.5.5.1", "10.5.5.2"}, &queryCount)
 
-	hr, err := newHostResolver("host.example.com", "53", []string{serverAddr}, "ipv4", resolveByTTL, 10, nil)
-	if err != nil || hr == nil {
-		t.Fatalf("newHostResolver: err=%v hr=%v", err, hr)
+	hr := newHostResolver("host.example.com", "53", []string{serverAddr}, "ipv4", resolveByTTL, 10, nil)
+	if hr == nil {
+		t.Fatal("newHostResolver returned nil")
 	}
 
 	// Set up state: 50% remaining (well above 10% threshold).
@@ -233,9 +213,9 @@ func TestHostResolver_Addr_RenewPercent_Zero_DisablesBackgroundRefresh(t *testin
 	var queryCount atomic.Int32
 	serverAddr := startCountingBootstrapServer(t, []string{"10.6.6.1", "10.6.6.2"}, &queryCount)
 
-	hr, err := newHostResolver("host.example.com", "53", []string{serverAddr}, "ipv4", resolveByTTL, 0, nil)
-	if err != nil || hr == nil {
-		t.Fatalf("newHostResolver: err=%v hr=%v", err, hr)
+	hr := newHostResolver("host.example.com", "53", []string{serverAddr}, "ipv4", resolveByTTL, 0, nil)
+	if hr == nil {
+		t.Fatal("newHostResolver returned nil")
 	}
 
 	// Set state to ~5% remaining (would trigger refresh if renewPercent > 0).
@@ -260,9 +240,9 @@ func TestHostResolver_Addr_RenewPercent_Zero_DisablesBackgroundRefresh(t *testin
 func TestHostResolver_Addr_ConcurrentCallsSafe(t *testing.T) {
 	bootstrapAddr := startMockBootstrapServer(t, "10.3.3.1", false)
 
-	hr, err := newHostResolver("host.example.com", "53", []string{bootstrapAddr}, "auto", 3600, 10, nil)
-	if err != nil || hr == nil {
-		t.Fatalf("newHostResolver: err=%v hr=%v", err, hr)
+	hr := newHostResolver("host.example.com", "53", []string{bootstrapAddr}, "auto", 3600, 10, nil)
+	if hr == nil {
+		t.Fatal("newHostResolver returned nil")
 	}
 
 	const goroutines = 20
@@ -290,9 +270,9 @@ func TestHostResolver_Addr_ConcurrentExpiredCallsSafe(t *testing.T) {
 	var queryCount atomic.Int32
 	serverAddr := startCountingBootstrapServer(t, []string{"10.4.4.1"}, &queryCount)
 
-	hr, err := newHostResolver("host.example.com", "53", []string{serverAddr}, "ipv4", resolveByTTL, 10, nil)
-	if err != nil || hr == nil {
-		t.Fatalf("newHostResolver: err=%v hr=%v", err, hr)
+	hr := newHostResolver("host.example.com", "53", []string{serverAddr}, "ipv4", resolveByTTL, 10, nil)
+	if hr == nil {
+		t.Fatal("newHostResolver returned nil")
 	}
 
 	// Force expiry.
@@ -369,9 +349,9 @@ func TestBootstrapTTL_ReturnedFromRecord(t *testing.T) {
 	serverAddr := startBootstrapServerWithTTL(t, "11.22.33.44", 300)
 
 	bootstrapIPs := []string{serverAddr}
-	hr, err := newHostResolver("dns.example.com", "853", bootstrapIPs, "ipv4", resolveByTTL, 10, nil)
-	if err != nil || hr == nil {
-		t.Fatalf("newHostResolver: err=%v hr=%v", err, hr)
+	hr := newHostResolver("dns.example.com", "853", bootstrapIPs, "ipv4", resolveByTTL, 10, nil)
+	if hr == nil {
+		t.Fatal("newHostResolver returned nil")
 	}
 
 	hr.mu.Lock()
@@ -387,12 +367,11 @@ func TestBootstrapTTL_ReturnedFromRecord(t *testing.T) {
 // --- Integration: DoTClient with re-resolution ---
 
 func TestDoTClient_WithHostResolver_UsesResolvedAddr(t *testing.T) {
-	cert := generateSelfSignedCert(t)
+	cert := testutil.SelfSignedCert(t).TLS
 	var servedAddr atomic.Value
 
 	ln := startTLSDNSServer(t, cert, func(q *dns.Msg) *dns.Msg {
-		resp := new(dns.Msg)
-		dnsutil.SetReply(resp, q)
+		resp := dnsmsg.NewReply(q)
 		resp.Answer = append(resp.Answer, &dns.A{
 			Hdr: dns.Header{Name: q.Question[0].Header().Name, Class: dns.ClassINET, TTL: 300},
 			A:   rdata.A{Addr: netip.MustParseAddr("1.2.3.4")},
@@ -563,8 +542,7 @@ func startCountingBootstrapServer(t *testing.T, ips []string, queryCount *atomic
 			idx := int(callIdx.Add(1)) - 1
 			ip := netip.MustParseAddr(ips[idx%len(ips)])
 
-			resp := new(dns.Msg)
-			dnsutil.SetReply(resp, q)
+			resp := dnsmsg.NewReply(q)
 			resp.Rcode = dns.RcodeSuccess
 			if len(q.Question) > 0 {
 				resp.Answer = append(resp.Answer, &dns.A{
@@ -611,8 +589,7 @@ func startBootstrapServerWithTTL(t *testing.T, replyIP string, ttl uint32) strin
 			if err := q.Unpack(); err != nil {
 				continue
 			}
-			resp := new(dns.Msg)
-			dnsutil.SetReply(resp, q)
+			resp := dnsmsg.NewReply(q)
 			resp.Rcode = dns.RcodeSuccess
 			if len(q.Question) > 0 {
 				resp.Answer = append(resp.Answer, &dns.A{

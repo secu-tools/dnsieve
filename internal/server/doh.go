@@ -20,7 +20,7 @@ import (
 	"codeberg.org/miekg/dns/dnsutil"
 
 	"github.com/secu-tools/dnsieve/internal/config"
-	"github.com/secu-tools/dnsieve/internal/edns"
+	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 	"github.com/secu-tools/dnsieve/internal/logging"
 )
 
@@ -237,11 +237,9 @@ func buildQueryFromJSONParams(r *http.Request) ([]byte, int, string) {
 
 	// Check for DO (DNSSEC) flag
 	if doParam := r.URL.Query().Get("do"); doParam == "1" || strings.EqualFold(doParam, "true") {
-		opt := &dns.OPT{}
-		opt.Hdr.Name = "."
-		opt.SetUDPSize(4096)
-		opt.SetSecurity(true)
-		query.Pseudo = append(query.Pseudo, opt)
+		// Pack builds the OPT record from these message-level fields.
+		query.UDPSize = 4096
+		query.Security = true
 	}
 
 	// Pack failure here indicates an invalid DNS name (e.g. a label exceeding
@@ -306,24 +304,34 @@ func dohHandler(w http.ResponseWriter, r *http.Request, handler *Handler, logger
 		return
 	}
 
-	// Save the client's DNS ID; RFC 8484: DNS ID should be 0 in wire format
-	clientID := query.ID
-	query.ID = 0
-
 	// Attach client metadata to the context for structured logging.
+	// HandleQuery stamps the client's ID on the response; upstream queries
+	// carry IDs of their own (and 0 on the DoH wire, RFC 8484 s4.1).
 	ip, port := parseRemoteAddrString(r.RemoteAddr)
 	ctx := WithClientMeta(r.Context(), &ClientMeta{IP: ip, Port: port, Protocol: "doh"})
-	resp := handler.HandleQuery(ctx, query)
-	resp.ID = clientID
 
-	// RFC 7828: TCP keepalive for DoH (always TCP-based)
-	// RFC 6891: DoH queries arrive over HTTP; treat as EDNS-capable when
-	// the wire query contained an OPT record (or always for JSON-API path).
-	// RFC 7830/8467: add padding to DoH responses when client requested it.
-	handler.edns.PrepareClientResponse(resp, true, edns.ClientHasEDNS(query), edns.ClientHasPadding(query))
+	// Apply the same request checks the DNS library's server applies to the
+	// plain and DoT listeners before they reach HandleQuery.
+	var resp *dns.Msg
+	switch action := dns.DefaultMsgAcceptFunc(query); action {
+	case dns.MsgAccept:
+		resp = handler.HandleQuery(ctx, query)
+	case dns.MsgIgnore:
+		// Not a query (QR=1). The DNS listeners send nothing back; over
+		// HTTP the request is malformed.
+		w.Header().Set("Cache-Control", "no-store")
+		http.Error(w, "Invalid DNS message.", http.StatusBadRequest)
+		return
+	default:
+		resp = dnsmsg.NewReply(query)
+		resp.Rcode = uint16(action)
+		if len(resp.Question) > 1 {
+			resp.Question = resp.Question[:1] // the library packs one question
+		}
+	}
 
-	// RFC 3225: echo back the client's DO bit in the response EDNS OPT.
-	resp.Security = edns.ClientRequestsDNSSEC(query)
+	// DoH always runs over a TCP-based transport.
+	handler.prepareClientResponse(query, resp, true)
 
 	if wantJSON {
 		writeJSONResponse(w, resp, logger)
@@ -345,17 +353,20 @@ func dohHandler(w http.ResponseWriter, r *http.Request, handler *Handler, logger
 	}
 }
 
-// decodeBase64URL decodes base64url (RFC 4648 section 5) with or without
-// padding, as required by RFC 8484.
+// decodeBase64URL decodes the RFC 8484 ?dns= parameter: base64url (RFC 4648
+// section 5). RFC 8484 s4.1 says clients omit the padding; trailing '='
+// characters are tolerated anyway, as some clients send them.
 func decodeBase64URL(s string) ([]byte, error) {
-	return base64.RawURLEncoding.DecodeString(s)
+	return base64.RawURLEncoding.DecodeString(strings.TrimRight(s, "="))
 }
 
-// setCacheControl applies the RFC 8484 s5.1 Cache-Control policy: no-store for
-// error responses that must not be cached by intermediaries (SERVFAIL,
-// REFUSED), and the response TTL as max-age otherwise.
+// setCacheControl applies the RFC 8484 s5.1 Cache-Control policy. Only an
+// answer about the name -- NOERROR or NXDOMAIN, the replies DNSieve's own
+// cache stores -- gets the response TTL as max-age. Every other rcode
+// (SERVFAIL, REFUSED, FORMERR, NOTIMP, BADVERS, ...) is no-store, so an HTTP
+// cache in front of the listener cannot keep what DNSieve itself would not.
 func setCacheControl(w http.ResponseWriter, resp *dns.Msg) {
-	if resp.Rcode == dns.RcodeServerFailure || resp.Rcode == dns.RcodeRefused {
+	if resp.Rcode != dns.RcodeSuccess && resp.Rcode != dns.RcodeNameError {
 		w.Header().Set("Cache-Control", "no-store")
 		return
 	}

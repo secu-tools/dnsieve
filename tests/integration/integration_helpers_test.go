@@ -8,7 +8,6 @@ package integration
 import (
 	"context"
 	"fmt"
-	"net"
 	"testing"
 	"time"
 
@@ -19,20 +18,14 @@ import (
 	"github.com/secu-tools/dnsieve/internal/config"
 	"github.com/secu-tools/dnsieve/internal/logging"
 	"github.com/secu-tools/dnsieve/internal/server"
+	"github.com/secu-tools/dnsieve/internal/testutil"
 	"github.com/secu-tools/dnsieve/internal/upstream"
 )
 
-// findFreePort returns an available local port.
-func findFreePort(t *testing.T) int {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("find free port: %v", err)
-	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	ln.Close()
-	return port
-}
+// Shared test helpers; see internal/testutil.
+var (
+	findFreePort = testutil.FreePort
+)
 
 // startTestServer starts a DNSieve server with the given config in-process
 // and returns the port it is listening on and a cancel function to stop it.
@@ -124,16 +117,9 @@ func startTestServer(t *testing.T, cfg *config.Config) (int, context.CancelFunc)
 func waitForServer(t *testing.T, port int) {
 	t.Helper()
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		conn, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
-		if err == nil {
-			conn.Close()
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
+	if !testutil.WaitForPort("tcp", addr, 3*time.Second) {
+		t.Logf("warning: server at %s may not be ready", addr)
 	}
-	t.Logf("warning: server at %s may not be ready", addr)
 }
 
 // queryLocal sends a DNS query to 127.0.0.1:<port> over UDP.

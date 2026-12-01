@@ -21,6 +21,7 @@ import (
 	"codeberg.org/miekg/dns/svcb"
 
 	"github.com/secu-tools/dnsieve/internal/config"
+	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 )
 
 // MaxUDPPayload is the recommended maximum UDP payload size per RFC 9715.
@@ -55,30 +56,35 @@ func NewMiddleware(cfg *config.Config) *Middleware {
 //
 // Returns a new query message ready to send upstream.
 func (m *Middleware) PrepareUpstreamQuery(query *dns.Msg, upstreamAddr string, isTCP bool) *dns.Msg {
-	// Build a fresh upstream message instead of query.Copy().
-	// query.Copy() propagates the unexported msgPool field from the original
-	// request, which is the server's buffer pool.  When the upstream client
-	// later calls WriteTo on the copy, the library returns the packed-query
-	// slice (small, exact-fit allocation) back to that pool.  The next UDP
-	// recvmmsg call then draws a too-small buffer from the pool and panics
-	// with "slice bounds out of range" when a larger packet arrives.
-	// Creating a clean struct literal leaves msgPool nil, preventing the leak.
-	out := &dns.Msg{
-		MsgHeader: query.MsgHeader,
-		Question:  query.Question,
-	}
-	// RFC 5452 s9.1: the resolver picks its own transaction ID. MsgHeader
-	// carries the downstream client's ID, and forwarding that verbatim would
-	// let any client choose the ID used on the wire to the upstream, removing
-	// half the entropy an off-path spoofer has to guess against a plain-UDP
-	// upstream. dns.ID is crypto/rand backed. Every path that returns a
-	// response to the client restamps it from the client's query.
-	out.ID = dns.ID()
-	// Data is nil in the struct literal above - Pack will allocate fresh
-	// memory when the message is sent.  No need to nil it explicitly.
+	// Build a fresh upstream message instead of query.Copy(). Copy shares the
+	// query's Data slice, which for a query read off the wire is a buffer the
+	// server took from its receive pool; packing the copy would write into
+	// that buffer while the server still owns it. A struct literal starts with
+	// nil Data, so Pack allocates memory of its own.
+	out := &dns.Msg{Question: query.Question}
 
-	// Strip the client's entire OPT/Pseudo section - we rebuild from scratch
-	out.Pseudo = nil
+	// The header is built here, not copied from the client. The cache stores
+	// the answer under name/type/class (plus DO and CD), so any client header
+	// bit that changes what the upstream returns would let one client decide
+	// what every other client is told: an opcode such as NOTIFY or UPDATE, or
+	// RD=0, draws REFUSED (which counts as a block signal, cached for
+	// blocked_ttl), a NOTIMP or a cache-only referral.
+	//
+	// RFC 5452 s9.1: the resolver picks its own transaction ID, so no client
+	// chooses the ID an off-path spoofer has to guess. dns.ID is crypto/rand
+	// backed. Every path that returns a response to the client restamps it
+	// from the client's query.
+	out.ID = dns.ID()
+	out.Opcode = dns.OpcodeQuery
+	// The proxy answers clients as a recursive resolver (RA=1).
+	out.RecursionDesired = true
+	// CD (RFC 4035 s3.2.2) and AD (RFC 6840 s5.7) carry the client's DNSSEC
+	// intent; CD is part of the cache key, so it cannot leak across clients.
+	out.CheckingDisabled = query.CheckingDisabled
+	out.AuthenticatedData = query.AuthenticatedData
+
+	// The client's Pseudo section (its EDNS0 options) is not copied above; the
+	// options below are rebuilt from scratch.
 
 	// Set message-level EDNS flags that the library uses to construct the OPT RR.
 	// RFC 9715: advertise 1232 bytes for UDP, max for TCP
@@ -111,17 +117,19 @@ func (m *Middleware) PrepareUpstreamQuery(query *dns.Msg, upstreamAddr string, i
 	// RFC 7830/8467: add block-length padding to encrypted upstream queries
 	// when enabled. Padding MUST NOT be added to UDP upstreams (RFC 7830 s3.1).
 	if isTCP && m.cfg.Privacy.Padding.UpstreamPadding {
-		addUpstreamPadding(out)
+		addPadding(out, upstreamPaddingBlock)
 	}
 
 	return out
 }
 
-// ProcessUpstreamResponse processes an upstream response before returning
-// it to the client. Handles cookie state, EDE forwarding, NSID, etc.
+// ProcessUpstreamResponse filters the EDNS0 options of an upstream response
+// before it is returned to the client: hop-by-hop options (cookies, padding,
+// keepalive) are dropped and NSID/ECS follow the privacy policy. Cookie state
+// is recorded separately by ProcessResponseCookieOnly.
 //
 // The response is modified in-place.
-func (m *Middleware) ProcessUpstreamResponse(resp *dns.Msg, upstreamAddr string) {
+func (m *Middleware) ProcessUpstreamResponse(resp *dns.Msg) {
 	if resp == nil {
 		return
 	}
@@ -140,16 +148,20 @@ func (m *Middleware) ProcessUpstreamResponse(resp *dns.Msg, upstreamAddr string)
 			// padding for client responses independently.
 			continue
 		case *dns.NSID:
-			if m.cfg.Privacy.NSID.Mode == "strip" {
+			// "strip": never pass it on. "substitute": the upstream was not
+			// asked for NSID, and HandleNSIDSubstitute adds the proxy's own
+			// option only for clients that request it; keeping an unsolicited
+			// upstream one would give those clients two. "forward": keep.
+			if m.cfg.Privacy.NSID.Mode != "forward" {
 				continue
 			}
-			if m.cfg.Privacy.NSID.Mode == "substitute" {
-				o.Nsid = hex.EncodeToString([]byte(m.cfg.Privacy.NSID.Value))
-			}
-			// "forward" mode: keep as-is
 			kept = append(kept, o)
 		case *dns.SUBNET:
-			if m.cfg.Privacy.ECS.Mode == "strip" {
+			// The echoed option describes the subnet that was sent upstream.
+			// Only "forward" sends the client's own; in "substitute" mode it
+			// is the operator's configured subnet, which no client asked
+			// about, and in "strip" mode none was sent.
+			if m.cfg.Privacy.ECS.Mode != "forward" {
 				continue
 			}
 			kept = append(kept, o)
@@ -159,10 +171,6 @@ func (m *Middleware) ProcessUpstreamResponse(resp *dns.Msg, upstreamAddr string)
 		case *dns.EDE:
 			// RFC 8914: forward EDE as-is
 			kept = append(kept, o)
-		case *dns.OPT:
-			// Drop the upstream's OPT record; the proxy manages its own OPT
-			// via message-level UDPSize and Security fields (PrepareClientResponse).
-			continue
 		default:
 			kept = append(kept, rr)
 		}
@@ -189,8 +197,14 @@ func (m *Middleware) PrepareClientResponse(resp *dns.Msg, isTCP bool, clientHasE
 		// RFC 6891: do not include OPT in the response to a non-EDNS query.
 		// Clear UDPSize so the library does not emit an OPT record, and remove
 		// any EDNS0 options already attached (e.g. EDE from blocked responses).
+		// Pack emits an OPT whenever any EDNS field is set (dnsutil.IsFlags),
+		// so every one of them is cleared, not only the size and DO bit.
 		resp.UDPSize = 0
 		resp.Security = false
+		resp.CompactAnswers = false
+		resp.Delegation = false
+		resp.Flags = 0
+		resp.Version = 0
 		resp.Pseudo = nil
 		return
 	}
@@ -207,7 +221,7 @@ func (m *Middleware) PrepareClientResponse(resp *dns.Msg, isTCP bool, clientHasE
 	// the client included a Padding option and the transport is TCP-based.
 	// Padding MUST NOT be added to UDP responses (RFC 7830 s3.1).
 	if isTCP && clientHasPadding {
-		addResponsePadding(resp)
+		addPadding(resp, responsePaddingBlock)
 	}
 }
 
@@ -218,6 +232,24 @@ func ClientHasEDNS(query *dns.Msg) bool {
 		return false
 	}
 	return query.UDPSize > 0
+}
+
+// DropUnsolicitedECS removes any ECS option from resp when the client's query
+// carried none. ECS in a reply describes the subnet sent in that query (RFC
+// 7871), so a client that sent none has nothing to receive, whatever an
+// upstream or a cache entry holds.
+func DropUnsolicitedECS(query, resp *dns.Msg) {
+	if resp == nil || findECS(query) != nil {
+		return
+	}
+	kept := resp.Pseudo[:0]
+	for _, rr := range resp.Pseudo {
+		if _, ok := rr.(*dns.SUBNET); !ok {
+			kept = append(kept, rr)
+		}
+	}
+	clear(resp.Pseudo[len(kept):])
+	resp.Pseudo = kept
 }
 
 // ClientHasPadding reports whether the client query contained a PADDING option
@@ -258,28 +290,15 @@ const (
 	responsePaddingBlock = 468
 )
 
-// addUpstreamPadding packs the message to measure its current wire size, then
-// appends a PADDING option so the total is a multiple of 128 bytes (RFC 8467
-// s4.1). A random jitter of 0-(block-1) bytes is added before alignment so
-// the same query content lands in different 128-byte buckets across requests,
-// preventing cross-query size fingerprinting (RFC 8467 s3). The packed data is
-// cleared so the message is repacked on send with the new option included.
-//
-// The 4-byte PADDING option header (type + length) is included in the size
-// calculation so the final wire size is an exact multiple of 128.
-//
-// This function is a no-op if packing fails (the query is still sent without
-// padding).
-func addUpstreamPadding(out *dns.Msg) {
-	addPadding(out, upstreamPaddingBlock)
-}
-
 // addPadding packs msg to measure its current wire size, then appends a PADDING
-// option so the total is a multiple of block. A random jitter of 0-(block-1)
-// bytes is added before alignment. The 4-byte PADDING option header (type +
-// length) is included so the final wire size is an exact multiple of block.
-// The packed data is cleared so the message is repacked with the option
-// included. No-op if packing fails.
+// option so the total is a multiple of block (RFC 8467: 128 bytes for queries,
+// 468 for responses). A random jitter of 0-(block-1) bytes is added before
+// alignment so the same content lands in different buckets across requests,
+// preventing cross-query size fingerprinting (RFC 8467 s3). The 4-byte PADDING
+// option header (type + length) is included so the final wire size is an exact
+// multiple of block. The packed data is cleared so the message is repacked
+// with the option included. No-op if packing fails (the message is then sent
+// without padding).
 func addPadding(msg *dns.Msg, block int) {
 	if err := msg.Pack(); err != nil {
 		msg.Data = nil
@@ -292,22 +311,6 @@ func addPadding(msg *dns.Msg, block int) {
 	jitter := randomJitter(block)
 	paddingData := (block - (size+4+jitter)%block) % block
 	msg.Pseudo = append(msg.Pseudo, &dns.PADDING{Padding: strings.Repeat("00", jitter+paddingData)})
-}
-
-// addResponsePadding packs the response to measure its current wire size, then
-// appends a PADDING option so the total is a multiple of 468 bytes (RFC 8467
-// s4.2). A random jitter of 0-(block-1) bytes is added before alignment so
-// the same response content varies in wire size across requests, preventing
-// cross-query size fingerprinting (RFC 8467 s3). The packed data is cleared so
-// the response is repacked by the caller with the new option included.
-//
-// The 4-byte PADDING option header (type + length) is included in the size
-// calculation so the final wire size is an exact multiple of 468.
-//
-// This function is a no-op if packing fails (the response is still sent without
-// padding).
-func addResponsePadding(resp *dns.Msg) {
-	addPadding(resp, responsePaddingBlock)
 }
 
 // --- DO Bit Helpers ---
@@ -329,8 +332,7 @@ func (m *Middleware) addECSOption(clientQuery *dns.Msg, out *dns.Msg) {
 		// Do not add ECS
 		return
 	case "forward":
-		// Copy client's ECS if present
-		if ecs := findECS(clientQuery); ecs != nil {
+		if ecs := m.ForwardedECS(clientQuery); ecs != nil {
 			out.Pseudo = append(out.Pseudo, ecs.Clone().(dns.EDNS0))
 		}
 	case "substitute":
@@ -339,6 +341,51 @@ func (m *Middleware) addECSOption(clientQuery *dns.Msg, out *dns.Msg) {
 			out.Pseudo = append(out.Pseudo, ecs)
 		}
 	}
+}
+
+// ForwardedECS returns the client's ECS option that "forward" mode passes on
+// to the upstreams, or nil when nothing is forwarded: another mode is
+// configured, the client sent no ECS, or its subnet is not publicly routable.
+//
+// A private, loopback or otherwise non-public subnet tells an upstream nothing
+// about where the client is, only how its network is laid out, and Google
+// Public DNS answers such a query REFUSED, which DNSieve counts as a block
+// signal. A /0 is forwarded: it is the client asking for no subnet to be used
+// (RFC 7871 s7.1.2) and reveals nothing.
+func (m *Middleware) ForwardedECS(query *dns.Msg) *dns.SUBNET {
+	if m.cfg.Privacy.ECS.Mode != "forward" {
+		return nil
+	}
+	ecs := findECS(query)
+	if ecs == nil {
+		return nil
+	}
+	if p, ok := ecsPrefix(ecs); !ok || (p.Bits() > 0 && !dnsmsg.IsPublicUnicast(p.Addr())) {
+		return nil
+	}
+	return ecs
+}
+
+// ECSCacheKey returns the cache-key segment for the subnet ForwardedECS sends
+// upstream, or "" when none is. Answers from ECS-aware upstreams are tailored
+// to that subnet, so RFC 7871 s7.3 caches them per subnet; without this, one
+// client's answer (and its subnet in the reply) would be served to all.
+func (m *Middleware) ECSCacheKey(query *dns.Msg) string {
+	ecs := m.ForwardedECS(query)
+	if ecs == nil {
+		return ""
+	}
+	p, _ := ecsPrefix(ecs)
+	return "ECS=" + p.String()
+}
+
+// ecsPrefix returns the ECS option's source prefix with host bits cleared.
+func ecsPrefix(ecs *dns.SUBNET) (netip.Prefix, bool) {
+	p := netip.PrefixFrom(ecs.Address.Unmap(), int(ecs.Netmask))
+	if !p.IsValid() {
+		return netip.Prefix{}, false
+	}
+	return p.Masked(), true
 }
 
 func findECS(msg *dns.Msg) *dns.SUBNET {
@@ -536,14 +583,14 @@ func SynthesizeDNAME(query, resp *dns.Msg) {
 	if resp == nil || len(query.Question) == 0 {
 		return
 	}
-	qname := strings.ToLower(query.Question[0].Header().Name)
+	qname := dnsmsg.LowerName(query.Question[0].Header().Name)
 
 	for _, rr := range resp.Answer {
 		dname, ok := rr.(*dns.DNAME)
 		if !ok {
 			continue
 		}
-		owner := strings.ToLower(dname.Header().Name)
+		owner := dnsmsg.LowerName(dname.Header().Name)
 
 		// Check if qname is under the DNAME owner
 		if !isDNAMEMatch(qname, owner) {
@@ -593,7 +640,7 @@ func isDNAMEMatch(qname, owner string) bool {
 func hasCNAMEFor(resp *dns.Msg, qname string) bool {
 	for _, rr := range resp.Answer {
 		if _, ok := rr.(*dns.CNAME); ok {
-			if strings.ToLower(rr.Header().Name) == qname {
+			if dnsmsg.LowerName(rr.Header().Name) == qname {
 				return true
 			}
 		}
@@ -619,7 +666,7 @@ func HandleDDR(query *dns.Msg, cfg *config.Config) *dns.Msg {
 	if len(query.Question) == 0 {
 		return nil
 	}
-	qname := strings.ToLower(query.Question[0].Header().Name)
+	qname := dnsmsg.LowerName(query.Question[0].Header().Name)
 	qtype := dns.RRToType(query.Question[0])
 
 	if qname != "_dns.resolver.arpa." {
@@ -629,12 +676,8 @@ func HandleDDR(query *dns.Msg, cfg *config.Config) *dns.Msg {
 		return nil
 	}
 
-	resp := new(dns.Msg)
-	resp.Response = true
-	resp.ID = query.ID
-	resp.Question = query.Question
+	resp := dnsmsg.NewReply(query)
 	resp.RecursionAvailable = true
-	resp.Rcode = dns.RcodeSuccess
 
 	// Advertise DoT if enabled
 	if cfg.Downstream.DoT.Enabled {
@@ -687,38 +730,24 @@ func HandleDDR(query *dns.Msg, cfg *config.Config) *dns.Msg {
 
 // --- RFC 9715: Truncation Check ---
 
-// NeedsTruncation checks if a response exceeds the client's advertised EDNS0
-// UDP buffer size, capped at the RFC 9715 recommended 1232-byte maximum.
-// clientUDPSize is taken from the client query's UDPSize field (0 means no
-// EDNS0 OPT was sent; falls back to the RFC 6891 default of 512 bytes).
-func NeedsTruncation(resp *dns.Msg, isTCP bool, clientUDPSize uint16) bool {
-	if isTCP {
-		return false
-	}
-	if resp == nil {
-		return false
-	}
+// UDPResponseLimit returns the largest UDP response, in bytes, that may be
+// sent to a client: its advertised EDNS0 buffer size, capped at the RFC 9715
+// recommended 1232 bytes. clientUDPSize is the client query's UDPSize field;
+// 0 means no OPT record was sent and selects the 512-byte RFC 1035 limit.
+// TCP-based transports are never truncated (RFC 7766), so callers apply this
+// to UDP only.
+func UDPResponseLimit(clientUDPSize uint16) int {
 	limit := int(clientUDPSize)
 	if limit <= 0 {
 		limit = 512 // RFC 6891 default for non-EDNS clients
 	}
-	if limit > MaxUDPPayload {
-		limit = MaxUDPPayload
-	}
-	if err := resp.Pack(); err != nil {
-		return false
-	}
-	return len(resp.Data) > limit
+	return min(limit, MaxUDPPayload)
 }
 
 // MakeTruncatedResponse creates a minimal response with TC=1.
 func MakeTruncatedResponse(query *dns.Msg) *dns.Msg {
-	resp := new(dns.Msg)
-	resp.ID = query.ID
-	resp.Response = true
+	resp := dnsmsg.NewReply(query)
 	resp.Truncated = true
-	resp.Question = query.Question
-	resp.RecursionDesired = query.RecursionDesired
 	resp.RecursionAvailable = true
 	// RFC 6891 s6.2.5: a response to an EDNS query carries an OPT record,
 	// and RFC 3225 requires the DO bit to be echoed. This message replaces

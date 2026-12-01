@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"codeberg.org/miekg/dns"
+
+	"github.com/secu-tools/dnsieve/internal/testutil"
 )
 
 // startBinary starts the DNSieve binary with the given config file and waits
@@ -29,7 +31,7 @@ func startBinary(t *testing.T, cfgPath string, port int) func() {
 	}
 
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
-	if !waitForPort(t, "tcp", addr, 30*time.Second) {
+	if !testutil.WaitForPort("tcp", addr, 30*time.Second) {
 		cmd.Process.Kill()
 		t.Fatalf("dnsieve did not start on %s within 30s", addr)
 	}

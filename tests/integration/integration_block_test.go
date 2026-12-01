@@ -13,6 +13,12 @@ import (
 
 	"github.com/secu-tools/dnsieve/internal/config"
 	"github.com/secu-tools/dnsieve/internal/dnsmsg"
+	"github.com/secu-tools/dnsieve/internal/testutil"
+)
+
+// Shared test helpers; see internal/testutil.
+var (
+	hasEDEBlocked = testutil.HasEDEBlocked
 )
 
 // isBlockedResponse reports whether a DNS response represents a blocked domain.
@@ -38,17 +44,6 @@ func isBlockedNull(resp *dns.Msg) bool {
 			if a.Addr == netip.IPv6Unspecified() {
 				return true
 			}
-		}
-	}
-	return false
-}
-
-// hasEDEBlocked reports whether the message contains an EDE option with
-// InfoCode == ExtendedErrorBlocked (15) per RFC 8914.
-func hasEDEBlocked(msg *dns.Msg) bool {
-	for _, rr := range msg.Pseudo {
-		if ede, ok := rr.(*dns.EDE); ok && ede.InfoCode == dns.ExtendedErrorBlocked {
-			return true
 		}
 	}
 	return false

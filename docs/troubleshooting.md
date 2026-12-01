@@ -306,6 +306,12 @@ sudo ./dnsieve --uninstall
 sudo ./dnsieve --install
 ```
 
+`--install` on Linux (systemd and OpenWRT) refuses paths for the binary,
+`--cfgfile` or `--logdir` that contain spaces or shell special characters
+(such as `%`, `$`, `;`, quotes). Unit files and init scripts carry these paths
+unquoted, so such a path would produce a service that never starts. Move the
+file to a path without them and install again.
+
 For permission errors on port 53, ensure the binary has the `cap_net_bind_service`
 capability (the unit file sets `AmbientCapabilities=CAP_NET_BIND_SERVICE`, but the
 capability must also be set on the binary itself with `setcap`).

@@ -8,7 +8,6 @@ package integration
 import (
 	"context"
 	"fmt"
-	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -23,6 +22,7 @@ import (
 
 	"github.com/secu-tools/dnsieve/internal/cache"
 	"github.com/secu-tools/dnsieve/internal/config"
+	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 	"github.com/secu-tools/dnsieve/internal/domainlist"
 	"github.com/secu-tools/dnsieve/internal/logging"
 	"github.com/secu-tools/dnsieve/internal/server"
@@ -133,8 +133,7 @@ func startMockServer(
 // makeIntegrationResp returns a real-looking DNS A response.
 func makeIntegrationResp(name string, ip string, ttl uint32) *dns.Msg {
 	q := dnsutil.SetQuestion(new(dns.Msg), dnsutil.Fqdn(name), dns.TypeA)
-	resp := new(dns.Msg)
-	dnsutil.SetReply(resp, q)
+	resp := dnsmsg.NewReply(q)
 	resp.Answer = append(resp.Answer, &dns.A{
 		Hdr: dns.Header{Name: dnsutil.Fqdn(name), Class: dns.ClassINET, TTL: ttl},
 		A:   rdata.A{Addr: netip.MustParseAddr(ip)},
@@ -403,19 +402,4 @@ func TestIntegration_Whitelist_MultipleQueriesReduceUpstreamCalls(t *testing.T) 
 	if upClient.Calls() != 0 {
 		t.Errorf("upstream should never be called for whitelisted domain, got %d", upClient.Calls())
 	}
-}
-
-func waitForPort(t *testing.T, port int) {
-	t.Helper()
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		conn, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
-		if err == nil {
-			conn.Close()
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Logf("warning: server at %s may not be ready", addr)
 }

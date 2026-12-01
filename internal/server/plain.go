@@ -14,6 +14,7 @@ import (
 	"codeberg.org/miekg/dns"
 
 	"github.com/secu-tools/dnsieve/internal/config"
+	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 	"github.com/secu-tools/dnsieve/internal/edns"
 	"github.com/secu-tools/dnsieve/internal/logging"
 )
@@ -28,13 +29,12 @@ func (h *plainHandler) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dn
 	defer func() {
 		if rec := recover(); rec != nil {
 			h.handler.logger.Errorf("Panic in DNS handler: %v", rec)
-			resp := new(dns.Msg)
+			resp := &dns.Msg{}
+			if r != nil {
+				resp = dnsmsg.NewReply(r)
+			}
 			resp.Response = true
 			resp.Rcode = dns.RcodeServerFailure
-			if r != nil {
-				resp.ID = r.ID
-				resp.Question = r.Question
-			}
 			if _, err := resp.WriteTo(w); err != nil {
 				h.handler.logger.Warnf("Failed to write panic SERVFAIL: %v", err)
 			}
@@ -50,36 +50,26 @@ func (h *plainHandler) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dn
 
 	// Attach client metadata to the context for structured logging.
 	ip, port := parseRemoteAddr(w.RemoteAddr())
-	proto := h.protocol
-	if proto == "" {
-		proto = "plain"
-	}
-	ctx = WithClientMeta(ctx, &ClientMeta{IP: ip, Port: port, Protocol: proto})
+	ctx = WithClientMeta(ctx, &ClientMeta{IP: ip, Port: port, Protocol: h.protocol})
 
 	isTCP := isTransportTCP(w)
 
 	resp := h.handler.HandleQuery(ctx, r)
+	h.handler.prepareClientResponse(r, resp, isTCP)
 
-	// RFC 7828: add TCP keepalive to TCP/TLS responses.
-	// RFC 9715: advertise the proxy's UDP buffer size in all responses.
-	// RFC 6891: only emit an OPT record when the client sent one.
-	// RFC 7830/8467: add padding to TCP responses when client requested it.
-	h.handler.edns.PrepareClientResponse(resp, isTCP, edns.ClientHasEDNS(r), edns.ClientHasPadding(r))
-
-	// RFC 3225: echo back the client's DO bit in the response EDNS OPT.
-	// The proxy always queries upstream with DO=1 for DNSSEC validation, but
-	// the response to the client must reflect what the client originally asked.
-	resp.Security = edns.ClientRequestsDNSSEC(r)
+	// Pack once, after the last change to resp: Data left by an earlier Pack
+	// (cache entry, padding measurement) is stale. These bytes are both what
+	// the UDP size check measures and what WriteTo sends.
+	if err := resp.Pack(); err != nil {
+		h.handler.logger.Warnf("Failed to pack DNS response: %v", err)
+		return
+	}
 
 	// RFC 6891/9715: truncate if response exceeds the client's advertised UDP buffer.
-	if !isTCP && edns.NeedsTruncation(resp, false, r.UDPSize) {
+	if !isTCP && len(resp.Data) > edns.UDPResponseLimit(r.UDPSize) {
 		resp = edns.MakeTruncatedResponse(r)
 	}
 
-	// Clear pre-packed wire bytes so WriteTo calls Pack() fresh.
-	// DoH upstreams return Data with ID=0 (RFC 8484); the struct ID is
-	// updated by HandleQuery, but Data must also reflect the change.
-	resp.Data = nil
 	if _, err := resp.WriteTo(w); err != nil {
 		h.handler.logger.Warnf("Failed to write DNS response: %v", err)
 	}

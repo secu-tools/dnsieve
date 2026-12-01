@@ -8,12 +8,15 @@ package config
 import (
 	"bufio"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 
 	"github.com/BurntSushi/toml"
+
+	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 )
 
 // UpstreamServer defines a single upstream DNS server.
@@ -33,7 +36,7 @@ func (u *UpstreamServer) ShouldVerifyCert(globalDefault bool) bool {
 }
 
 // defaultMaxIdleConns is the default for upstream_settings.max_idle_conns.
-// Kept in step with defaultMaxIdleConns in internal/upstream/connpool.go,
+// Kept in step with defaultMaxIdleConns in internal/upstream/dotpool.go,
 // which applies when a client is built without going through the config.
 const defaultMaxIdleConns = 128
 
@@ -58,10 +61,10 @@ type UpstreamSettings struct {
 	// of the TTL/interval remains. Re-resolution reuses bootstrap_dns and
 	// bootstrap_ip_family; existing connections are never closed.
 	UpstreamTTL int `toml:"upstream_ttl"`
-	// MaxIdleConns is how many idle connections to keep per upstream (DoT and
-	// DoH). It must cover the widest burst of simultaneous lookups, because
-	// one in-flight query holds one connection and anything above the cap is
-	// closed and re-handshaked on the next burst.
+	// MaxIdleConns caps the connections kept per upstream (DoT and DoH). DoT
+	// pipelines up to 32 queries on each connection (RFC 7766), so one
+	// upstream serves 32 x MaxIdleConns simultaneous lookups before
+	// connections are shared further.
 	// Default 128, which suits roughly 100 clients. 0 uses the default.
 	MaxIdleConns int `toml:"max_idle_conns"`
 }
@@ -294,7 +297,7 @@ func DefaultConfig() *Config {
 			RenewPercent: 10,
 		},
 		Blocking: BlockingConfig{
-			Mode: "null",
+			Mode: dnsmsg.BlockingModeNull,
 		},
 		Logging: LoggingConfig{
 			LogLevelStdout: "info",
@@ -674,14 +677,14 @@ func (c *Config) validateBlacklist() (warnings []string, errors []string) {
 // validateBlocking checks blocking configuration for invalid values.
 func (c *Config) validateBlocking() (warnings []string, errors []string) {
 	switch c.Blocking.Mode {
-	case "null", "nxdomain", "nodata", "refused":
+	case dnsmsg.BlockingModeNull, dnsmsg.BlockingModeNXDomain, dnsmsg.BlockingModeNODATA, dnsmsg.BlockingModeRefused:
 		// valid modes
 	case "":
 		// empty is corrected by applyDefaults
 	default:
 		errors = append(errors, fmt.Sprintf("blocking.mode=%q is invalid, must be null, nxdomain, nodata, or refused", c.Blocking.Mode))
 	}
-	if c.Blocking.Mode == "refused" {
+	if c.Blocking.Mode == dnsmsg.BlockingModeRefused {
 		warnings = append(warnings, "blocking.mode=\"refused\" may cause clients to fall back to another DNS resolver, bypassing the proxy")
 	}
 	return warnings, errors
@@ -696,6 +699,9 @@ func (c *Config) validatePrivacy() (warnings []string, errors []string) {
 	}
 	if c.Privacy.ECS.Mode == "substitute" && c.Privacy.ECS.Subnet == "" {
 		errors = append(errors, "privacy.ecs.mode is \"substitute\" but no subnet is configured")
+	}
+	if c.Privacy.ECS.Mode == "substitute" && c.Privacy.ECS.Subnet != "" {
+		warnings = append(warnings, checkSubstituteSubnet(c.Privacy.ECS.Subnet)...)
 	}
 	if c.Privacy.ECS.Mode == "forward" {
 		warnings = append(warnings, "privacy.ecs.mode=\"forward\" sends client subnet information to upstream servers, which may reduce privacy")
@@ -761,7 +767,7 @@ func applyCacheDefaults(cfg *Config) {
 
 func applyBlockingDefaults(cfg *Config) {
 	if cfg.Blocking.Mode == "" {
-		cfg.Blocking.Mode = "null"
+		cfg.Blocking.Mode = dnsmsg.BlockingModeNull
 	}
 }
 
@@ -947,11 +953,11 @@ bootstrap_ip_family = "ipv4"
 # modes reuse bootstrap_dns and bootstrap_ip_family.
 upstream_ttl = -1
 
-# Idle connections kept per upstream, for DoT and DoH.
+# Connections kept per upstream, for DoT and DoH.
 #
-# One in-flight query holds one connection, so this must cover the widest burst
-# of simultaneous lookups. Connections above the cap are closed after a single
-# query and pay a fresh TLS handshake on the next burst, which costs upstream
+# DoT pipelines up to 32 lookups on each connection (RFC 7766), so one upstream
+# serves 32 x max_idle_conns simultaneous lookups before connections are shared
+# further. Every new connection pays a TLS handshake, which costs upstream
 # bandwidth rather than saving memory.
 #
 #   32   -- a handful of devices
@@ -1193,9 +1199,12 @@ list_ttl = 0
 # Default: "strip"
 mode = "strip"
 
-# Only used when mode = "substitute". Subnet in CIDR notation
-# (e.g., "203.0.113.0/24" for IPv4 or "2001:db8::/32" for IPv6).
-# subnet = "203.0.113.0/24"
+# Only used when mode = "substitute". Subnet in CIDR notation, normally the
+# /24 (IPv4) or /56 (IPv6) of your network's public address. It must be
+# publicly routable: some upstreams, such as Google Public DNS, answer REFUSED
+# to a private or documentation-range subnet, and DNSieve counts REFUSED as a
+# block signal. Replace the example below with your own prefix.
+# subnet = "1.2.3.0/24"
 
 [privacy.cookies]
 # DNS Cookies (RFC 7873) handling:
@@ -1257,4 +1266,18 @@ upstream_timeout_sec = 120
 [ddr]
 enabled = false
 `
+}
+
+// checkSubstituteSubnet returns warnings for an ECS substitute subnet that
+// will not work as intended. They are warnings, not errors, so an existing
+// configuration keeps starting.
+func checkSubstituteSubnet(subnet string) []string {
+	prefix, err := netip.ParsePrefix(subnet)
+	if err != nil {
+		return []string{fmt.Sprintf("privacy.ecs.subnet=%q is not a valid CIDR prefix; no ECS option will be sent", subnet)}
+	}
+	if prefix.Bits() > 0 && !dnsmsg.IsPublicUnicast(prefix.Masked().Addr()) {
+		return []string{fmt.Sprintf("privacy.ecs.subnet=%q is not publicly routable; upstreams such as Google Public DNS answer REFUSED to it, which DNSieve counts as a block signal", subnet)}
+	}
+	return nil
 }

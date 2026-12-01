@@ -16,6 +16,8 @@ import (
 	"codeberg.org/miekg/dns"
 	"codeberg.org/miekg/dns/dnsutil"
 	"codeberg.org/miekg/dns/rdata"
+
+	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 )
 
 // --- Constructor tests ---
@@ -157,8 +159,7 @@ func serveUDPTruncated(conn net.PacketConn) {
 		if err := q.Unpack(); err != nil {
 			continue
 		}
-		resp := new(dns.Msg)
-		dnsutil.SetReply(resp, q)
+		resp := dnsmsg.NewReply(q)
 		resp.Truncated = true // signal the client to retry over TCP
 		if err := resp.Pack(); err != nil {
 			continue
@@ -184,8 +185,7 @@ func serveTCPFullResponse(c net.Conn) {
 	if err := q.Unpack(); err != nil {
 		return
 	}
-	resp := new(dns.Msg)
-	dnsutil.SetReply(resp, q)
+	resp := dnsmsg.NewReply(q)
 	resp.Answer = append(resp.Answer, &dns.A{
 		Hdr: dns.Header{Name: q.Question[0].Header().Name, Class: dns.ClassINET, TTL: 300},
 		A:   rdata.A{Addr: netip.MustParseAddr("5.6.7.8")},

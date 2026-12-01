@@ -14,6 +14,7 @@ import (
 	"codeberg.org/miekg/dns"
 
 	"github.com/secu-tools/dnsieve/internal/config"
+	"github.com/secu-tools/dnsieve/internal/testutil"
 )
 
 // ============================================================
@@ -34,7 +35,7 @@ func TestE2E_DDR_Disabled(t *testing.T) {
 
 // TestE2E_DDR_Enabled verifies DDR responds locally when enabled.
 func TestE2E_DDR_Enabled(t *testing.T) {
-	cert := generateSelfSignedCert(t)
+	cert := testutil.SelfSignedCert(t)
 	plainPort := findFreePort(t)
 	dohPort := findFreePort(t)
 
@@ -48,8 +49,8 @@ func TestE2E_DDR_Enabled(t *testing.T) {
 	cfg.Downstream.DoH.UsePlaintextHTTP = true
 	cfg.Downstream.DoT.Enabled = false
 	cfg.DDR.Enabled = true
-	cfg.TLS.CertBase64 = cert.certB64
-	cfg.TLS.KeyBase64 = cert.keyB64
+	cfg.TLS.CertBase64 = cert.CertB64
+	cfg.TLS.KeyBase64 = cert.KeyB64
 	cfg.UpstreamSettings.TimeoutMS = 5000
 
 	cancel := startServer(t, cfg)
@@ -64,7 +65,7 @@ func TestE2E_DDR_Enabled(t *testing.T) {
 
 // TestE2E_DDR_WrongType verifies non-SVCB DDR queries are handled.
 func TestE2E_DDR_WrongType(t *testing.T) {
-	cert := generateSelfSignedCert(t)
+	cert := testutil.SelfSignedCert(t)
 	plainPort := findFreePort(t)
 	dohPort := findFreePort(t)
 
@@ -78,8 +79,8 @@ func TestE2E_DDR_WrongType(t *testing.T) {
 	cfg.Downstream.DoH.UsePlaintextHTTP = true
 	cfg.Downstream.DoT.Enabled = false
 	cfg.DDR.Enabled = true
-	cfg.TLS.CertBase64 = cert.certB64
-	cfg.TLS.KeyBase64 = cert.keyB64
+	cfg.TLS.CertBase64 = cert.CertB64
+	cfg.TLS.KeyBase64 = cert.KeyB64
 	cfg.UpstreamSettings.TimeoutMS = 5000
 
 	cancel := startServer(t, cfg)

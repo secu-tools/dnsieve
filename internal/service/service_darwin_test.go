@@ -114,3 +114,14 @@ func TestReadLineDarwin(t *testing.T) {
 		})
 	}
 }
+
+// TestXMLEscape pins that plist values are escaped, so a path containing '&'
+// or '<' still yields a property list launchd can parse.
+func TestXMLEscape(t *testing.T) {
+	if got, want := xmlEscape("/Users/a&b/<cfg>.toml"), "/Users/a&amp;b/&lt;cfg&gt;.toml"; got != want {
+		t.Errorf("xmlEscape = %q, want %q", got, want)
+	}
+	if got := xmlEscape("/usr/local/bin/dnsieve"); got != "/usr/local/bin/dnsieve" {
+		t.Errorf("plain path changed: %q", got)
+	}
+}

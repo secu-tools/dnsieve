@@ -75,7 +75,7 @@ func NewDoHClient(rawURL string, verifyCert bool, ipFamily string, resolveMode i
 			// whenever a new TCP connection is needed.
 			host, port, _ := extractURLHostPort(rawURL)
 			if host != "" {
-				hr, _ := newHostResolver(host, port, bootstrapIPs, ipFamily, resolveMode, renewPercent, logger)
+				hr := newHostResolver(host, port, bootstrapIPs, ipFamily, resolveMode, renewPercent, logger)
 				if hr != nil {
 					client.resolver = hr
 					transport.DialContext = makeDialerFromResolver(hr)
@@ -123,11 +123,8 @@ func extractURLHostPort(rawURL string) (host, port, scheme string) {
 // closed by the server), a single retry is performed. net/http does not
 // automatically retry POST requests because POST is not idempotent.
 func (c *DoHClient) Query(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
-	// RFC 8484 section 4.1: DNS ID must be 0 in wire format.
-	// msg is produced by edns.PrepareUpstreamQuery which builds a fresh
-	// *dns.Msg (msgPool == nil), so this Copy() does NOT inherit the server's
-	// buffer pool and cannot trigger the pool-corruption described in
-	// PrepareUpstreamQuery.
+	// RFC 8484 section 4.1: DNS ID must be 0 in wire format. Work on a copy
+	// so the caller's message keeps its ID.
 	queryMsg := msg.Copy()
 	queryMsg.ID = 0
 	// Nil Data so Pack allocates a fresh buffer; the Copy shares the

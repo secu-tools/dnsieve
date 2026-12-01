@@ -4,16 +4,10 @@ package upstream
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/tls"
-	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/binary"
 	"fmt"
 	"io"
-	"math/big"
 	"net"
 	"net/netip"
 	"strings"
@@ -23,36 +17,10 @@ import (
 	"codeberg.org/miekg/dns"
 	"codeberg.org/miekg/dns/dnsutil"
 	"codeberg.org/miekg/dns/rdata"
-)
 
-// generateSelfSignedCert generates a self-signed ECDSA certificate for 127.0.0.1.
-func generateSelfSignedCert(t *testing.T) tls.Certificate {
-	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatalf("generate key: %v", err)
-	}
-	template := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "test"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
-	}
-	certDER, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
-	if err != nil {
-		t.Fatalf("create certificate: %v", err)
-	}
-	leaf, err := x509.ParseCertificate(certDER)
-	if err != nil {
-		t.Fatalf("parse certificate: %v", err)
-	}
-	return tls.Certificate{
-		Certificate: [][]byte{certDER},
-		PrivateKey:  key,
-		Leaf:        leaf,
-	}
-}
+	"github.com/secu-tools/dnsieve/internal/dnsmsg"
+	"github.com/secu-tools/dnsieve/internal/testutil"
+)
 
 // startTLSDNSServer starts a local TLS server that handles DNS-over-TCP queries
 // using the standard 2-byte length prefix framing (RFC 7858 / DNS-over-TCP).
@@ -136,8 +104,7 @@ func serveDNSTCPConn(conn net.Conn, handler func(q *dns.Msg) *dns.Msg) {
 
 // makeSuccessResponse returns a valid A-record response for the given query.
 func makeSuccessResponse(query *dns.Msg) *dns.Msg {
-	resp := new(dns.Msg)
-	dnsutil.SetReply(resp, query)
+	resp := dnsmsg.NewReply(query)
 	resp.Answer = append(resp.Answer, &dns.A{
 		Hdr: dns.Header{
 			Name:  query.Question[0].Header().Name,
@@ -223,7 +190,7 @@ func TestDoTClient_String(t *testing.T) {
 // TestDoTClient_SuccessfulQuery verifies that a basic A-record query succeeds
 // against a local TLS server that returns a proper response.
 func TestDoTClient_SuccessfulQuery(t *testing.T) {
-	cert := generateSelfSignedCert(t)
+	cert := testutil.SelfSignedCert(t).TLS
 	addr := startTLSDNSServer(t, cert, makeSuccessResponse)
 
 	// verifyCert=false so the client accepts our self-signed cert.
@@ -253,10 +220,9 @@ func TestDoTClient_SuccessfulQuery(t *testing.T) {
 
 // TestDoTClient_SuccessfulAAAAQuery verifies that an AAAA query works.
 func TestDoTClient_SuccessfulAAAAQuery(t *testing.T) {
-	cert := generateSelfSignedCert(t)
+	cert := testutil.SelfSignedCert(t).TLS
 	addr := startTLSDNSServer(t, cert, func(q *dns.Msg) *dns.Msg {
-		resp := new(dns.Msg)
-		dnsutil.SetReply(resp, q)
+		resp := dnsmsg.NewReply(q)
 		resp.Answer = append(resp.Answer, &dns.AAAA{
 			Hdr: dns.Header{
 				Name:  q.Question[0].Header().Name,
@@ -288,10 +254,9 @@ func TestDoTClient_SuccessfulAAAAQuery(t *testing.T) {
 
 // TestDoTClient_NXDomainResponse verifies that NXDOMAIN is returned correctly.
 func TestDoTClient_NXDomainResponse(t *testing.T) {
-	cert := generateSelfSignedCert(t)
+	cert := testutil.SelfSignedCert(t).TLS
 	addr := startTLSDNSServer(t, cert, func(q *dns.Msg) *dns.Msg {
-		resp := new(dns.Msg)
-		dnsutil.SetReply(resp, q)
+		resp := dnsmsg.NewReply(q)
 		resp.Rcode = dns.RcodeNameError
 		return resp
 	})
@@ -317,7 +282,7 @@ func TestDoTClient_NXDomainResponse(t *testing.T) {
 // TestDoTClient_ServerClosesConnection verifies that closing the connection
 // before sending a response produces a non-nil error.
 func TestDoTClient_ServerClosesConnection(t *testing.T) {
-	cert := generateSelfSignedCert(t)
+	cert := testutil.SelfSignedCert(t).TLS
 	// Handler returns nil, which causes serveDNSTCPConn to close without responding.
 	addr := startTLSDNSServer(t, cert, func(q *dns.Msg) *dns.Msg {
 		return nil
@@ -341,7 +306,7 @@ func TestDoTClient_ServerClosesConnection(t *testing.T) {
 // TestDoTClient_ContextAlreadyExpired verifies that an already-expired context
 // returns an error before the dial is attempted.
 func TestDoTClient_ContextAlreadyExpired(t *testing.T) {
-	cert := generateSelfSignedCert(t)
+	cert := testutil.SelfSignedCert(t).TLS
 	addr := startTLSDNSServer(t, cert, makeSuccessResponse)
 
 	client, err := NewDoTClient(addr, false, "auto", resolveDisabled, 10, nil)
@@ -445,7 +410,7 @@ func TestShortNetError_NonNetOpError(t *testing.T) {
 // TestDoTClient_MultipleSequentialQueries verifies that the client can issue
 // multiple queries in sequence (each query creates a new connection).
 func TestDoTClient_MultipleSequentialQueries(t *testing.T) {
-	cert := generateSelfSignedCert(t)
+	cert := testutil.SelfSignedCert(t).TLS
 	addr := startTLSDNSServer(t, cert, makeSuccessResponse)
 
 	client, err := NewDoTClient(addr, false, "auto", resolveDisabled, 10, nil)

@@ -7,17 +7,19 @@ import (
 	"testing"
 
 	"codeberg.org/miekg/dns"
-	"codeberg.org/miekg/dns/dnsutil"
 	"codeberg.org/miekg/dns/rdata"
+
+	"github.com/secu-tools/dnsieve/internal/testutil"
 )
 
-func makeQuery(name string, qtype uint16) *dns.Msg {
-	return dnsutil.SetQuestion(new(dns.Msg), dnsutil.Fqdn(name), qtype)
-}
+// Shared test helpers; see internal/testutil.
+var (
+	makeQuery     = testutil.Query
+	hasEDEBlocked = testutil.HasEDEBlocked
+)
 
 func makeReply(query *dns.Msg, rcode int, answers ...dns.RR) *dns.Msg {
-	resp := new(dns.Msg)
-	dnsutil.SetReply(resp, query)
+	resp := NewReply(query)
 	resp.Rcode = uint16(rcode)
 	resp.Answer = append(resp.Answer, answers...)
 	return resp
@@ -547,95 +549,6 @@ func TestMakeBlockedResponse_NullMode_TTL(t *testing.T) {
 	}
 }
 
-// hasEDEBlocked is a test helper that reports whether the message contains an
-// EDE option with InfoCode == ExtendedErrorBlocked (15).
-func hasEDEBlocked(msg *dns.Msg) bool {
-	for _, rr := range msg.Pseudo {
-		if ede, ok := rr.(*dns.EDE); ok && ede.InfoCode == dns.ExtendedErrorBlocked {
-			return true
-		}
-	}
-	return false
-}
-
-func TestAllServersAgree_AllGenuineNXDOMAIN(t *testing.T) {
-	results := []InspectResult{
-		{NXDomain: true, Blocked: false},
-		{NXDomain: true, Blocked: false},
-		{NXDomain: true, Blocked: false},
-	}
-	if !AllServersAgree(results) {
-		t.Error("should agree when all return genuine NXDOMAIN")
-	}
-}
-
-func TestAllServersAgree_Disagreement(t *testing.T) {
-	results := []InspectResult{
-		{NXDomain: true, Blocked: false},
-		{NXDomain: false, Blocked: false, Rcode: dns.RcodeSuccess},
-	}
-	if AllServersAgree(results) {
-		t.Error("should NOT agree when servers disagree")
-	}
-}
-
-func TestAllServersAgree_AllOK(t *testing.T) {
-	results := []InspectResult{
-		{NXDomain: false, Rcode: dns.RcodeSuccess},
-		{NXDomain: false, Rcode: dns.RcodeSuccess},
-	}
-	if AllServersAgree(results) {
-		t.Error("should NOT report agreement when none is NXDOMAIN")
-	}
-}
-
-func TestAllServersAgree_Empty(t *testing.T) {
-	if AllServersAgree(nil) {
-		t.Error("nil results should not agree")
-	}
-	if AllServersAgree([]InspectResult{}) {
-		t.Error("empty results should not agree")
-	}
-}
-
-func TestAllServersAgree_SkipsServFail(t *testing.T) {
-	results := []InspectResult{
-		{NXDomain: true, Blocked: false},
-		{ServFail: true},
-		{NXDomain: true, Blocked: false},
-	}
-	if !AllServersAgree(results) {
-		t.Error("should agree on NXDOMAIN, skipping ServFail")
-	}
-}
-
-// TestAllServersAgree_BlockedNXDomain verifies that a Quad9-style blocked
-// NXDOMAIN (NXDomain=true AND Blocked=true) is NOT treated as genuine NXDOMAIN
-// agreement. The implementation must reject results where Blocked=true even if
-// NXDomain=true.
-func TestAllServersAgree_BlockedNXDomain(t *testing.T) {
-	results := []InspectResult{
-		// NXDomain=true but Blocked=true -> Quad9-style block, not genuine NXDOMAIN
-		{NXDomain: true, Blocked: true},
-		{NXDomain: true, Blocked: true},
-	}
-	if AllServersAgree(results) {
-		t.Error("blocked NXDOMAIN should NOT count as genuine NXDOMAIN agreement")
-	}
-}
-
-// TestAllServersAgree_MixedBlockedAndGenuine verifies that a mix of blocked
-// and genuine NXDOMAIN returns false.
-func TestAllServersAgree_MixedBlockedAndGenuine(t *testing.T) {
-	results := []InspectResult{
-		{NXDomain: true, Blocked: false}, // genuine
-		{NXDomain: true, Blocked: true},  // Quad9-style block
-	}
-	if AllServersAgree(results) {
-		t.Error("mix of genuine and blocked NXDOMAIN should not agree")
-	}
-}
-
 func TestExtractMinTTL_Normal(t *testing.T) {
 	query := makeQuery("example.com", dns.TypeA)
 	resp := makeReply(query, dns.RcodeSuccess,
@@ -888,62 +801,6 @@ func TestInspectResponse_BADCOOKIE_HasDNSSEC_False(t *testing.T) {
 // =============================================================================
 // Additional InspectResponse edge cases
 // =============================================================================
-
-// TestInspectResponse_FORMERR verifies format error responses are not
-// classified as blocked or ServFail.
-func TestInspectResponse_FORMERR(t *testing.T) {
-	query := makeQuery("example.com", dns.TypeA)
-	resp := makeReply(query, dns.RcodeFormatError)
-
-	result := InspectResponse(resp)
-	if result.ServFail {
-		t.Error("FORMERR should not be ServFail")
-	}
-	if result.Blocked {
-		t.Error("FORMERR should not be blocked")
-	}
-	if result.NXDomain {
-		t.Error("FORMERR should not be NXDomain")
-	}
-}
-
-// TestInspectResponse_NOTIMPL verifies NOTIMPL responses.
-func TestInspectResponse_NOTIMPL(t *testing.T) {
-	query := makeQuery("example.com", dns.TypeA)
-	resp := makeReply(query, dns.RcodeNotImplemented)
-
-	result := InspectResponse(resp)
-	if result.ServFail {
-		t.Error("NOTIMPL should not be ServFail")
-	}
-	if result.Blocked {
-		t.Error("NOTIMPL should not be blocked")
-	}
-}
-
-// TestAllServersAgree_MixedGenuineAndBlocked verifies that AllServersAgree
-// returns false when responses disagree about block status.
-func TestAllServersAgree_MixedGenuineAndBlocked(t *testing.T) {
-	// One genuine NXDOMAIN (with SOA), one blocked NXDOMAIN (without SOA)
-	results := []InspectResult{
-		{NXDomain: true, Blocked: false}, // genuine
-		{NXDomain: true, Blocked: true},  // blocked
-	}
-	if AllServersAgree(results) {
-		t.Error("servers should not agree when one is blocked and one is genuine")
-	}
-}
-
-// TestAllServersAgree_AllGenuine verifies all genuine NXDOMAINs agree.
-func TestAllServersAgree_AllGenuine(t *testing.T) {
-	results := []InspectResult{
-		{NXDomain: true, Blocked: false},
-		{NXDomain: true, Blocked: false},
-	}
-	if !AllServersAgree(results) {
-		t.Error("servers should agree when all are genuine NXDOMAIN")
-	}
-}
 
 // TestExtractMinTTL_EmptyMessage verifies ExtractMinTTL returns 0 for
 // messages with no records.
@@ -1219,5 +1076,49 @@ func TestMakeBlockedResponse_NXDOMAIN_SOA_SyntheticNS(t *testing.T) {
 	}
 	if soa.Mbox != "hostmaster.dnsieve.invalid." {
 		t.Errorf("SOA MBOX=%q, want hostmaster.dnsieve.invalid.", soa.Mbox)
+	}
+}
+
+// TestInspectResponse_FailureRcodes pins which replies are answers and which
+// are server failures. Only NOERROR and NXDOMAIN answer the question, and
+// REFUSED is a block signal; every other rcode says nothing about the name and
+// must never be selected over another upstream's answer or cached.
+func TestInspectResponse_FailureRcodes(t *testing.T) {
+	query := makeQuery("example.com", dns.TypeA)
+	answers := map[uint16]bool{dns.RcodeSuccess: true, dns.RcodeNameError: true, dns.RcodeRefused: true}
+	for rcode := uint16(0); rcode <= 30; rcode++ {
+		result := InspectResponse(makeReply(query, int(rcode)))
+		if result.ServFail == answers[rcode] {
+			t.Errorf("rcode %d (%s): ServFail=%v, want %v", rcode, dns.RcodeToString[rcode], result.ServFail, !answers[rcode])
+		}
+		if !answers[rcode] && (result.Blocked || result.NXDomain) {
+			t.Errorf("rcode %d (%s): a failure must not also be a block or NXDOMAIN", rcode, dns.RcodeToString[rcode])
+		}
+	}
+	if r := InspectResponse(makeReply(query, dns.RcodeRefused)); !r.Blocked {
+		t.Error("REFUSED must stay a block signal")
+	}
+}
+
+// TestInspectResponse_TruncatedOrWrongOpcodeIsFailure pins that an incomplete
+// (TC=1) reply, or one with an opcode DNSieve never sends, is not an answer,
+// even when it carries what looks like a block.
+func TestInspectResponse_TruncatedOrWrongOpcodeIsFailure(t *testing.T) {
+	query := makeQuery("example.com", dns.TypeA)
+
+	tc := makeReply(query, dns.RcodeSuccess)
+	tc.Truncated = true
+	tc.Answer = append(tc.Answer, &dns.A{
+		Hdr: dns.Header{Name: "example.com.", Class: dns.ClassINET, TTL: 60},
+		A:   rdata.A{Addr: netip.AddrFrom4([4]byte{})},
+	})
+	if r := InspectResponse(tc); !r.ServFail || r.Blocked {
+		t.Errorf("TC=1 reply: ServFail=%v Blocked=%v, want a failure, not a block", r.ServFail, r.Blocked)
+	}
+
+	op := makeReply(query, dns.RcodeSuccess)
+	op.Opcode = dns.OpcodeNotify
+	if r := InspectResponse(op); !r.ServFail {
+		t.Error("a reply with opcode NOTIFY must be a failure")
 	}
 }

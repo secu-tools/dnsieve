@@ -27,11 +27,10 @@ func newUpstreamTLSConfig(serverName string, verifyCert bool) *tls.Config {
 			tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
 			tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
 		},
-		CurvePreferences: []tls.CurveID{
-			tls.X25519,
-			tls.CurveP256,
-			tls.CurveP384,
-		},
+		// CurvePreferences is left unset on purpose: Go's default list leads
+		// with the X25519MLKEM768 post-quantum hybrid, so DNS traffic recorded
+		// today cannot be decrypted later by a quantum adversary. Listing
+		// classical curves here would silently turn that off.
 		// RFC 8446 Section 2.2 / RFC 5077: resume instead of a full handshake
 		// when the idle pool cannot serve a request. Resumption omits the
 		// certificate chain, the bulk of the handshake.

@@ -73,6 +73,14 @@ func installSystemd(cfg ServiceConfig) error {
 	if cfg.LogDir != "" {
 		logDir = cfg.LogDir
 	}
+	// The unit writes these paths unquoted (ExecStart, ExecStartPre,
+	// ReadWritePaths) and the label into Description=.
+	if err := validateUnitPaths(exe, cfg.CfgFile, cfgDir, logDir); err != nil {
+		return err
+	}
+	if err := validateUnitText(cfg.DisplayName()); err != nil {
+		return err
+	}
 
 	// ProtectHome=yes hides /home, /root and /run/user at the mount-namespace
 	// level; ReadWritePaths cannot override it.  If any relevant path falls
@@ -249,6 +257,15 @@ func installOpenWRT(cfg ServiceConfig) error {
 	// Check for existing service
 	if _, err := os.Stat(initPath); err == nil {
 		return fmt.Errorf("service %q already exists at %s, use --uninstall to remove it first", name, initPath)
+	}
+
+	// The init script is shell: the command line and the label comment are
+	// written unquoted.
+	if err := validateUnitPaths(exe, cfg.CfgFile, cfg.LogDir); err != nil {
+		return err
+	}
+	if err := validateUnitText(cfg.DisplayName()); err != nil {
+		return err
 	}
 
 	args := cfg.ServerArgs()

@@ -13,24 +13,16 @@ package e2e
 import (
 	"bytes"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/tls"
-	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/pem"
 	"fmt"
 	"io"
-	"math/big"
 	"net"
 	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
-	"sync"
 	"testing"
 	"time"
 
@@ -41,124 +33,21 @@ import (
 	"github.com/secu-tools/dnsieve/internal/config"
 	"github.com/secu-tools/dnsieve/internal/logging"
 	"github.com/secu-tools/dnsieve/internal/server"
+	"github.com/secu-tools/dnsieve/internal/testutil"
 	"github.com/secu-tools/dnsieve/internal/upstream"
 )
 
-// testCert holds a self-signed certificate for use in tests.
-type testCert struct {
-	certPEM []byte
-	keyPEM  []byte
-	certB64 string
-	keyB64  string
-	tlsPool *x509.CertPool
-}
+// Shared test helpers; see internal/testutil.
+var (
+	findFreePort  = testutil.FreePort
+	hasEDEBlocked = testutil.HasEDEBlocked
+)
 
 // knownBlockedDomain is a domain blocked by the default upstreams (Quad9 + Cloudflare security).
 const knownBlockedDomain = "isitphishing.org"
 
 // queryTimeout is the per-query deadline used throughout e2e tests.
 const queryTimeout = 25 * time.Second
-
-// generateSelfSignedCert creates a self-signed ECDSA certificate for localhost.
-func generateSelfSignedCert(t *testing.T) *testCert {
-	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatalf("generate key: %v", err)
-	}
-
-	template := &x509.Certificate{
-		SerialNumber:          big.NewInt(1),
-		Subject:               pkix.Name{CommonName: "dnsieve-test"},
-		NotBefore:             time.Now().Add(-time.Hour),
-		NotAfter:              time.Now().Add(24 * time.Hour),
-		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
-		DNSNames:              []string{"localhost"},
-		KeyUsage:              x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
-		IsCA:                  true,
-		BasicConstraintsValid: true,
-	}
-
-	certDER, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
-	if err != nil {
-		t.Fatalf("create cert: %v", err)
-	}
-
-	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
-	keyBytes, err := x509.MarshalECPrivateKey(key)
-	if err != nil {
-		t.Fatalf("marshal key: %v", err)
-	}
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyBytes})
-
-	pool := x509.NewCertPool()
-	pool.AppendCertsFromPEM(certPEM)
-
-	return &testCert{
-		certPEM: certPEM,
-		keyPEM:  keyPEM,
-		certB64: base64.StdEncoding.EncodeToString(certPEM),
-		keyB64:  base64.StdEncoding.EncodeToString(keyPEM),
-		tlsPool: pool,
-	}
-}
-
-// claimedPorts tracks ports that findFreePort has already returned in this
-// test binary run. This prevents the OS from handing the same port to two
-// consecutive calls when a port is briefly released between allocation and
-// server bind (e.g. dohPort == plainPort in a two-listener test).
-var (
-	claimedPortsMu sync.Mutex
-	claimedPorts   = map[int]bool{}
-)
-
-// findFreePort returns an available port on localhost that is bindable on
-// both TCP and UDP. On Windows some ports are in the OS-reserved/excluded
-// range for UDP even when TCP is free (e.g. Hyper-V, WSL2, Docker), so both
-// protocols are probed before the port is returned.
-func findFreePort(t *testing.T) int {
-	t.Helper()
-	for range 20 {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			continue
-		}
-		port := ln.Addr().(*net.TCPAddr).Port
-		ln.Close()
-
-		claimedPortsMu.Lock()
-		if claimedPorts[port] {
-			claimedPortsMu.Unlock()
-			continue
-		}
-		claimedPorts[port] = true
-		claimedPortsMu.Unlock()
-
-		addr := fmt.Sprintf("127.0.0.1:%d", port)
-
-		checkTCP, err := net.Listen("tcp", addr)
-		if err != nil {
-			claimedPortsMu.Lock()
-			delete(claimedPorts, port)
-			claimedPortsMu.Unlock()
-			continue
-		}
-		checkTCP.Close()
-
-		checkUDP, err := net.ListenPacket("udp4", addr)
-		if err != nil {
-			claimedPortsMu.Lock()
-			delete(claimedPorts, port)
-			claimedPortsMu.Unlock()
-			continue
-		}
-		checkUDP.Close()
-
-		return port
-	}
-	t.Fatal("find free port: could not find an available port after 20 attempts")
-	return 0
-}
 
 // serverPorts holds the ports assigned to each listener.
 type serverPorts struct {
@@ -243,16 +132,9 @@ func startServer(t *testing.T, cfg *config.Config) context.CancelFunc {
 // waitForPort probes the address until it accepts connections or times out.
 func waitForPort(t *testing.T, network, addr string) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		conn, err := net.DialTimeout(network, addr, 100*time.Millisecond)
-		if err == nil {
-			conn.Close()
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+	if !testutil.WaitForPort(network, addr, 5*time.Second) {
+		t.Logf("warning: server at %s may not be fully ready", addr)
 	}
-	t.Logf("warning: server at %s may not be fully ready", addr)
 }
 
 // plainConfig returns a minimal plain-DNS-only config for tests.
@@ -889,17 +771,6 @@ func isBlockedResponse(resp *dns.Msg) bool {
 	return hasEDEBlocked(resp)
 }
 
-// hasEDEBlocked reports whether the message contains an EDE option with
-// InfoCode == ExtendedErrorBlocked (15) per RFC 8914.
-func hasEDEBlocked(msg *dns.Msg) bool {
-	for _, rr := range msg.Pseudo {
-		if ede, ok := rr.(*dns.EDE); ok && ede.InfoCode == dns.ExtendedErrorBlocked {
-			return true
-		}
-	}
-	return false
-}
-
 // prefixInfo holds parsed prefix info for building ECS options.
 type prefixInfo struct {
 	addr netip.Addr
@@ -933,15 +804,15 @@ func parsePrefix(subnet string) (prefixInfo, error) {
 // have no plain-DNS listener for the probe loop in startServerReachable, so
 // "auto" could non-deterministically receive IPv6 addresses and fail on
 // IPv4-only CI runners.
-func dotOnlyConfig(port int, cert *testCert) *config.Config {
+func dotOnlyConfig(port int, cert *testutil.Cert) *config.Config {
 	cfg := config.DefaultConfig()
 	cfg.Downstream.Plain.Enabled = false
 	cfg.Downstream.DoH.Enabled = false
 	cfg.Downstream.DoT.Enabled = true
 	cfg.Downstream.DoT.ListenAddresses = []string{"127.0.0.1"}
 	cfg.Downstream.DoT.Port = port
-	cfg.TLS.CertBase64 = cert.certB64
-	cfg.TLS.KeyBase64 = cert.keyB64
+	cfg.TLS.CertBase64 = cert.CertB64
+	cfg.TLS.KeyBase64 = cert.KeyB64
 	cfg.UpstreamSettings.TimeoutMS = 5000
 	cfg.UpstreamSettings.BootstrapIPFamily = "ipv4"
 	return cfg

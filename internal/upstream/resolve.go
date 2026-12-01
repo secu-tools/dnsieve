@@ -70,7 +70,7 @@ type hostResolver struct {
 // a background refresh (from cache.renew_percent); 0 disables the background
 // refresh. logger is used for debug messages (nil disables logging).
 //
-// Returns nil (without error) when:
+// Returns nil when:
 //   - mode is resolveDisabled (-1),
 //   - host is already a numeric IP address,
 //   - bootstrapIPs is empty (OS resolver handles per-dial resolution).
@@ -78,18 +78,18 @@ type hostResolver struct {
 // When the initial bootstrap resolution fails the resolver falls back to
 // storing host:port so that the OS resolver is tried at dial time, and
 // schedules an early retry after minResolveInterval.
-func newHostResolver(host, port string, bootstrapIPs []string, ipFamily string, mode int, renewPercent int, logger *logging.Logger) (*hostResolver, error) {
+func newHostResolver(host, port string, bootstrapIPs []string, ipFamily string, mode int, renewPercent int, logger *logging.Logger) *hostResolver {
 	if mode == resolveDisabled {
-		return nil, nil
+		return nil
 	}
 	if net.ParseIP(host) != nil {
 		// Numeric IP: no hostname to track.
-		return nil, nil
+		return nil
 	}
 	if len(bootstrapIPs) == 0 {
 		// No bootstrap DNS configured: OS resolver handles re-resolution
 		// naturally on each new dial attempt.
-		return nil, nil
+		return nil
 	}
 
 	hr := &hostResolver{
@@ -112,12 +112,12 @@ func newHostResolver(host, port string, bootstrapIPs []string, ipFamily string, 
 		// Initial resolution failed. Keep the hostname as a fallback address
 		// and set a short expiry so we retry soon.
 		hr.setExpiry(0, mode)
-		return hr, nil
+		return hr
 	}
 
 	hr.currentAddr = net.JoinHostPort(ip, port)
 	hr.setExpiry(ttl, mode)
-	return hr, nil
+	return hr
 }
 
 // setExpiry calculates and stores expiresAt and totalDur from a DNS TTL and
