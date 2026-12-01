@@ -177,13 +177,14 @@ func ParseReader(r io.Reader, mode Mode) (*DomainSet, error) {
 	exact := make(map[string]struct{})
 	wildcard := make(map[string]struct{})
 
-	_, dedup, err := parseLines(r, mode, exact, wildcard, nil)
-	if err != nil {
+	// ParseReader reports no statistics, so the invalid and dedup counts are
+	// not kept.
+	if _, _, err := parseLines(r, mode, exact, wildcard, nil); err != nil {
 		return nil, fmt.Errorf("scan domain list: %w", err)
 	}
 
 	// Hierarchical dedup: remove entries covered by broader wildcards.
-	dedup += deduplicateHierarchical(exact, wildcard)
+	deduplicateHierarchical(exact, wildcard)
 
 	return &DomainSet{
 		exact:    exact,

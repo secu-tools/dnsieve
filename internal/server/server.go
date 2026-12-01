@@ -261,38 +261,7 @@ func (h *Handler) prepareClientResponse(query, resp *dns.Msg, isTCP bool) {
 //  9. Process DNAME synthesis (RFC 6672)
 //  10. Process EDNS response options
 func (h *Handler) HandleQuery(ctx context.Context, query *dns.Msg) *dns.Msg {
-	// Only standard queries are proxied (RFC 1035 s4.1.1, RFC 8906 s3.1.4).
-	// NOTIFY, UPDATE and the like are meant for authoritative servers; passing
-	// them on would only let a client provoke an upstream error that is then
-	// cached for the name in its question.
-	if query.Opcode != dns.OpcodeQuery {
-		resp := dnsmsg.NewReply(query)
-		resp.Rcode = dns.RcodeNotImplemented
-		return resp
-	}
-
-	// RFC 6891 s6.1.3: only EDNS version 0 exists, and a higher version is
-	// answered BADVERS (an extended rcode, carried in an OPT record of version
-	// 0) without processing the query.
-	if query.Version != 0 {
-		resp := dnsmsg.NewReply(query)
-		resp.Rcode = dns.RcodeBadVers
-		return resp
-	}
-
-	if len(query.Question) == 0 {
-		resp := dnsmsg.NewReply(query)
-		resp.Rcode = dns.RcodeFormatError
-		return resp
-	}
-
-	// Reject queries with excessive questions (DNS spec allows 1).
-	// Only echo the first question back; the library cannot pack multi-question
-	// responses, so a FORMERR with all questions would be silently dropped.
-	if len(query.Question) > 1 {
-		resp := dnsmsg.NewReply(query)
-		resp.Question = resp.Question[:1]
-		resp.Rcode = dns.RcodeFormatError
+	if resp := rejectQuery(query); resp != nil {
 		return resp
 	}
 
@@ -435,6 +404,38 @@ func prepareUpstreamAnswer(mw *edns.Middleware, query, resp *dns.Msg) {
 	edns.SynthesizeDNAME(query, resp)
 }
 
+// rejectQuery returns the error reply for a query DNSieve does not process,
+// or nil for one it does.
+func rejectQuery(query *dns.Msg) *dns.Msg {
+	var rcode uint16
+	switch {
+	case query.Opcode != dns.OpcodeQuery:
+		// Only standard queries are proxied (RFC 1035 s4.1.1, RFC 8906
+		// s3.1.4). NOTIFY, UPDATE and the like are meant for authoritative
+		// servers; passing them on would only let a client provoke an
+		// upstream error that is then cached for the name in its question.
+		rcode = dns.RcodeNotImplemented
+	case query.Version != 0:
+		// RFC 6891 s6.1.3: only EDNS version 0 exists, and a higher version
+		// is answered BADVERS (an extended rcode, carried in an OPT record of
+		// version 0) without processing the query.
+		rcode = dns.RcodeBadVers
+	case len(query.Question) != 1:
+		// DNS allows one question. Only the first is echoed back: the library
+		// cannot pack multi-question responses, so a FORMERR with all of them
+		// would be silently dropped.
+		rcode = dns.RcodeFormatError
+	default:
+		return nil
+	}
+	resp := dnsmsg.NewReply(query)
+	if len(resp.Question) > 1 {
+		resp.Question = resp.Question[:1]
+	}
+	resp.Rcode = rcode
+	return resp
+}
+
 // emitBlockedQueryEvent handles JSON logging for a blocked upstream result.
 // When result.WaitAll is non-nil (early-block path), it caches immediately
 // and spawns a background goroutine to wait for all upstream results before
@@ -522,85 +523,116 @@ func makeRefreshFunc(
 	logger *logging.Logger,
 	timeoutDur time.Duration,
 ) func(*dns.Msg) {
-	// Built once; ProcessUpstreamResponse only reads the privacy policy.
-	mw := edns.NewMiddleware(cfg)
-	return func(query *dns.Msg) {
-		qname, qtype := refreshQueryInfo(query)
-		logger.Debugf("Cache background-refresh started: %s %s", qname, qtype)
+	r := &refresher{
+		resolver:   resolver,
+		wlResolver: wlResolver,
+		cache:      c,
+		cfg:        cfg,
+		logger:     logger,
+		timeout:    timeoutDur,
+		// Built once; ProcessUpstreamResponse only reads the privacy policy.
+		mw: edns.NewMiddleware(cfg),
+	}
+	return r.refresh
+}
 
-		refreshCtx, refreshCancel := context.WithTimeout(context.Background(), timeoutDur)
-		defer refreshCancel()
+// refresher holds what the cache background refresh needs.
+type refresher struct {
+	resolver   *upstream.Resolver
+	wlResolver *upstream.WhitelistResolver
+	cache      *cache.Cache
+	cfg        *config.Config
+	logger     *logging.Logger
+	timeout    time.Duration
+	mw         *edns.Middleware
+}
 
-		if wlResolver != nil && wlResolver.IsWhitelisted(qname) {
-			resp, err := wlResolver.Query(refreshCtx, query)
-			if err != nil {
-				logger.Debugf("Cache background-refresh (whitelist) failed: %s %s: %v", qname, qtype, err)
-				return
-			}
-			rcode := dns.RcodeToString[resp.Rcode]
-			// As in resolveWhitelistUpstream: a failure would replace a good
-			// entry.
-			if !whitelistCacheable(resp) {
-				logger.Debugf("Cache background-refresh (whitelist) skipped (rcode=%s): %s %s", rcode, qname, qtype)
-				return
-			}
-			resp.ID = query.ID
-			resp.RecursionAvailable = true
-			c.Put(query, resp, false, true)
-			logger.Debugf("Cache background-refresh (whitelist) success: %s %s (rcode=%s)", qname, qtype, rcode)
-			if logger.IsJSONEnabled() {
-				ev := logging.NewDNSQueryEvent(logging.LevelInfo, "server",
-					qname+" "+qtype+" -> background-refresh rcode="+rcode+" (whitelist resolver)")
-				ev.DNS.Request = buildClientInfo(query, nil)
-				ev.DNS.Decision = &logging.DecisionInfo{
-					Blocked:      false,
-					BlockSource:  "whitelist",
-					Cacheable:    true,
-					AllResponded: true,
-					RCode:        rcode,
-				}
-				logger.LogEvent(logging.LevelInfo, ev)
-			}
-			return
-		}
+// refresh re-resolves query and stores the result in the cache.
+func (r *refresher) refresh(query *dns.Msg) {
+	qname, qtype := refreshQueryInfo(query)
+	r.logger.Debugf("Cache background-refresh started: %s %s", qname, qtype)
 
-		result := resolver.Resolve(refreshCtx, query)
-		if result.BestResponse == nil {
-			logger.Debugf("Cache background-refresh failed (no response): %s %s", qname, qtype)
-			return
+	refreshCtx, refreshCancel := context.WithTimeout(context.Background(), r.timeout)
+	defer refreshCancel()
+
+	if r.wlResolver != nil && r.wlResolver.IsWhitelisted(qname) {
+		r.refreshWhitelisted(refreshCtx, query, qname, qtype)
+		return
+	}
+	r.refreshFanOut(refreshCtx, query, qname, qtype)
+}
+
+// refreshWhitelisted refreshes a whitelisted entry via the whitelist resolver.
+func (r *refresher) refreshWhitelisted(ctx context.Context, query *dns.Msg, qname, qtype string) {
+	resp, err := r.wlResolver.Query(ctx, query)
+	if err != nil {
+		r.logger.Debugf("Cache background-refresh (whitelist) failed: %s %s: %v", qname, qtype, err)
+		return
+	}
+	rcode := dns.RcodeToString[resp.Rcode]
+	// As in resolveWhitelistUpstream: a failure would replace a good
+	// entry.
+	if !whitelistCacheable(resp) {
+		r.logger.Debugf("Cache background-refresh (whitelist) skipped (rcode=%s): %s %s", rcode, qname, qtype)
+		return
+	}
+	resp.ID = query.ID
+	resp.RecursionAvailable = true
+	r.cache.Put(query, resp, false, true)
+	r.logger.Debugf("Cache background-refresh (whitelist) success: %s %s (rcode=%s)", qname, qtype, rcode)
+	if r.logger.IsJSONEnabled() {
+		ev := logging.NewDNSQueryEvent(logging.LevelInfo, "server",
+			qname+" "+qtype+" -> background-refresh rcode="+rcode+" (whitelist resolver)")
+		ev.DNS.Request = buildClientInfo(query, nil)
+		ev.DNS.Decision = &logging.DecisionInfo{
+			Blocked:      false,
+			BlockSource:  "whitelist",
+			Cacheable:    true,
+			AllResponded: true,
+			RCode:        rcode,
 		}
-		// An early block returns before every upstream has answered, so
-		// Cacheable is false even though one upstream positively signalled a
-		// block. HandleQuery caches that case deliberately; without the same
-		// exception here a newly blocked domain is never refreshed into the
-		// cache and keeps being re-resolved until the entry expires.
-		if !result.Cacheable && !(result.Blocked && result.WaitAll != nil) {
-			logger.Debugf("Cache background-refresh skipped (not cacheable): %s %s", qname, qtype)
-			return
-		}
-		var rcode string
+		r.logger.LogEvent(logging.LevelInfo, ev)
+	}
+}
+
+// refreshFanOut refreshes an entry by fanning out to every upstream.
+func (r *refresher) refreshFanOut(ctx context.Context, query *dns.Msg, qname, qtype string) {
+	result := r.resolver.Resolve(ctx, query)
+	if result.BestResponse == nil {
+		r.logger.Debugf("Cache background-refresh failed (no response): %s %s", qname, qtype)
+		return
+	}
+	// An early block returns before every upstream has answered, so
+	// Cacheable is false even though one upstream positively signalled a
+	// block. HandleQuery caches that case deliberately; without the same
+	// exception here a newly blocked domain is never refreshed into the
+	// cache and keeps being re-resolved until the entry expires.
+	if !result.Cacheable && !(result.Blocked && result.WaitAll != nil) {
+		r.logger.Debugf("Cache background-refresh skipped (not cacheable): %s %s", qname, qtype)
+		return
+	}
+	var rcode string
+	if result.Blocked {
+		r.logger.Debugf("Cache background-refresh: %s %s is now blocked, updating cache", qname, qtype)
+		blockedResp := dnsmsg.MakeBlockedResponse(query, r.cfg.Blocking.Mode, result.BlockedBy)
+		r.cache.Put(query, blockedResp, true, false)
+		rcode = dns.RcodeToString[blockedResp.Rcode]
+	} else {
+		rcode = dns.RcodeToString[result.BestResponse.Rcode]
+		r.logger.Debugf("Cache background-refresh success: %s %s (rcode=%s)", qname, qtype, rcode)
+		prepareUpstreamAnswer(r.mw, query, result.BestResponse)
+		r.cache.Put(query, result.BestResponse, false, false)
+	}
+	if r.logger.IsJSONEnabled() {
+		msg := qname + " " + qtype + " -> background-refresh rcode=" + rcode
 		if result.Blocked {
-			logger.Debugf("Cache background-refresh: %s %s is now blocked, updating cache", qname, qtype)
-			blockedResp := dnsmsg.MakeBlockedResponse(query, cfg.Blocking.Mode, result.BlockedBy)
-			c.Put(query, blockedResp, true, false)
-			rcode = dns.RcodeToString[blockedResp.Rcode]
-		} else {
-			rcode = dns.RcodeToString[result.BestResponse.Rcode]
-			logger.Debugf("Cache background-refresh success: %s %s (rcode=%s)", qname, qtype, rcode)
-			prepareUpstreamAnswer(mw, query, result.BestResponse)
-			c.Put(query, result.BestResponse, false, false)
+			msg = qname + " " + qtype + " -> background-refresh blocked by " + result.BlockedBy
 		}
-		if logger.IsJSONEnabled() {
-			msg := qname + " " + qtype + " -> background-refresh rcode=" + rcode
-			if result.Blocked {
-				msg = qname + " " + qtype + " -> background-refresh blocked by " + result.BlockedBy
-			}
-			ev := logging.NewDNSQueryEvent(logging.LevelInfo, "server", msg)
-			ev.DNS.Request = buildClientInfo(query, nil)
-			ev.DNS.Upstream = buildUpstreamInfos(result.Results, resolver.SlowThreshold())
-			ev.DNS.Decision = buildDecisionInfo(result, rcode, true)
-			logger.LogEvent(logging.LevelInfo, ev)
-		}
+		ev := logging.NewDNSQueryEvent(logging.LevelInfo, "server", msg)
+		ev.DNS.Request = buildClientInfo(query, nil)
+		ev.DNS.Upstream = buildUpstreamInfos(result.Results, r.resolver.SlowThreshold())
+		ev.DNS.Decision = buildDecisionInfo(result, rcode, true)
+		r.logger.LogEvent(logging.LevelInfo, ev)
 	}
 }
 
