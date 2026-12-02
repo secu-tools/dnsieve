@@ -1,7 +1,7 @@
 # DNSieve
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Go](https://img.shields.io/badge/Go-1.25+-00ADD8?logo=go&logoColor=white)](go.mod)
+[![Go](https://img.shields.io/badge/Go-1.27+-00ADD8?logo=go&logoColor=white)](go.mod)
 [![CI](https://github.com/secu-tools/dnsieve/actions/workflows/ci.yml/badge.svg)](https://github.com/secu-tools/dnsieve/actions/workflows/ci.yml)
 [![Build](https://github.com/secu-tools/dnsieve/actions/workflows/build.yml/badge.svg)](https://github.com/secu-tools/dnsieve/actions/workflows/build.yml)
 [![CodeQL](https://github.com/secu-tools/dnsieve/actions/workflows/github-code-scanning/codeql/badge.svg)](https://github.com/secu-tools/dnsieve/actions/workflows/github-code-scanning/codeql)
