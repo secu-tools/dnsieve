@@ -175,6 +175,7 @@ func buildUpstreamInfos(results []*upstream.Result, slowThreshold time.Duration)
 		} else if res.Msg != nil {
 			info.RCode = rcodeString(uint16(res.Inspect.Rcode))
 			info.Blocked = res.Inspect.Blocked
+			info.BlockSignal = res.Inspect.BlockSignal
 			info.ServFail = res.Inspect.ServFail
 			info.HasDNSSEC = res.Inspect.HasDNSSEC
 			info.ResolvedIPs = extractResolvedIPs(res.Msg)

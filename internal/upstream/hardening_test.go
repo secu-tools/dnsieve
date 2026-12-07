@@ -4,8 +4,10 @@ package upstream
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"net/netip"
+	"slices"
 	"sync"
 	"testing"
 
@@ -116,7 +118,7 @@ func TestWhitelistQuery_LearnsServerCookie(t *testing.T) {
 	const server = "00112233445566778899aabbccddeeff" // 16-byte server cookie
 	client := &cookieEchoClient{serverCookie: server}
 	wl := NewWhitelistResolverFromClient(client, &cfg.Whitelist, makeTestDomainList(t, []string{"example.com"}))
-	wl.SetEDNS(edns.NewMiddleware(cfg))
+	wl.edns = edns.NewMiddleware(cfg)
 
 	resp, err := wl.Query(context.Background(), makeQuery("example.com", dns.TypeA))
 	if err != nil {
@@ -142,12 +144,20 @@ func TestWhitelistQuery_LearnsServerCookie(t *testing.T) {
 	}
 }
 
-// TestUpstreamTLSConfig_KeepsDefaultKeyExchange pins that the TLS config does
-// not list curves. Any explicit list replaces Go's default, which offers the
-// X25519MLKEM768 post-quantum hybrid key exchange.
-func TestUpstreamTLSConfig_KeepsDefaultKeyExchange(t *testing.T) {
-	if cp := newUpstreamTLSConfig("dns.example", true).CurvePreferences; len(cp) != 0 {
-		t.Errorf("CurvePreferences = %v, want unset so Go's post-quantum defaults apply", cp)
+// TestUpstreamTLSConfig_DefaultPolicy pins that a client starts with the
+// modern profile: TLS 1.3 only, offering the post-quantum hybrids.
+func TestUpstreamTLSConfig_DefaultPolicy(t *testing.T) {
+	cfg, _ := newUpstreamTLSConfig("dns.example:853", "dns.example", TLSOptions{}, nil)
+	if cfg.MinVersion != tls.VersionTLS13 || cfg.MaxVersion != tls.VersionTLS13 {
+		t.Errorf("versions %x-%x, want TLS 1.3 only", cfg.MinVersion, cfg.MaxVersion)
+	}
+	for _, id := range []tls.CurveID{tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024} {
+		if !slices.Contains(cfg.CurvePreferences, id) {
+			t.Errorf("CurvePreferences %v lacks %v", cfg.CurvePreferences, id)
+		}
+	}
+	if cfg.ClientSessionCache == nil || cfg.VerifyConnection == nil || cfg.ServerName != "dns.example" || cfg.InsecureSkipVerify {
+		t.Errorf("base settings lost: %+v", cfg)
 	}
 }
 

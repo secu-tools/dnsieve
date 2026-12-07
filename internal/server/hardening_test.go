@@ -4,12 +4,14 @@ package server
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/hex"
 	"fmt"
 	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -22,8 +24,10 @@ import (
 	"github.com/secu-tools/dnsieve/internal/config"
 	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 	"github.com/secu-tools/dnsieve/internal/domainlist"
+	"github.com/secu-tools/dnsieve/internal/edns"
 	"github.com/secu-tools/dnsieve/internal/logging"
 	"github.com/secu-tools/dnsieve/internal/testutil"
+	"github.com/secu-tools/dnsieve/internal/tlspolicy"
 	"github.com/secu-tools/dnsieve/internal/upstream"
 )
 
@@ -265,7 +269,7 @@ func TestBuildQueryFromJSONParams_DOFlag(t *testing.T) {
 		{"/dns-query?name=example.com&type=A&do=true", true},
 		{"/dns-query?name=example.com&type=A", false},
 	} {
-		wireQ, status, msg := buildQueryFromJSONParams(httptest.NewRequest("GET", tc.url, nil))
+		wireQ, status, msg := buildQueryFromJSONParams(httptest.NewRequest("GET", tc.url, nil).URL.Query())
 		if status != 200 {
 			t.Fatalf("%s: status %d (%s)", tc.url, status, msg)
 		}
@@ -280,17 +284,27 @@ func TestBuildQueryFromJSONParams_DOFlag(t *testing.T) {
 	}
 }
 
-// TestLoadTLSConfig_KeepsDefaultKeyExchange pins that the downstream TLS
-// config does not list curves, which would disable Go's default
-// X25519MLKEM768 post-quantum hybrid key exchange.
-func TestLoadTLSConfig_KeepsDefaultKeyExchange(t *testing.T) {
+// TestListenerTLSConfig_DefaultPolicy pins that the listeners start with the
+// legacy profile: TLS 1.2 (strong ECDHE AEAD suites only) and 1.3, offering
+// the post-quantum hybrids. RFC 9325 s3.1.1: implementations MUST support
+// TLS 1.2, and many clients still lack TLS 1.3.
+func TestListenerTLSConfig_DefaultPolicy(t *testing.T) {
 	cert := testutil.SelfSignedCert(t)
-	cfg, err := loadTLSConfig("", "", cert.CertB64, cert.KeyB64)
-	if err != nil {
-		t.Fatalf("loadTLSConfig: %v", err)
-	}
-	if len(cfg.CurvePreferences) != 0 {
-		t.Errorf("CurvePreferences = %v, want unset so Go's post-quantum defaults apply", cfg.CurvePreferences)
+	cfg := config.DefaultConfig()
+	cfg.Downstream.TLS.CertBase64, cfg.Downstream.TLS.KeyBase64 = cert.CertB64, cert.KeyB64
+	for name, s := range map[string]tlspolicy.Settings{"DoT": cfg.DoTTLS(), "DoH": cfg.DoHTLS()} {
+		tc, err := listenerTLSConfig(cfg, s, name, name == "DoH", nil)
+		if err != nil {
+			t.Fatalf("%s: listenerTLSConfig: %v", name, err)
+		}
+		if tc.MinVersion != tls.VersionTLS12 || tc.MaxVersion != tls.VersionTLS13 || !slices.Contains(tc.CurvePreferences, tls.X25519MLKEM768) {
+			t.Errorf("%s: MinVersion=%x MaxVersion=%x CurvePreferences=%v, want TLS 1.2-1.3 with the post-quantum hybrids", name, tc.MinVersion, tc.MaxVersion, tc.CurvePreferences)
+		}
+		for _, id := range tc.CipherSuites {
+			if name := tls.CipherSuiteName(id); !strings.HasPrefix(name, "TLS_ECDHE_") || !(strings.Contains(name, "GCM") || strings.Contains(name, "CHACHA20")) {
+				t.Errorf("weak TLS 1.2 suite allowed by default: %s", name)
+			}
+		}
 	}
 }
 
@@ -306,7 +320,7 @@ func TestHandleQuery_EDNSVersionAboveZeroIsBADVERS(t *testing.T) {
 	h := NewHandler(resolver, nil, nil, cache.New(10, 60, 5, 0), logger, config.DefaultConfig())
 
 	resp := h.HandleQuery(context.Background(), q)
-	h.prepareClientResponse(q, resp, false)
+	h.prepareClientResponse(q, resp, edns.TransportUDP)
 	if resp.Rcode != dns.RcodeBadVers {
 		t.Fatalf("rcode = %s, want BADVERS", dns.RcodeToString[resp.Rcode])
 	}
@@ -328,8 +342,8 @@ func TestHandleQuery_EDNSVersionAboveZeroIsBADVERS(t *testing.T) {
 	}
 }
 
-// TestDoH_AppliesListenerRequestChecks pins that the DoH listener rejects what
-// the plain and DoT listeners' library filter rejects.
+// TestDoH_AppliesListenerRequestChecks pins that the DoH listener makes the
+// request checks the plain and DoT listeners make (acceptMsg, rejectQuery).
 func TestDoH_AppliesListenerRequestChecks(t *testing.T) {
 	logger := logging.NewStdoutOnly(logging.DefaultConfig(), "test")
 	q := makeQuery("example.com", dns.TypeA)
@@ -364,11 +378,6 @@ func TestDoH_AppliesListenerRequestChecks(t *testing.T) {
 		t.Errorf("QR=1 message: HTTP %d, want 400", code)
 	}
 
-	rrsig := makeQuery("example.com", dns.TypeRRSIG)
-	if _, r := post(rrsig); r == nil || r.Rcode != dns.RcodeFormatError {
-		t.Errorf("RRSIG query: want FORMERR, got %v", r)
-	}
-
 	v1 := makeQuery("example.com", dns.TypeA)
 	v1.UDPSize = 1232
 	v1.Version = 1
@@ -381,6 +390,15 @@ func TestDoH_AppliesListenerRequestChecks(t *testing.T) {
 	}
 	if n := client.calls.Load(); n != 1 {
 		t.Errorf("upstream queried %d times, want 1 (only the normal query)", n)
+	}
+
+	// A query for RRSIG is a well-formed query (no RFC makes it FORMERR): it
+	// is resolved, on DoH as on the plain and DoT listeners.
+	if _, r := post(makeQuery("example.com", dns.TypeRRSIG)); r == nil || r.Rcode == dns.RcodeFormatError {
+		t.Errorf("RRSIG query: want it resolved, got %v", r)
+	}
+	if n := client.calls.Load(); n != 2 {
+		t.Errorf("RRSIG query: upstream queried %d times in all, want 2", n)
 	}
 }
 
@@ -417,9 +435,7 @@ func TestECSForward_CachedPerSubnet(t *testing.T) {
 	cfg.Privacy.ECS.Mode = "forward"
 	logger := logging.NewStdoutOnly(logging.DefaultConfig(), "test")
 	up := &ecsEchoClient{}
-	resolver := upstream.NewResolverFromClients([]upstream.Client{up}, time.Second, 10*time.Millisecond, logger)
-	c := cache.New(100, 3600, 5, 0)
-	h := NewHandler(resolver, nil, nil, c, logger, cfg)
+	h, _ := buildTestHandler(cfg, nil, logger, []upstream.Client{up}, nil)
 
 	withECS := func(addr string) *dns.Msg {
 		q := makeQuery("geo.example.com", dns.TypeA)
@@ -448,11 +464,19 @@ func TestECSForward_CachedPerSubnet(t *testing.T) {
 		t.Errorf("client without ECS got %s with subnet %q, want the untailored answer", ip, sn)
 	}
 	calls := up.calls.Load()
-	if ip, _ := answer(withECS("8.8.4.99")); ip != "198.51.100.4" {
+	if ip, _ := answer(withECS("8.8.4.0")); ip != "198.51.100.4" {
 		t.Errorf("same /24 as client A: got %s", ip)
 	}
 	if up.calls.Load() != calls {
 		t.Error("a query from the same subnet must be served from cache")
+	}
+	// Address bits past the prefix make the option malformed (RFC 7871 s6):
+	// FORMERR, never an answer for some other subnet.
+	if r := h.HandleQuery(context.Background(), withECS("8.8.4.99")); r.Rcode != dns.RcodeFormatError || len(r.Answer) != 0 {
+		t.Errorf("host bits past /24: want FORMERR, got %s with %d answers", dns.RcodeToString[r.Rcode], len(r.Answer))
+	}
+	if up.calls.Load() != calls {
+		t.Error("a malformed ECS query must not reach an upstream")
 	}
 }
 
@@ -525,7 +549,7 @@ func TestECSSubstitute_NeverEchoedToClients(t *testing.T) {
 			q.Pseudo = append(q.Pseudo, &dns.SUBNET{Family: 1, Netmask: 24, Address: netip.MustParseAddr("1.2.3.0")})
 		}
 		resp := h.HandleQuery(context.Background(), q)
-		h.prepareClientResponse(q, resp, false)
+		h.prepareClientResponse(q, resp, edns.TransportUDP)
 		for _, rr := range resp.Pseudo {
 			if _, ok := rr.(*dns.SUBNET); ok {
 				t.Errorf("client (ECS=%v) received an ECS option in substitute mode", withECS)
@@ -541,7 +565,7 @@ func TestDoHCacheControl_OnlyAnswersAreCacheable(t *testing.T) {
 		resp := dnsmsg.NewReply(makeQuery("example.com", dns.TypeA))
 		resp.Rcode = rcode
 		rec := httptest.NewRecorder()
-		setCacheControl(rec, resp)
+		setCacheControl(rec, resp, replyInfo{})
 		cc := rec.Header().Get("Cache-Control")
 		answer := rcode == dns.RcodeSuccess || rcode == dns.RcodeNameError
 		if answer && !strings.HasPrefix(cc, "public, max-age=") {

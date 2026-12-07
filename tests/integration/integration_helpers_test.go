@@ -36,6 +36,25 @@ var (
 // NOERROR. If all strategies fail the test fails immediately (t.Fatal).
 func startTestServer(t *testing.T, cfg *config.Config) (int, context.CancelFunc) {
 	t.Helper()
+	return startTestServerFamilies(t, cfg, []string{"auto", "ipv4", "ipv6"})
+}
+
+// startBlockTestServer is startTestServer for tests that need the blocking
+// upstream to answer. "auto" is skipped: on a host where one address family
+// has no route, each dial can pick the dead family, so the probe can pass on
+// one upstream while the upstream that blocks fails. The non-blocking
+// upstream's clean answer is then served and the test sees no block. Pinning
+// a family, as the e2e suite and the generated default config do, makes
+// every upstream reachable or none.
+func startBlockTestServer(t *testing.T, cfg *config.Config) (int, context.CancelFunc) {
+	t.Helper()
+	return startTestServerFamilies(t, cfg, []string{"ipv4", "ipv6"})
+}
+
+// startTestServerFamilies starts the server with each bootstrap IP family in
+// turn until an upstream probe succeeds (see startTestServer).
+func startTestServerFamilies(t *testing.T, cfg *config.Config, families []string) (int, context.CancelFunc) {
+	t.Helper()
 
 	cfg.Downstream.Plain.Enabled = true
 	cfg.Downstream.Plain.ListenAddresses = []string{"127.0.0.1"}
@@ -44,7 +63,7 @@ func startTestServer(t *testing.T, cfg *config.Config) (int, context.CancelFunc)
 
 	logger := logging.NewStdoutOnly(logging.DefaultConfig(), "integration")
 
-	for _, family := range []string{"auto", "ipv4", "ipv6"} {
+	for _, family := range families {
 		port := findFreePort(t)
 
 		cfgCopy := *cfg
@@ -108,7 +127,7 @@ func startTestServer(t *testing.T, cfg *config.Config) (int, context.CancelFunc)
 		t.Logf("bootstrap_ip_family=%q: upstream unreachable after 3 probes, trying next strategy", family)
 	}
 
-	t.Fatal("upstream unreachable with all bootstrap IP family strategies (auto, ipv4, ipv6)")
+	t.Fatalf("upstream unreachable with all bootstrap IP family strategies %v", families)
 	return 0, nil
 }
 

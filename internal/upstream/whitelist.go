@@ -22,25 +22,17 @@ type WhitelistResolver struct {
 	client Client
 	cfg    *config.WhitelistConfig
 	list   *domainlist.DomainList
-	// edns rebuilds the OPT record on forwarded queries. Nil leaves the
-	// client's own OPT in place, which is only appropriate in tests.
+	// edns rebuilds the OPT record on forwarded queries, as the main
+	// fan-out does: the privacy policy, DO=1 and the proxy's own
+	// transaction ID.
 	edns *edns.Middleware
 }
 
-// SetEDNS attaches the EDNS middleware used to rebuild the OPT record on
-// queries forwarded to the whitelist upstream. Without it the client's own
-// OPT section, including any ECS, cookie and NSID options, would be sent
-// verbatim to the upstream, bypassing the configured privacy policy.
-func (w *WhitelistResolver) SetEDNS(m *edns.Middleware) {
-	if w != nil {
-		w.edns = m
-	}
-}
-
 // NewWhitelistResolverFromClient creates a WhitelistResolver from an existing
-// Client and DomainList. This is primarily useful for testing.
+// Client and DomainList, with the default EDNS policy. This is primarily
+// useful for testing.
 func NewWhitelistResolverFromClient(c Client, cfg *config.WhitelistConfig, list *domainlist.DomainList) *WhitelistResolver {
-	return &WhitelistResolver{client: c, cfg: cfg, list: list}
+	return &WhitelistResolver{client: c, cfg: cfg, list: list, edns: defaultMiddleware()}
 }
 
 // NewWhitelistResolver creates a WhitelistResolver from config.
@@ -50,7 +42,10 @@ func NewWhitelistResolverFromClient(c Client, cfg *config.WhitelistConfig, list 
 // client so that re-resolution behaves identically to main upstreams.
 // renewPercent and logger are forwarded to the hostResolver for background
 // refresh logging (pass 0, nil to use defaults / silence logging).
-func NewWhitelistResolver(cfg *config.WhitelistConfig, verifyCert bool, bootstrapIPs []string, ipFamily string, resolveMode int, renewPercent int, logger *logging.Logger) (*WhitelistResolver, error) {
+// tlsOpts is how the resolver connects (from config.WhitelistTLS). m is the
+// EDNS middleware built from the full config (edns.NewMiddleware); nil uses
+// the default policy.
+func NewWhitelistResolver(cfg *config.WhitelistConfig, m *edns.Middleware, tlsOpts TLSOptions, bootstrapIPs []string, ipFamily string, resolveMode int, renewPercent int, logger *logging.Logger) (*WhitelistResolver, error) {
 	if !cfg.Enabled {
 		return nil, nil
 	}
@@ -68,7 +63,7 @@ func NewWhitelistResolver(cfg *config.WhitelistConfig, verifyCert bool, bootstra
 		Address:  addr,
 		Protocol: proto,
 	}
-	c, err := newClient(srv, verifyCert, bootstrapIPs, ipFamily, resolveMode, renewPercent, logger)
+	c, err := NewClient(srv, tlsOpts, bootstrapIPs, ipFamily, resolveMode, renewPercent, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -90,7 +85,10 @@ func NewWhitelistResolver(cfg *config.WhitelistConfig, verifyCert bool, bootstra
 		logger.Infof("Whitelist: file watcher started (check interval: %ds)", cfg.ListTTL)
 	}
 
-	return &WhitelistResolver{client: c, cfg: cfg, list: list}, nil
+	if m == nil {
+		m = defaultMiddleware()
+	}
+	return &WhitelistResolver{client: c, cfg: cfg, list: list, edns: m}, nil
 }
 
 // IsWhitelisted reports whether the given FQDN matches any entry in the
@@ -108,10 +106,7 @@ func (w *WhitelistResolver) Query(ctx context.Context, msg *dns.Msg) (*dns.Msg, 
 	// Rebuild the OPT record exactly as the main fan-out does, so the
 	// privacy policy (ECS, cookies, NSID, padding) and RFC 5452 transaction
 	// ID apply here too rather than forwarding the client's query verbatim.
-	out := msg
-	if w.edns != nil {
-		out = w.edns.PrepareUpstreamQuery(msg, w.client.String(), isClientTCP(w.client))
-	}
+	out := w.edns.PrepareUpstreamQuery(msg, w.client.String(), clientTransport(w.client))
 	resp, err := w.client.Query(ctx, out)
 	if err != nil {
 		return nil, err
@@ -119,12 +114,10 @@ func (w *WhitelistResolver) Query(ctx context.Context, msg *dns.Msg) (*dns.Msg, 
 	if !dnsmsg.MatchesQuestion(out, resp) {
 		return nil, errQuestionMismatch
 	}
-	if w.edns != nil {
-		// Record the server cookie (RFC 7873 reoriginate mode) before the
-		// option is stripped, as resolveUpstream does for the main fan-out.
-		w.edns.ProcessResponseCookieOnly(resp, w.client.String())
-		w.edns.ProcessUpstreamResponse(resp)
-	}
+	// Record the server cookie (RFC 7873 reoriginate mode) before the
+	// option is stripped, as resolveUpstream does for the main fan-out.
+	w.edns.ProcessResponseCookieOnly(resp, w.client.String())
+	w.edns.ProcessUpstreamResponse(resp)
 	return resp, nil
 }
 

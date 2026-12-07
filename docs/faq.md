@@ -35,8 +35,8 @@ No. DNSieve is a forwarding proxy and does not validate DNSSEC signatures. Howev
   signed records even when the client did not request DNSSEC.
 - When multiple upstreams respond, DNSieve prefers a DNSSEC response (RRSIG or
   AD=1) over an unsigned one.
-- Cache entries are segregated by the DO and CD bits so DNSSEC-aware and non-DNSSEC
-  clients both receive correct responses.
+- DNSSEC-aware and other clients share cache entries; each gets only the
+  records it asked for.
 
 See [docs/protocol.md -- DO Bit](protocol.md#do-bit-rfc-3225) for full details.
 
@@ -88,7 +88,7 @@ configure more than three.
 **Q: Does DNSieve support serving DoH or DoT to clients?**
 
 Yes. Enable the `[downstream.dot]` and/or `[downstream.doh]` listeners in your
-config and provide a TLS certificate under `[tls]`. DoH can also run in plaintext
+config and provide a TLS certificate under `[downstream.tls]`. DoH can also run in plaintext
 HTTP mode (`use_plaintext_http = true`) behind a reverse proxy. See
 [docs/configuration.md -- Downstream Listeners](configuration.md#downstream-listeners).
 
@@ -174,12 +174,17 @@ Run the built-in speed test:
 ./dnsieve --speed
 # Or test with specific domains:
 ./dnsieve --speed example.com,example.net,example.org
+# Or choose record types per domain:
+./dnsieve --speed example.com/TXT+NS,isitblocked.org
 ```
 
 When no domains are supplied, DNSieve queries 10 built-in domains.
 The full list is printed at the start of the test. Results include
 average, min, and max latency per upstream and a per-domain breakdown
 in table form.
+
+Each domain is queried for A and AAAA by default. To pick types, add `/`
+and the types joined with `+`, e.g. `example.com/SOA+NS+TXT`.
 
 **Q: Does DNSieve log which domains are blocked?**
 

@@ -38,7 +38,9 @@ The app communicates only with the IPs and domains you configure. If bootstrap s
 6. On cache miss, DNSieve fans out the query to all configured upstream
    servers concurrently
 7. Results are collected:
-   - If **any** upstream signals **blocked**, cache the block and return
+   - If **any** upstream signals **blocked**
+     ([block signals](docs/configuration.md#block-signals-block_signals)),
+     cache the block and return
      a blocked response with EDE Blocked (RFC 8914 code 15) to the client.
      Default mode: NOERROR + 0.0.0.0/:: (configurable: null, nxdomain,
      nodata, refused)
@@ -61,7 +63,8 @@ The app communicates only with the IPs and domains you configure. If bootstrap s
 - **Speed testing** via `--speed` flag
 - **Service management** via `--install` / `--uninstall` for Windows,
   Linux (systemd/OpenWRT), and macOS (launchd)
-- **TLS hardening** with strong cipher suites (TLS 1.2+ with AEAD only)
+- **TLS profiles**: post-quantum key exchange preferred; TLS 1.3 to upstreams
+  and TLS 1.2 or 1.3 from clients by default; set per upstream and listener ([TLS profiles](docs/configuration.md#tls-profiles))
 - **Cross-platform** builds for Linux, Windows, macOS, and OpenWRT
   (amd64/arm64), with IPv4 and IPv6 support
 
@@ -151,6 +154,9 @@ including cross-compilation, packaging (.deb/.rpm), and version embedding.
 
 # Test with specific domains
 ./dnsieve --speed google.com,github.com,example.org
+
+# Pick record types per domain (default is A and AAAA)
+./dnsieve --speed example.com/TXT+NS,isitblocked.org
 ```
 
 ## Testing

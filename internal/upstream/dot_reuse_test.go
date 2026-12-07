@@ -32,7 +32,7 @@ func countingTLSServer(t *testing.T, handler func(q *dns.Msg) *dns.Msg) (addr st
 // certificate verification for the self-signed test certificate.
 func newTestDoTClient(t *testing.T, addr string) *DoTClient {
 	t.Helper()
-	c, err := NewDoTClient(addr, false, "auto", resolveDisabled, 0, nil)
+	c, err := NewDoTClient(addr, TLSOptions{SkipVerify: true}, "auto", resolveDisabled, 0, nil)
 	if err != nil {
 		t.Fatalf("NewDoTClient: %v", err)
 	}
@@ -215,7 +215,7 @@ func TestQueryTimeoutDefaults(t *testing.T) {
 // When a new connection is unavoidable, resumption avoids re-sending the
 // certificate chain, which dominates DoT handshake bytes.
 func TestDoTSessionCacheConfigured(t *testing.T) {
-	c, err := NewDoTClient("dns.example.com:853", true, "auto", resolveDisabled, 0, nil)
+	c, err := NewDoTClient("dns.example.com:853", TLSOptions{}, "auto", resolveDisabled, 0, nil)
 	if err != nil {
 		t.Fatalf("NewDoTClient: %v", err)
 	}
@@ -231,7 +231,7 @@ func TestDoTSessionCacheConfigured(t *testing.T) {
 func TestDoTAbandonedClientReleasesConnections(t *testing.T) {
 	addr, _ := countingTLSServer(t, makeSuccessResponse)
 
-	c, err := NewDoTClient(addr, false, "auto", resolveDisabled, 0, nil)
+	c, err := NewDoTClient(addr, TLSOptions{SkipVerify: true}, "auto", resolveDisabled, 0, nil)
 	if err != nil {
 		t.Fatalf("NewDoTClient: %v", err)
 	}
@@ -261,7 +261,7 @@ func TestDoTAbandonedClientReleasesConnections(t *testing.T) {
 // that Client carries Close().
 func TestDoTCloseReleasesPooledConnections(t *testing.T) {
 	addr, _ := countingTLSServer(t, makeSuccessResponse)
-	c, err := NewDoTClient(addr, false, "auto", resolveDisabled, 0, nil)
+	c, err := NewDoTClient(addr, TLSOptions{SkipVerify: true}, "auto", resolveDisabled, 0, nil)
 	if err != nil {
 		t.Fatalf("NewDoTClient: %v", err)
 	}

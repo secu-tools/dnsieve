@@ -24,7 +24,7 @@ func TestDefaultConfig(t *testing.T) {
 		t.Errorf("expected default min_wait 200ms, got %d", cfg.UpstreamSettings.MinWaitMS)
 	}
 
-	if !cfg.UpstreamSettings.VerifyCertificates {
+	if !cfg.UpstreamSettings.TLS.Verify() {
 		t.Error("verify_certificates should default to true")
 	}
 
@@ -91,6 +91,8 @@ protocol = "doh"
 [upstream_settings]
 timeout_ms = 5000
 min_wait_ms = 500
+
+[upstream_settings.tls]
 verify_certificates = false
 
 [downstream.plain]
@@ -133,7 +135,7 @@ log_max_size_mb = 20
 		t.Errorf("expected timeout 5000, got %d", cfg.UpstreamSettings.TimeoutMS)
 	}
 
-	if cfg.UpstreamSettings.VerifyCertificates {
+	if cfg.UpstreamSettings.TLS.Verify() {
 		t.Error("verify_certificates should be false")
 	}
 
@@ -468,8 +470,8 @@ func TestValidate_DownstreamPort_TooHigh(t *testing.T) {
 		{"plain port too high", func(c *Config) { c.Downstream.Plain.Port = 70000 }, "plain port"},
 		{"dot port too high", func(c *Config) {
 			c.Downstream.DoT.Enabled = true
-			c.TLS.CertFile = "cert.pem"
-			c.TLS.KeyFile = "key.pem"
+			c.Downstream.TLS.CertFile = "cert.pem"
+			c.Downstream.TLS.KeyFile = "key.pem"
 			c.Downstream.DoT.Port = 99999
 		}, "dot port"},
 		{"doh port too high", func(c *Config) {

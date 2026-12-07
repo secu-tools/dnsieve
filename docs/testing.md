@@ -42,6 +42,11 @@ same flags; `build.cmd` also works on Windows and Linux).
   ```bash
   go test -tags providers -v -count=1 ./tests/providers/
   ```
+
+> [!NOTE]
+> Block tests use real test domains (e.g. `isitblocked.org` for Quad9,
+> `malware.testcategory.com` for Cloudflare). If a provider stops blocking
+> one, the test fails and the domain needs replacing.
 - **RFC compliance tests** (`tests/rfc/`) -- one file per RFC (see the
   `rfc*_test.go` filenames for the covered standards).
   ```bash

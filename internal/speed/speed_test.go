@@ -124,7 +124,7 @@ func TestIsConnError(t *testing.T) {
 
 func TestClassifyError_CertError(t *testing.T) {
 	r := &ServerResult{}
-	classifyError(r, "example.com", &testError{"x509: certificate has expired"})
+	classifyError(r, "example.com", dns.TypeA, &testError{"x509: certificate has expired"})
 	if r.CertErrors != 1 {
 		t.Errorf("expected 1 cert error, got %d", r.CertErrors)
 	}
@@ -135,7 +135,7 @@ func TestClassifyError_CertError(t *testing.T) {
 
 func TestClassifyError_ConnError(t *testing.T) {
 	r := &ServerResult{}
-	classifyError(r, "example.com", &testError{"connection refused"})
+	classifyError(r, "example.com", dns.TypeA, &testError{"connection refused"})
 	if r.ConnErrors != 1 {
 		t.Errorf("expected 1 conn error, got %d", r.ConnErrors)
 	}
@@ -146,7 +146,7 @@ func TestClassifyError_ConnError(t *testing.T) {
 
 func TestClassifyError_DNSError(t *testing.T) {
 	r := &ServerResult{}
-	classifyError(r, "example.com", &testError{"SERVFAIL from upstream"})
+	classifyError(r, "example.com", dns.TypeA, &testError{"SERVFAIL from upstream"})
 	if r.DNSErrors != 1 {
 		t.Errorf("expected 1 DNS error, got %d", r.DNSErrors)
 	}
@@ -280,7 +280,7 @@ func TestQueryDomain_Success(t *testing.T) {
 
 	client := &mockSpeedClient{resp: makeNormalSpeedResp(q)}
 	r := &ServerResult{}
-	queryDomain(r, client, "example.com", "")
+	queryDomainType(r, client, "example.com", dns.TypeA)
 
 	if r.SuccessCount != 1 {
 		t.Errorf("expected 1 success, got %d", r.SuccessCount)
@@ -296,7 +296,7 @@ func TestQueryDomain_Success(t *testing.T) {
 func TestQueryDomain_Error(t *testing.T) {
 	client := &mockSpeedClient{err: errors.New("connection refused")}
 	r := &ServerResult{}
-	queryDomain(r, client, "example.com", "")
+	queryDomainType(r, client, "example.com", dns.TypeA)
 
 	if r.SuccessCount != 0 {
 		t.Error("should not count error as success")
@@ -315,7 +315,7 @@ func TestQueryDomain_SERVFAIL(t *testing.T) {
 
 	client := &mockSpeedClient{resp: makeServfailResp(q)}
 	r := &ServerResult{}
-	queryDomain(r, client, "example.com", "")
+	queryDomainType(r, client, "example.com", dns.TypeA)
 
 	if r.SuccessCount != 0 {
 		t.Error("SERVFAIL should not be counted as success")
@@ -364,7 +364,7 @@ func TestQueryDomain_SetsEDNS0(t *testing.T) {
 
 	recording := &recordingMockClient{inner: mockSpeedClient{resp: makeNormalSpeedResp(q)}}
 	srv := &ServerResult{}
-	queryDomain(srv, recording, "example.com", "")
+	queryDomainType(srv, recording, "example.com", dns.TypeA)
 
 	if recording.lastQuery == nil {
 		t.Fatal("query was not received by client")
@@ -400,7 +400,7 @@ func TestQueryDomain_SERVFAIL_EDE_ViaUDP(t *testing.T) {
 		Upstream: []config.UpstreamServer{
 			{Address: localAddr, Protocol: "udp"},
 		},
-		UpstreamSettings: config.UpstreamSettings{VerifyCertificates: false},
+		UpstreamSettings: config.UpstreamSettings{TLS: noVerify},
 	}
 
 	// The mock server simulates the SERVFAIL+EDE(Blocked) response pattern used
@@ -433,7 +433,7 @@ func TestCreateClient_UnsupportedProtocol(t *testing.T) {
 		Address:  "example.com:12345",
 		Protocol: "unsupported",
 	}
-	_, err := createClient(srv, false, nil, "auto")
+	_, err := createClient(srv, noVerify, nil, "auto")
 	if err == nil {
 		t.Error("expected error for unsupported protocol")
 	}
@@ -444,7 +444,7 @@ func TestCreateClient_UDP(t *testing.T) {
 		Address:  "9.9.9.9:53",
 		Protocol: "udp",
 	}
-	c, err := createClient(srv, false, nil, "auto")
+	c, err := createClient(srv, noVerify, nil, "auto")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -514,7 +514,7 @@ func TestRunTests_UDPServer(t *testing.T) {
 		Upstream: []config.UpstreamServer{
 			{Address: localAddr, Protocol: "udp"},
 		},
-		UpstreamSettings: config.UpstreamSettings{VerifyCertificates: false},
+		UpstreamSettings: config.UpstreamSettings{TLS: noVerify},
 	}
 
 	results := runTests(cfg, []string{"example.com"})
@@ -533,7 +533,7 @@ func TestRunStartupTest_UDPServer(t *testing.T) {
 		Upstream: []config.UpstreamServer{
 			{Address: localAddr, Protocol: "udp"},
 		},
-		UpstreamSettings: config.UpstreamSettings{VerifyCertificates: false},
+		UpstreamSettings: config.UpstreamSettings{TLS: noVerify},
 	}
 	logger := logging.NewStdoutOnly(logging.DefaultConfig(), "test")
 	RunStartupTest(cfg, logger)
@@ -549,7 +549,7 @@ func TestRunStartupTest_SlowServer(t *testing.T) {
 		Upstream: []config.UpstreamServer{
 			{Address: localAddr, Protocol: "udp"},
 		},
-		UpstreamSettings: config.UpstreamSettings{VerifyCertificates: false},
+		UpstreamSettings: config.UpstreamSettings{TLS: noVerify},
 	}
 	logger := logging.NewStdoutOnly(logging.DefaultConfig(), "test")
 	RunStartupTest(cfg, logger)
@@ -566,7 +566,7 @@ func TestRunStartupTest_AllQuerysFail(t *testing.T) {
 		Upstream: []config.UpstreamServer{
 			{Address: localAddr, Protocol: "udp"},
 		},
-		UpstreamSettings: config.UpstreamSettings{VerifyCertificates: false},
+		UpstreamSettings: config.UpstreamSettings{TLS: noVerify},
 	}
 	logger := logging.NewStdoutOnly(logging.DefaultConfig(), "test")
 	RunStartupTest(cfg, logger)
@@ -637,7 +637,7 @@ func TestDefaultTestDomains_NoWhitespace(t *testing.T) {
 
 // TestRunInteractiveTest_UsesDefaultDomainsWhenNoneSupplied verifies that
 // passing nil domains causes the built-in DefaultTestDomains to be queried,
-// one query per domain.
+// A and AAAA per domain.
 func TestRunInteractiveTest_UsesDefaultDomainsWhenNoneSupplied(t *testing.T) {
 	var mu sync.Mutex
 	var queriedNames []string
@@ -655,17 +655,19 @@ func TestRunInteractiveTest_UsesDefaultDomainsWhenNoneSupplied(t *testing.T) {
 		Upstream: []config.UpstreamServer{
 			{Address: localAddr, Protocol: "udp"},
 		},
-		UpstreamSettings: config.UpstreamSettings{VerifyCertificates: false},
+		UpstreamSettings: config.UpstreamSettings{TLS: noVerify},
 	}
 
-	RunInteractiveTest(cfg, nil)
+	if err := RunInteractiveTest(cfg, nil); err != nil {
+		t.Fatal(err)
+	}
 
 	mu.Lock()
 	got := len(queriedNames)
 	mu.Unlock()
 
-	if got != len(DefaultTestDomains) {
-		t.Errorf("expected %d queries (one per default domain), got %d", len(DefaultTestDomains), got)
+	if got != 2*len(DefaultTestDomains) {
+		t.Errorf("expected %d queries (A and AAAA per default domain), got %d", 2*len(DefaultTestDomains), got)
 	}
 }
 
@@ -690,17 +692,19 @@ func TestRunInteractiveTest_UsesSuppliedDomains(t *testing.T) {
 		Upstream: []config.UpstreamServer{
 			{Address: localAddr, Protocol: "udp"},
 		},
-		UpstreamSettings: config.UpstreamSettings{VerifyCertificates: false},
+		UpstreamSettings: config.UpstreamSettings{TLS: noVerify},
 	}
 
-	RunInteractiveTest(cfg, supplied)
+	if err := RunInteractiveTest(cfg, supplied); err != nil {
+		t.Fatal(err)
+	}
 
 	mu.Lock()
 	got := len(queriedNames)
 	mu.Unlock()
 
-	if got != len(supplied) {
-		t.Errorf("expected %d queries (one per supplied domain), got %d", len(supplied), got)
+	if got != 2*len(supplied) {
+		t.Errorf("expected %d queries (A and AAAA per supplied domain), got %d", 2*len(supplied), got)
 	}
 }
 
@@ -715,11 +719,13 @@ func TestRunInteractiveTest_AllFail(t *testing.T) {
 		Upstream: []config.UpstreamServer{
 			{Address: localAddr, Protocol: "udp"},
 		},
-		UpstreamSettings: config.UpstreamSettings{VerifyCertificates: false},
+		UpstreamSettings: config.UpstreamSettings{TLS: noVerify},
 	}
 
 	// Must not panic even when every query fails.
-	RunInteractiveTest(cfg, []string{"example.com"})
+	if err := RunInteractiveTest(cfg, []string{"example.com"}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestRunInteractiveTest_MultipleUpstreams(t *testing.T) {
@@ -731,11 +737,13 @@ func TestRunInteractiveTest_MultipleUpstreams(t *testing.T) {
 			{Address: addr1, Protocol: "udp"},
 			{Address: addr2, Protocol: "udp"},
 		},
-		UpstreamSettings: config.UpstreamSettings{VerifyCertificates: false},
+		UpstreamSettings: config.UpstreamSettings{TLS: noVerify},
 	}
 
 	// Both upstreams should be tested without panicking.
-	RunInteractiveTest(cfg, []string{"example.com", "example.net"})
+	if err := RunInteractiveTest(cfg, []string{"example.com", "example.net"}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // TestRunStartupTest_UsesFewerDomains verifies the startup subset is smaller
@@ -753,7 +761,7 @@ func TestRunStartupTest_ConnError(t *testing.T) {
 		Upstream: []config.UpstreamServer{
 			{Address: "127.0.0.1:1", Protocol: "udp"},
 		},
-		UpstreamSettings: config.UpstreamSettings{VerifyCertificates: false},
+		UpstreamSettings: config.UpstreamSettings{TLS: noVerify},
 	}
 	logger := logging.NewStdoutOnly(logging.DefaultConfig(), "test")
 	// Must complete without panicking even when every query errors.
@@ -761,7 +769,7 @@ func TestRunStartupTest_ConnError(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// DomainResult and buildDomainResult
+// DomainResult and classifyDomainResult
 // ---------------------------------------------------------------------------
 
 func makeNXDomainResp(query *dns.Msg, withSOA bool) *dns.Msg {
@@ -815,7 +823,7 @@ func TestBuildDomainResult_OK(t *testing.T) {
 	q := new(dns.Msg)
 	dnsutil.SetQuestion(q, "example.com.", dns.TypeA)
 
-	dr := buildDomainResult("example.com", makeNormalSpeedResp(q), 50*time.Millisecond)
+	dr := classifyDomainResult("example.com", makeNormalSpeedResp(q), 50*time.Millisecond, nil)
 
 	if dr.Status != "OK" {
 		t.Errorf("expected OK, got %q", dr.Status)
@@ -832,7 +840,7 @@ func TestBuildDomainResult_DNSSEC_AD(t *testing.T) {
 	q := new(dns.Msg)
 	dnsutil.SetQuestion(q, "example.com.", dns.TypeA)
 
-	dr := buildDomainResult("example.com", makeADResp(q), 20*time.Millisecond)
+	dr := classifyDomainResult("example.com", makeADResp(q), 20*time.Millisecond, nil)
 
 	if dr.Status != "OK" {
 		t.Errorf("expected OK, got %q", dr.Status)
@@ -846,7 +854,7 @@ func TestBuildDomainResult_SERVFAIL(t *testing.T) {
 	q := new(dns.Msg)
 	dnsutil.SetQuestion(q, "example.com.", dns.TypeA)
 
-	dr := buildDomainResult("example.com", makeServfailResp(q), 10*time.Millisecond)
+	dr := classifyDomainResult("example.com", makeServfailResp(q), 10*time.Millisecond, nil)
 
 	if dr.Status != "SERVFAIL" {
 		t.Errorf("expected SERVFAIL, got %q", dr.Status)
@@ -857,7 +865,7 @@ func TestBuildDomainResult_NXDOMAIN_Genuine(t *testing.T) {
 	q := new(dns.Msg)
 	dnsutil.SetQuestion(q, "nonexistent.example.com.", dns.TypeA)
 
-	dr := buildDomainResult("nonexistent.example.com", makeNXDomainResp(q, true), 15*time.Millisecond)
+	dr := classifyDomainResult("nonexistent.example.com", makeNXDomainResp(q, true), 15*time.Millisecond, nil)
 
 	if dr.Status != "NXDOMAIN" {
 		t.Errorf("expected NXDOMAIN,SOA (genuine), got %q", dr.Status)
@@ -869,7 +877,7 @@ func TestBuildDomainResult_NXDOMAIN_Filtered(t *testing.T) {
 	dnsutil.SetQuestion(q, "blocked.example.com.", dns.TypeA)
 
 	// NXDOMAIN without SOA = Quad9-style filter
-	dr := buildDomainResult("blocked.example.com", makeNXDomainResp(q, false), 8*time.Millisecond)
+	dr := classifyDomainResult("blocked.example.com", makeNXDomainResp(q, false), 8*time.Millisecond, nil)
 
 	if dr.Status != "BLOCKED" {
 		t.Errorf("expected BLOCKED for filter-NXDOMAIN, got %q", dr.Status)
@@ -880,7 +888,7 @@ func TestBuildDomainResult_Blocked_NullAddr(t *testing.T) {
 	q := new(dns.Msg)
 	dnsutil.SetQuestion(q, "blocked.example.com.", dns.TypeA)
 
-	dr := buildDomainResult("blocked.example.com", makeBlockedNullResp(q), 12*time.Millisecond)
+	dr := classifyDomainResult("blocked.example.com", makeBlockedNullResp(q), 12*time.Millisecond, nil)
 
 	if dr.Status != "BLOCKED" {
 		t.Errorf("expected BLOCKED for 0.0.0.0 response, got %q", dr.Status)
@@ -891,7 +899,7 @@ func TestBuildDomainResult_REFUSED(t *testing.T) {
 	q := new(dns.Msg)
 	dnsutil.SetQuestion(q, "example.com.", dns.TypeA)
 
-	dr := buildDomainResult("example.com", makeRefusedResp(q), 5*time.Millisecond)
+	dr := classifyDomainResult("example.com", makeRefusedResp(q), 5*time.Millisecond, nil)
 
 	if dr.Status != "REFUSED" {
 		t.Errorf("expected REFUSED, got %q", dr.Status)
@@ -902,7 +910,7 @@ func TestBuildDomainResult_NODATA(t *testing.T) {
 	q := new(dns.Msg)
 	dnsutil.SetQuestion(q, "example.com.", dns.TypeA)
 
-	dr := buildDomainResult("example.com", makeNODATAResp(q), 7*time.Millisecond)
+	dr := classifyDomainResult("example.com", makeNODATAResp(q), 7*time.Millisecond, nil)
 
 	if dr.Status != "NODATA" {
 		t.Errorf("expected NODATA, got %q", dr.Status)
@@ -1015,7 +1023,7 @@ func TestApplyDomainResult_UnexpectedRcode(t *testing.T) {
 
 func TestClassifyError_AppendsDomainResult_Cert(t *testing.T) {
 	r := &ServerResult{}
-	classifyError(r, "example.com", &testError{"x509: certificate has expired"})
+	classifyError(r, "example.com", dns.TypeA, &testError{"x509: certificate has expired"})
 
 	if len(r.DomainResults) != 1 {
 		t.Fatalf("expected 1 DomainResult, got %d", len(r.DomainResults))
@@ -1030,7 +1038,7 @@ func TestClassifyError_AppendsDomainResult_Cert(t *testing.T) {
 
 func TestClassifyError_AppendsDomainResult_Conn(t *testing.T) {
 	r := &ServerResult{}
-	classifyError(r, "example.com", &testError{"connection refused"})
+	classifyError(r, "example.com", dns.TypeA, &testError{"connection refused"})
 
 	if len(r.DomainResults) != 1 {
 		t.Fatalf("expected 1 DomainResult, got %d", len(r.DomainResults))
@@ -1042,7 +1050,7 @@ func TestClassifyError_AppendsDomainResult_Conn(t *testing.T) {
 
 func TestClassifyError_AppendsDomainResult_Generic(t *testing.T) {
 	r := &ServerResult{}
-	classifyError(r, "example.com", &testError{"some unknown error"})
+	classifyError(r, "example.com", dns.TypeA, &testError{"some unknown error"})
 
 	if len(r.DomainResults) != 1 {
 		t.Fatalf("expected 1 DomainResult, got %d", len(r.DomainResults))
@@ -1062,7 +1070,7 @@ func TestQueryDomain_NXDOMAIN_Genuine(t *testing.T) {
 
 	client := &mockSpeedClient{resp: makeNXDomainResp(q, true)}
 	r := &ServerResult{}
-	queryDomain(r, client, "nonexistent.example.com", "")
+	queryDomainType(r, client, "nonexistent.example.com", dns.TypeA)
 
 	if r.NXDomains != 1 {
 		t.Errorf("expected NXDomains=1, got %d", r.NXDomains)
@@ -1084,7 +1092,7 @@ func TestQueryDomain_NXDOMAIN_Filtered(t *testing.T) {
 
 	client := &mockSpeedClient{resp: makeNXDomainResp(q, false)}
 	r := &ServerResult{}
-	queryDomain(r, client, "blocked.example.com", "")
+	queryDomainType(r, client, "blocked.example.com", dns.TypeA)
 
 	if r.Blocked != 1 {
 		t.Errorf("expected Blocked=1 for filter-NXDOMAIN, got %d", r.Blocked)
@@ -1100,7 +1108,7 @@ func TestQueryDomain_Blocked_NullAddr(t *testing.T) {
 
 	client := &mockSpeedClient{resp: makeBlockedNullResp(q)}
 	r := &ServerResult{}
-	queryDomain(r, client, "blocked.example.com", "")
+	queryDomainType(r, client, "blocked.example.com", dns.TypeA)
 
 	if r.Blocked != 1 {
 		t.Errorf("expected Blocked=1, got %d", r.Blocked)
@@ -1116,7 +1124,7 @@ func TestQueryDomain_Refused(t *testing.T) {
 
 	client := &mockSpeedClient{resp: makeRefusedResp(q)}
 	r := &ServerResult{}
-	queryDomain(r, client, "example.com", "")
+	queryDomainType(r, client, "example.com", dns.TypeA)
 
 	if r.Refused != 1 {
 		t.Errorf("expected Refused=1, got %d", r.Refused)
@@ -1135,7 +1143,7 @@ func TestQueryDomain_NODATA(t *testing.T) {
 
 	client := &mockSpeedClient{resp: makeNODATAResp(q)}
 	r := &ServerResult{}
-	queryDomain(r, client, "example.com", "")
+	queryDomainType(r, client, "example.com", dns.TypeA)
 
 	if r.SuccessCount != 1 {
 		t.Errorf("expected SuccessCount=1 for NODATA, got %d", r.SuccessCount)
@@ -1151,7 +1159,7 @@ func TestQueryDomain_DNSSEC_AD(t *testing.T) {
 
 	client := &mockSpeedClient{resp: makeADResp(q)}
 	r := &ServerResult{}
-	queryDomain(r, client, "example.com", "")
+	queryDomainType(r, client, "example.com", dns.TypeA)
 
 	if r.DNSSECAware != 1 {
 		t.Errorf("expected DNSSECAware=1, got %d", r.DNSSECAware)
@@ -1365,7 +1373,7 @@ func TestRunInteractiveTest_BlockedDomains(t *testing.T) {
 		Upstream: []config.UpstreamServer{
 			{Address: localAddr, Protocol: "udp"},
 		},
-		UpstreamSettings: config.UpstreamSettings{VerifyCertificates: false},
+		UpstreamSettings: config.UpstreamSettings{TLS: noVerify},
 	}
 
 	// Must not panic; blocked counter must be non-zero after the call.
@@ -1407,7 +1415,7 @@ func TestRunInteractiveTest_MixedRcodes(t *testing.T) {
 		Upstream: []config.UpstreamServer{
 			{Address: localAddr, Protocol: "udp"},
 		},
-		UpstreamSettings: config.UpstreamSettings{VerifyCertificates: false},
+		UpstreamSettings: config.UpstreamSettings{TLS: noVerify},
 	}
 
 	domains := []string{"a.example.com", "b.example.com", "c.example.com", "d.example.com"}
@@ -1441,62 +1449,11 @@ func TestRunStartupTest_BlockedUpstream(t *testing.T) {
 		Upstream: []config.UpstreamServer{
 			{Address: localAddr, Protocol: "udp"},
 		},
-		UpstreamSettings: config.UpstreamSettings{VerifyCertificates: false},
+		UpstreamSettings: config.UpstreamSettings{TLS: noVerify},
 	}
 	logger := logging.NewStdoutOnly(logging.DefaultConfig(), "test")
 	// Must log a warning about blocked domains and not panic.
 	RunStartupTest(cfg, logger)
-}
-
-// ---------------------------------------------------------------------------
-// hasEDEBlocked
-// ---------------------------------------------------------------------------
-
-func TestHasEDEBlocked_NoEDE(t *testing.T) {
-	msg := new(dns.Msg)
-	if hasEDEBlocked(msg) {
-		t.Error("expected false for message with no EDE")
-	}
-}
-
-func TestHasEDEBlocked_OtherEDE(t *testing.T) {
-	msg := new(dns.Msg)
-	msg.Pseudo = append(msg.Pseudo, &dns.EDE{InfoCode: dns.ExtendedErrorDNSBogus, ExtraText: "bogus"})
-	if hasEDEBlocked(msg) {
-		t.Error("expected false for non-blocking EDE code")
-	}
-}
-
-func TestHasEDEBlocked_Blocked(t *testing.T) {
-	msg := new(dns.Msg)
-	msg.Pseudo = append(msg.Pseudo, &dns.EDE{InfoCode: dns.ExtendedErrorBlocked, ExtraText: "Blocked"})
-	if !hasEDEBlocked(msg) {
-		t.Error("expected true for ExtendedErrorBlocked (15)")
-	}
-}
-
-func TestHasEDEBlocked_Censored(t *testing.T) {
-	msg := new(dns.Msg)
-	msg.Pseudo = append(msg.Pseudo, &dns.EDE{InfoCode: dns.ExtendedErrorCensored})
-	if !hasEDEBlocked(msg) {
-		t.Error("expected true for ExtendedErrorCensored (16)")
-	}
-}
-
-func TestHasEDEBlocked_Filtered(t *testing.T) {
-	msg := new(dns.Msg)
-	msg.Pseudo = append(msg.Pseudo, &dns.EDE{InfoCode: dns.ExtendedErrorFiltered})
-	if !hasEDEBlocked(msg) {
-		t.Error("expected true for ExtendedErrorFiltered (17)")
-	}
-}
-
-func TestHasEDEBlocked_Prohibited(t *testing.T) {
-	msg := new(dns.Msg)
-	msg.Pseudo = append(msg.Pseudo, &dns.EDE{InfoCode: dns.ExtendedErrorProhibited})
-	if !hasEDEBlocked(msg) {
-		t.Error("expected true for ExtendedErrorProhibited (18)")
-	}
 }
 
 // ---------------------------------------------------------------------------
@@ -1572,7 +1529,7 @@ func TestBuildDomainResult_EDECode_Populated(t *testing.T) {
 	dnsutil.SetQuestion(q, "blocked.example.com.", dns.TypeA)
 
 	resp := makeServfailEDEResp(q, dns.ExtendedErrorBlocked)
-	dr := buildDomainResult("blocked.example.com", resp, 10*time.Millisecond)
+	dr := classifyDomainResult("blocked.example.com", resp, 10*time.Millisecond, nil)
 
 	if dr.EDECode != "15:Blocked" {
 		t.Errorf("expected EDECode='15:Blocked', got %q", dr.EDECode)
@@ -1583,7 +1540,7 @@ func TestBuildDomainResult_EDECode_Empty_For_OK(t *testing.T) {
 	q := new(dns.Msg)
 	dnsutil.SetQuestion(q, "example.com.", dns.TypeA)
 
-	dr := buildDomainResult("example.com", makeNormalSpeedResp(q), 10*time.Millisecond)
+	dr := classifyDomainResult("example.com", makeNormalSpeedResp(q), 10*time.Millisecond, nil)
 
 	if dr.EDECode != "" {
 		t.Errorf("expected empty EDECode for OK response, got %q", dr.EDECode)
@@ -1596,7 +1553,7 @@ func TestBuildDomainResult_EDECode_DNSSEC_Bogus(t *testing.T) {
 
 	resp := makeServfailResp(q)
 	resp.Pseudo = append(resp.Pseudo, &dns.EDE{InfoCode: dns.ExtendedErrorDNSBogus, ExtraText: "bad sig"})
-	dr := buildDomainResult("example.com", resp, 15*time.Millisecond)
+	dr := classifyDomainResult("example.com", resp, 15*time.Millisecond, nil)
 
 	if dr.EDECode != "6:DNSSEC Bogus" {
 		t.Errorf("expected EDECode='6:DNSSEC Bogus', got %q", dr.EDECode)
@@ -1619,7 +1576,7 @@ func TestBuildDomainResult_SERVFAIL_EDE_Blocked(t *testing.T) {
 	dnsutil.SetQuestion(q, "blocked.example.com.", dns.TypeA)
 
 	resp := makeServfailEDEResp(q, dns.ExtendedErrorBlocked)
-	dr := buildDomainResult("blocked.example.com", resp, 46*time.Millisecond)
+	dr := classifyDomainResult("blocked.example.com", resp, 46*time.Millisecond, nil)
 
 	if dr.Status != "BLOCKED" {
 		t.Errorf("expected BLOCKED for SERVFAIL+EDE(Blocked), got %q", dr.Status)
@@ -1634,7 +1591,7 @@ func TestBuildDomainResult_SERVFAIL_EDE_Censored(t *testing.T) {
 	dnsutil.SetQuestion(q, "blocked.example.com.", dns.TypeA)
 
 	resp := makeServfailEDEResp(q, dns.ExtendedErrorCensored)
-	dr := buildDomainResult("blocked.example.com", resp, 10*time.Millisecond)
+	dr := classifyDomainResult("blocked.example.com", resp, 10*time.Millisecond, nil)
 
 	if dr.Status != "BLOCKED" {
 		t.Errorf("expected BLOCKED for SERVFAIL+EDE(Censored), got %q", dr.Status)
@@ -1646,22 +1603,27 @@ func TestBuildDomainResult_SERVFAIL_EDE_Filtered(t *testing.T) {
 	dnsutil.SetQuestion(q, "blocked.example.com.", dns.TypeA)
 
 	resp := makeServfailEDEResp(q, dns.ExtendedErrorFiltered)
-	dr := buildDomainResult("blocked.example.com", resp, 10*time.Millisecond)
+	dr := classifyDomainResult("blocked.example.com", resp, 10*time.Millisecond, nil)
 
 	if dr.Status != "BLOCKED" {
 		t.Errorf("expected BLOCKED for SERVFAIL+EDE(Filtered), got %q", dr.Status)
 	}
 }
 
+// EDE 18 (Prohibited) refuses the client, not the name, so the default
+// signals leave SERVFAIL+EDE 18 a failure.
 func TestBuildDomainResult_SERVFAIL_EDE_Prohibited(t *testing.T) {
 	q := new(dns.Msg)
 	dnsutil.SetQuestion(q, "blocked.example.com.", dns.TypeA)
 
 	resp := makeServfailEDEResp(q, dns.ExtendedErrorProhibited)
-	dr := buildDomainResult("blocked.example.com", resp, 10*time.Millisecond)
+	dr := classifyDomainResult("blocked.example.com", resp, 10*time.Millisecond, nil)
 
-	if dr.Status != "BLOCKED" {
-		t.Errorf("expected BLOCKED for SERVFAIL+EDE(Prohibited), got %q", dr.Status)
+	if dr.Status != "SERVFAIL" {
+		t.Errorf("expected SERVFAIL for SERVFAIL+EDE(Prohibited) with default signals, got %q", dr.Status)
+	}
+	if dr.BlockSignal != "" {
+		t.Errorf("expected no block signal, got %q", dr.BlockSignal)
 	}
 }
 
@@ -1670,7 +1632,7 @@ func TestBuildDomainResult_SERVFAIL_NoEDE_IsServFail(t *testing.T) {
 	dnsutil.SetQuestion(q, "example.com.", dns.TypeA)
 
 	// Plain SERVFAIL without EDE must remain SERVFAIL (genuine server error).
-	dr := buildDomainResult("example.com", makeServfailResp(q), 200*time.Millisecond)
+	dr := classifyDomainResult("example.com", makeServfailResp(q), 200*time.Millisecond, nil)
 
 	if dr.Status != "SERVFAIL" {
 		t.Errorf("expected SERVFAIL for plain SERVFAIL (no EDE), got %q", dr.Status)
@@ -1683,7 +1645,7 @@ func TestQueryDomain_SERVFAIL_EDE_Blocked(t *testing.T) {
 
 	client := &mockSpeedClient{resp: makeServfailEDEResp(q, dns.ExtendedErrorBlocked)}
 	r := &ServerResult{}
-	queryDomain(r, client, "blocked.example.com", "")
+	queryDomainType(r, client, "blocked.example.com", dns.TypeA)
 
 	if r.Blocked != 1 {
 		t.Errorf("expected Blocked=1 for SERVFAIL+EDE(Blocked), got %d", r.Blocked)
@@ -1966,7 +1928,7 @@ func TestBuildDomainResult_ResolvedIPsPopulated(t *testing.T) {
 	dnsutil.SetQuestion(q, "example.com.", dns.TypeA)
 	resp := makeNormalSpeedResp(q)
 
-	dr := buildDomainResult("example.com", resp, 10*time.Millisecond)
+	dr := classifyDomainResult("example.com", resp, 10*time.Millisecond, nil)
 	if len(dr.ResolvedIPs) != 1 {
 		t.Fatalf("expected 1 resolved IP, got %d: %v", len(dr.ResolvedIPs), dr.ResolvedIPs)
 	}
@@ -1980,7 +1942,7 @@ func TestBuildDomainResult_NoIPsForNXDOMAIN(t *testing.T) {
 	dnsutil.SetQuestion(q, "nonexistent.example.com.", dns.TypeA)
 	resp := makeNXDomainResp(q, true)
 
-	dr := buildDomainResult("nonexistent.example.com", resp, 10*time.Millisecond)
+	dr := classifyDomainResult("nonexistent.example.com", resp, 10*time.Millisecond, nil)
 	if len(dr.ResolvedIPs) != 0 {
 		t.Errorf("expected no IPs for NXDOMAIN, got %v", dr.ResolvedIPs)
 	}
@@ -1991,7 +1953,7 @@ func TestBuildDomainResult_NoIPsForSERVFAIL(t *testing.T) {
 	dnsutil.SetQuestion(q, "example.com.", dns.TypeA)
 	resp := makeServfailResp(q)
 
-	dr := buildDomainResult("example.com", resp, 10*time.Millisecond)
+	dr := classifyDomainResult("example.com", resp, 10*time.Millisecond, nil)
 	if len(dr.ResolvedIPs) != 0 {
 		t.Errorf("expected no IPs for SERVFAIL, got %v", dr.ResolvedIPs)
 	}
@@ -2007,7 +1969,7 @@ func TestQueryDomain_UsesAAAA_WhenIPv6(t *testing.T) {
 
 	recording := &recordingMockClient{inner: mockSpeedClient{resp: makeAAAAResp(q)}}
 	r := &ServerResult{}
-	queryDomain(r, recording, "example.com", "ipv6")
+	queryDomainType(r, recording, "example.com", familyQueryType("ipv6"))
 
 	if recording.lastQuery == nil {
 		t.Fatal("query not received by client")
@@ -2024,7 +1986,7 @@ func TestQueryDomain_UsesA_WhenIPv4(t *testing.T) {
 
 	recording := &recordingMockClient{inner: mockSpeedClient{resp: makeNormalSpeedResp(q)}}
 	r := &ServerResult{}
-	queryDomain(r, recording, "example.com", "ipv4")
+	queryDomainType(r, recording, "example.com", familyQueryType("ipv4"))
 
 	if recording.lastQuery == nil {
 		t.Fatal("query not received by client")
@@ -2041,7 +2003,7 @@ func TestQueryDomain_UsesA_WhenEmpty(t *testing.T) {
 
 	recording := &recordingMockClient{inner: mockSpeedClient{resp: makeNormalSpeedResp(q)}}
 	r := &ServerResult{}
-	queryDomain(r, recording, "example.com", "")
+	queryDomainType(r, recording, "example.com", dns.TypeA)
 
 	if recording.lastQuery == nil {
 		t.Fatal("query not received by client")
@@ -2066,7 +2028,7 @@ func TestQueryDomain_TimingIsPositive_OnSuccess(t *testing.T) {
 
 	client := &sleepingMockClient{inner: mockSpeedClient{resp: makeNormalSpeedResp(q)}, delay: delay}
 	r := &ServerResult{}
-	queryDomain(r, client, "example.com", "")
+	queryDomainType(r, client, "example.com", dns.TypeA)
 
 	if len(r.DomainResults) != 1 {
 		t.Fatalf("expected 1 domain result, got %d", len(r.DomainResults))
@@ -2084,7 +2046,7 @@ func TestQueryDomain_TimingIsPositive_OnSuccess(t *testing.T) {
 func TestQueryDomain_TimingIsZero_OnError(t *testing.T) {
 	client := &mockSpeedClient{err: errors.New("connection refused")}
 	r := &ServerResult{}
-	queryDomain(r, client, "example.com", "")
+	queryDomainType(r, client, "example.com", dns.TypeA)
 
 	// classifyError is called; DomainResults still gets an entry but Latency=0
 	if len(r.DomainResults) != 1 {
@@ -2103,12 +2065,12 @@ func TestQueryDomain_TimingCapturesRoundTrip(t *testing.T) {
 		return resp
 	})
 
-	client, err := createClient(config.UpstreamServer{Address: localAddr, Protocol: "udp"}, false, nil, "")
+	client, err := createClient(config.UpstreamServer{Address: localAddr, Protocol: "udp"}, noVerify, nil, "")
 	if err != nil {
 		t.Fatalf("createClient: %v", err)
 	}
 	r := &ServerResult{}
-	queryDomain(r, client, "example.com", "")
+	queryDomainType(r, client, "example.com", dns.TypeA)
 
 	if len(r.DomainResults) != 1 {
 		t.Fatalf("expected 1 result, got %d", len(r.DomainResults))

@@ -113,7 +113,7 @@ elevated privileges automatically).
 
 3. **Check the cache.** If you recently queried the domain before DNSieve was
    configured correctly, a non-blocked response may be cached. The cache respects
-   the upstream TTL (minimum `min_ttl`, default 60 s). Wait for the entry to
+   the upstream TTL (minimum `min_ttl`, default 1800 s). Wait for the entry to
    expire, or restart DNSieve to clear the in-memory cache.
 
 4. **Check the whitelist.** If the domain or a parent domain matches a
@@ -178,11 +178,13 @@ intelligence.
    served from cache with sub-millisecond latency. Confirm `cache.enabled = true`
    in config and check the debug logs for `-> cached` entries.
 
-5. **Increase `min_ttl`** to reduce upstream re-queries for domains with very
-   short TTLs:
+5. **Increase `min_ttl`** (default 1800) to reduce upstream re-queries for
+   domains with very short TTLs, and `client_min_ttl` (default 0) to reduce
+   client re-queries:
    ```toml
    [cache]
-   min_ttl = 300
+   min_ttl = 3600
+   client_min_ttl = 600
    ```
 
 ---
@@ -257,7 +259,7 @@ You may also need to enable IPv6 in the Docker daemon
 ### TLS certificate errors (DoT / DoH)
 
 **"tls: failed to find any PEM data"** -- The cert or key file path is wrong, or
-the files are empty. Double-check `cert_file` and `key_file` in `[tls]`.
+the files are empty. Double-check `cert_file` and `key_file` in `[downstream.tls]`.
 
 **"certificate signed by unknown authority"** -- You are using a self-signed
 certificate and a client is rejecting it. Either install the CA certificate on the
@@ -265,17 +267,27 @@ client, or use a certificate from a public CA (e.g., Let's Encrypt).
 
 **Upstream TLS verification failure** -- If an upstream's certificate cannot be
 verified (expired, self-signed, or wrong hostname), DNSieve logs a warning and
-treats the upstream as failed for that query. Disable verification only for
-trusted internal servers:
+treats the upstream as failed for that query. For an internal server with a
+self-signed certificate, pin it instead
+([Certificate Checks](configuration.md#certificate-checks)):
 ```toml
 [[upstream]]
-address = "https://internal-dns.corp.example.com/dns-query"
+address = "https://192.168.1.10/dns-query"
 protocol = "doh"
-verify_certificates = false
+tls = { verify_certificates = false, cert_sha256 = ["<fingerprint>"] }
 ```
+
+**"is not in cert_sha256"** -- The server's certificate changed. The error
+shows its new fingerprint; check it is expected before adding it.
 
 > [!CAUTION]
 > Never disable certificate verification for public upstream servers.
+
+**TLS handshake failure** -- The peer and the [TLS profile](configuration.md#tls-profiles)
+share no version or key exchange. The upstream default, `modern`, refuses TLS
+1.2: use `legacy` for that upstream. `pqc` fails with servers that have no
+post-quantum key exchange, such as Quad9. `dnsieve --speed` shows what each
+upstream negotiates, and debug logging shows every handshake.
 
 **Generating a self-signed certificate for testing:**
 ```bash
@@ -367,6 +379,10 @@ the config file path is accessible to that account.
    timeout_ms = 5000
    ```
 
+5. **`unexpected HTTP status 301` (or 302, 303, 307, 308).** The DoH upstream
+   redirects, and DNSieve does not follow redirects. Set `address` to the URL
+   the upstream redirects to.
+
 ---
 
 ### Log file not created or wrong location
@@ -397,10 +413,10 @@ directory is writable by the container's `dnsieve` user (UID 1000; run
 1. Make sure `cache.enabled = true` in the config (it is enabled by default).
 2. Enable debug logging and look for `-> cached` vs cache miss in the logs.
    If you see repeated cache misses for the same domain, the TTL may be very
-   short. Increase `min_ttl`:
+   short and `min_ttl` set below its 1800 s default. Raise it:
    ```toml
    [cache]
-   min_ttl = 120
+   min_ttl = 1800
    ```
 3. DNSieve caches per query type (A and AAAA are separate entries). A cache hit
    for an A query does not satisfy an AAAA query.
@@ -413,8 +429,8 @@ For full details on TTL handling, eviction, and background refresh see
 
 ### Config validation errors on startup
 
-DNSieve validates the config before starting and prints each error to stderr with
-`ERROR |` prefix. Common errors and fixes:
+DNSieve validates the config before starting, and before `--speed`, and prints
+each error to stderr with `ERROR |` prefix. Common errors and fixes:
 
 | Error message | Fix |
 |---|---|
@@ -422,7 +438,7 @@ DNSieve validates the config before starting and prints each error to stderr wit
 | `no downstream listeners enabled` | Set `enabled = true` for plain, dot, or doh |
 | `unsupported protocol "..."` | Use `"doh"`, `"dot"`, or `"udp"` |
 | `listen_addresses must contain at least one address` | Add an address to the empty `listen_addresses` array |
-| `tls cert_file and key_file are required` | Set both `cert_file` and `key_file` under `[tls]` |
+| `tls cert_file and key_file are required` | Set both `cert_file` and `key_file` under `[downstream.tls]` |
 | `cache renew_percent=... is invalid` | Set a value between 0 and 99 |
 | `upstream min_wait_ms >= timeout_ms` | Ensure `min_wait_ms` is less than `timeout_ms` |
 

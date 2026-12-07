@@ -294,8 +294,8 @@ func startDoTListenerOnPort(t *testing.T, handler *Handler, port int, cd *testut
 	cfg.Downstream.DoT.Enabled = true
 	cfg.Downstream.DoT.ListenAddresses = []string{"127.0.0.1"}
 	cfg.Downstream.DoT.Port = port
-	cfg.TLS.CertBase64 = cd.CertB64
-	cfg.TLS.KeyBase64 = cd.KeyB64
+	cfg.Downstream.TLS.CertBase64 = cd.CertB64
+	cfg.Downstream.TLS.KeyBase64 = cd.KeyB64
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -322,8 +322,8 @@ func startDoHListenerOnPort(t *testing.T, handler *Handler, port int, plainHTTP 
 	cfg.Downstream.DoH.UsePlaintextHTTP = plainHTTP
 
 	if !plainHTTP && cd != nil {
-		cfg.TLS.CertBase64 = cd.CertB64
-		cfg.TLS.KeyBase64 = cd.KeyB64
+		cfg.Downstream.TLS.CertBase64 = cd.CertB64
+		cfg.Downstream.TLS.KeyBase64 = cd.KeyB64
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())

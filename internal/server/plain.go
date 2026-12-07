@@ -44,8 +44,23 @@ func (h *plainHandler) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dn
 	// The DNS library's server does a partial unpack (question only) before
 	// calling ServeDNS. Complete the unpack so that EDNS options (ECS, NSID,
 	// cookies, DO bit, buffer size) are available in r.Pseudo and r.Security.
+	// The library has already dropped a query whose header or question does
+	// not parse; one whose remaining records do not is answered FORMERR rather
+	// than resolved as if it had no EDNS (see formErrReply).
 	if err := r.Unpack(); err != nil {
-		h.handler.logger.Warnf("Failed to complete DNS message unpack: %v", err)
+		h.handler.logger.Debugf("Answering FORMERR to a query that does not parse: %v", err)
+		resp := formErrReply(r.Data)
+		if resp == nil {
+			return
+		}
+		if err := resp.Pack(); err != nil {
+			h.handler.logger.Warnf("Failed to pack FORMERR response: %v", err)
+			return
+		}
+		if _, err := resp.WriteTo(w); err != nil {
+			h.handler.logger.Warnf("Failed to write FORMERR response: %v", err)
+		}
+		return
 	}
 
 	// Attach client metadata to the context for structured logging.
@@ -53,9 +68,16 @@ func (h *plainHandler) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dn
 	ctx = WithClientMeta(ctx, &ClientMeta{IP: ip, Port: port, Protocol: h.protocol})
 
 	isTCP := isTransportTCP(w)
+	transport := edns.TransportUDP
+	switch {
+	case h.protocol == "dot":
+		transport = edns.TransportTLS
+	case isTCP:
+		transport = edns.TransportTCP
+	}
 
 	resp := h.handler.HandleQuery(ctx, r)
-	h.handler.prepareClientResponse(r, resp, isTCP)
+	h.handler.prepareClientResponse(r, resp, transport)
 
 	// Pack once, after the last change to resp: Data left by an earlier Pack
 	// (cache entry, padding measurement) is stale. These bytes are both what
@@ -210,12 +232,14 @@ func servePlainAddresses(ctx context.Context, handler *Handler, addrs []string, 
 			Addr:              addr,
 			Net:               udpNet,
 			Handler:           ph,
+			MsgAcceptFunc:     acceptMsg,
 			NotifyStartedFunc: func(_ context.Context) { close(udpReady) },
 		}
 		tcpSrv := &dns.Server{
 			Addr:              addr,
 			Net:               tcpNet,
 			Handler:           ph,
+			MsgAcceptFunc:     acceptMsg,
 			IdleTimeout:       clientIdleTimeout(handler.cfg),
 			NotifyStartedFunc: func(_ context.Context) { close(tcpReady) },
 		}

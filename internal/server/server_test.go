@@ -28,6 +28,7 @@ import (
 	"github.com/secu-tools/dnsieve/internal/config"
 	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 	"github.com/secu-tools/dnsieve/internal/domainlist"
+	"github.com/secu-tools/dnsieve/internal/edns"
 	"github.com/secu-tools/dnsieve/internal/logging"
 	"github.com/secu-tools/dnsieve/internal/testutil"
 	"github.com/secu-tools/dnsieve/internal/upstream"
@@ -74,32 +75,6 @@ func (m *mockUpstreamClient) String() string { return m.name }
 
 func (m *mockUpstreamClient) Close() {}
 
-// syncBuf is a thread-safe bytes.Buffer wrapper for tests where async logging
-// goroutines (emitBlockedQueryEvent, upstream slow-warning) write concurrently
-// with the test goroutine reading the output.
-type syncBuf struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuf) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuf) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
-func (b *syncBuf) Reset() {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.buf.Reset()
-}
-
 func newTestHandler(t *testing.T, responses []*dns.Msg) *Handler {
 	t.Helper()
 	return newTestHandlerWithLogger(t, responses, logging.NewStdoutOnly(logging.DefaultConfig(), "test"))
@@ -107,23 +82,31 @@ func newTestHandler(t *testing.T, responses []*dns.Msg) *Handler {
 
 func newTestHandlerWithLogger(t *testing.T, responses []*dns.Msg, logger *logging.Logger) *Handler {
 	t.Helper()
+	h, _ := newSignalTestHandler(t, logger, responses, nil)
+	return h
+}
 
-	cfg := config.DefaultConfig()
-	cfg.Cache.Enabled = true
-	cfg.Cache.MaxEntries = 100
+// buildTestHandler wires a Handler to clients with the test timeouts. opts
+// are the clients' options (nil: defaults). A nil cache is built from cfg's
+// cache settings, and a nil logger logs to stdout.
+func buildTestHandler(cfg *config.Config, c *cache.Cache, logger *logging.Logger, clients []upstream.Client, opts []upstream.UpstreamOptions) (*Handler, *cache.Cache) {
+	if c == nil {
+		c = cache.New(100, cfg.Cache.BlockedTTL, cfg.Cache.MinTTL, 0)
+	}
+	if logger == nil {
+		logger = logging.NewStdoutOnly(logging.DefaultConfig(), "test")
+	}
+	resolver := upstream.NewResolverFromClientsWithOptions(clients, opts, edns.NewMiddleware(cfg), 2*time.Second, 50*time.Millisecond, logger)
+	return NewHandler(resolver, nil, nil, c, logger, cfg), c
+}
 
-	c := cache.New(100, 3600, 5, 0)
-
+// mockClients returns one mock upstream per response, named mock-0, mock-1...
+func mockClients(responses []*dns.Msg) []upstream.Client {
 	clients := make([]upstream.Client, len(responses))
 	for i, resp := range responses {
-		clients[i] = &mockUpstreamClient{
-			name:     fmt.Sprintf("mock-%d", i),
-			response: resp,
-		}
+		clients[i] = &mockUpstreamClient{name: fmt.Sprintf("mock-%d", i), response: resp}
 	}
-
-	resolver := upstream.NewResolverFromClients(clients, 2*time.Second, 50*time.Millisecond, logger)
-	return NewHandler(resolver, nil, nil, c, logger, cfg)
+	return clients
 }
 
 // testDomainList creates a DomainList from a list of domain entries for testing.
@@ -347,7 +330,7 @@ func TestHandleQuery_ResponseIDMatchesQuery(t *testing.T) {
 func TestHandleQuery_BlockedLogsInfo(t *testing.T) {
 	query := makeQuery("blocked.example.com", dns.TypeA)
 
-	var buf syncBuf
+	var buf testutil.SyncBuffer
 	logger := logging.NewWriterLogger(&buf, logging.Config{StdoutMode: "json", Synchronous: true}, "test")
 
 	handler := newTestHandlerWithLogger(t, []*dns.Msg{makeBlockedResp(query)}, logger)
@@ -372,7 +355,7 @@ func TestHandleQuery_BlockedLogsInfo(t *testing.T) {
 func TestHandleQuery_BlockedFromCacheLogsInfo(t *testing.T) {
 	query := makeQuery("cached-block.example.com", dns.TypeA)
 
-	var buf syncBuf
+	var buf testutil.SyncBuffer
 	logger := logging.NewWriterLogger(&buf, logging.Config{StdoutMode: "json", Synchronous: true}, "test")
 
 	handler := newTestHandlerWithLogger(t, []*dns.Msg{makeBlockedResp(query)}, logger)
@@ -454,14 +437,27 @@ func TestDecodeBase64URL(t *testing.T) {
 		wantErr bool
 		wantLen int
 	}{
+		// The same cases are in the Cloudflare Worker's
+		// test/rfc/rfc8484_base64url.test.js; both must agree.
 		{"valid base64url", "AAABAAABAAAAAAAAAAEA", false, 15},
 		{"empty string", "", false, 0},
 		{"invalid base64", "!@#$%", true, 0},
 		{"3-char raw base64url", "AAE", false, 2},
-		// RFC 8484 s4.1 clients omit padding, but padded input is tolerated.
+		{"2-char raw base64url", "AA", false, 1},
+		// RFC 8484 s6 clients omit padding; a complete padding is tolerated.
 		{"padded base64url", "AAE=", false, 2},
-		{"padding only", "==", false, 0},
+		{"double padded base64url", "AA==", false, 1},
+		{"non-zero trailing bits", "AAF=", false, 2},
+		{"excess padding", "AAE==", true, 0},
+		{"partial padding", "AA=", true, 0},
+		{"triple padding", "AA===", true, 0},
+		{"padding only", "==", true, 0},
+		{"padding in the middle", "AA=A", true, 0},
+		{"single leftover char", "A", true, 0},
 		{"standard alphabet rejected", "AA+/", true, 0},
+		{"space rejected", "AA AA", true, 0},
+		{"line feed rejected", "AA\nAA", true, 0},
+		{"carriage return rejected", "AA\rAA", true, 0},
 	}
 
 	for _, tt := range tests {
@@ -478,9 +474,9 @@ func TestDecodeBase64URL(t *testing.T) {
 }
 
 func TestComputeMaxAge(t *testing.T) {
-	// Empty message -> default 1800
+	// Empty message -> the reply's emptyTTL
 	empty := new(dns.Msg)
-	if got := computeMaxAge(empty); got != 1800 {
+	if got := computeMaxAge(empty, 1800); got != 1800 {
 		t.Errorf("computeMaxAge(empty) = %d, want 1800", got)
 	}
 
@@ -491,18 +487,62 @@ func TestComputeMaxAge(t *testing.T) {
 		Hdr: dns.Header{Name: "example.com.", Class: dns.ClassINET, TTL: 300},
 		A:   rdata.A{Addr: netip.MustParseAddr("1.2.3.4")},
 	})
-	if got := computeMaxAge(resp); got != 300 {
+	if got := computeMaxAge(resp, 1800); got != 300 {
 		t.Errorf("computeMaxAge with TTL=300 = %d, want 300", got)
 	}
 
-	// Message with TTL 0 -> 1 (minimum enforced)
+	// Message with TTL 0 -> 0: RFC 8484 s5.1, the freshness lifetime must not
+	// exceed the smallest TTL.
 	resp2 := dnsmsg.NewReply(query)
 	resp2.Answer = append(resp2.Answer, &dns.A{
 		Hdr: dns.Header{Name: "example.com.", Class: dns.ClassINET, TTL: 0},
 		A:   rdata.A{Addr: netip.MustParseAddr("1.2.3.4")},
 	})
-	if got := computeMaxAge(resp2); got != 1 {
-		t.Errorf("computeMaxAge with TTL=0 = %d, want 1", got)
+	if got := computeMaxAge(resp2, 1800); got != 0 {
+		t.Errorf("computeMaxAge with TTL=0 = %d, want 0", got)
+	}
+}
+
+// RFC 8484 s5.1: a reply with no answer records and an SOA in the authority
+// section gets a freshness lifetime no greater than the SOA's MINIMUM, even
+// when the SOA's own TTL is higher.
+func TestComputeMaxAge_NegativeCappedAtSOAMinimum(t *testing.T) {
+	soa := func(ttl, minimum uint32) *dns.SOA {
+		return &dns.SOA{
+			Hdr: dns.Header{Name: "example.com.", Class: dns.ClassINET, TTL: ttl},
+			SOA: rdata.SOA{Ns: "ns.example.com.", Mbox: "admin.example.com.", Serial: 1, Refresh: 3600, Retry: 600, Expire: 86400, Minttl: minimum},
+		}
+	}
+	query := makeQuery("missing.example.com", dns.TypeA)
+	tests := []struct {
+		name         string
+		ttl, minimum uint32
+		want         uint32
+	}{
+		{"MINIMUM below TTL", 3600, 300, 300},
+		{"TTL below MINIMUM", 120, 900, 120},
+		{"equal", 600, 600, 600},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resp := dnsmsg.NewReply(query)
+			resp.Rcode = dns.RcodeNameError
+			resp.Ns = []dns.RR{soa(tt.ttl, tt.minimum)}
+			if got := computeMaxAge(resp, 86400); got != tt.want {
+				t.Errorf("computeMaxAge = %d, want %d", got, tt.want)
+			}
+		})
+	}
+
+	// With an answer the SOA MINIMUM does not apply: only TTLs count.
+	resp := dnsmsg.NewReply(makeQuery("example.com", dns.TypeA))
+	resp.Answer = []dns.RR{&dns.A{
+		Hdr: dns.Header{Name: "example.com.", Class: dns.ClassINET, TTL: 500},
+		A:   rdata.A{Addr: netip.MustParseAddr("1.2.3.4")},
+	}}
+	resp.Ns = []dns.RR{soa(3600, 60)}
+	if got := computeMaxAge(resp, 86400); got != 500 {
+		t.Errorf("computeMaxAge with an answer = %d, want 500", got)
 	}
 }
 
@@ -1237,12 +1277,16 @@ func TestHandleQuery_FinalResultLogged_Blocked(t *testing.T) {
 	}
 }
 
-// TestComputeMaxAge_NoAnswer verifies that computeMaxAge returns a positive
-// value even when there are no answer records.
+// TestComputeMaxAge_NoRecords verifies that a reply without answer or
+// authority records gets its emptyTTL, whatever its additional section holds.
 func TestComputeMaxAge_NoRecords(t *testing.T) {
 	msg := new(dns.Msg)
-	if got := computeMaxAge(msg); got < 1 {
-		t.Errorf("computeMaxAge with no records = %d, want >= 1", got)
+	msg.Extra = append(msg.Extra, &dns.A{
+		Hdr: dns.Header{Name: "ns.example.com.", Class: dns.ClassINET, TTL: 5},
+		A:   rdata.A{Addr: netip.MustParseAddr("1.2.3.4")},
+	})
+	if got := computeMaxAge(msg, 600); got != 600 {
+		t.Errorf("computeMaxAge with no records = %d, want 600", got)
 	}
 }
 
@@ -1947,13 +1991,15 @@ func TestHandleQuery_WhitelistResolverError_ReturnsSERVFAIL(t *testing.T) {
 // DoH-specific tests
 // =============================================================================
 
-// TestComputeMaxAge_EmptyMessage verifies default max-age when no TTL-bearing
-// records exist in an empty message.
+// TestComputeMaxAge_EmptyMessage verifies the emptyTTL is used when no
+// TTL-bearing records exist, including 0.
 func TestComputeMaxAge_EmptyMessage(t *testing.T) {
 	msg := new(dns.Msg)
-	age := computeMaxAge(msg)
-	if age != 1800 {
-		t.Errorf("expected default 1800 for no records, got %d", age)
+	if age := computeMaxAge(msg, 86400); age != 86400 {
+		t.Errorf("expected 86400 for no records, got %d", age)
+	}
+	if age := computeMaxAge(msg, 0); age != 0 {
+		t.Errorf("expected 0 for no records, got %d", age)
 	}
 }
 
@@ -1963,21 +2009,20 @@ func TestComputeMaxAge_WithRecords(t *testing.T) {
 	resp := makeNormalResp(query)
 	resp.Answer[0].Header().TTL = 120
 
-	age := computeMaxAge(resp)
+	age := computeMaxAge(resp, 1800)
 	if age != 120 {
 		t.Errorf("expected 120 from TTL, got %d", age)
 	}
 }
 
-// TestComputeMaxAge_Floor verifies minimum of 1.
-func TestComputeMaxAge_Floor(t *testing.T) {
+// TestComputeMaxAge_NoUpperCap verifies a long TTL is not capped.
+func TestComputeMaxAge_NoUpperCap(t *testing.T) {
 	query := makeQuery("example.com", dns.TypeA)
 	resp := makeNormalResp(query)
-	resp.Answer[0].Header().TTL = 0
+	resp.Answer[0].Header().TTL = 86400
 
-	age := computeMaxAge(resp)
-	if age < 1 {
-		t.Errorf("expected min 1, got %d", age)
+	if age := computeMaxAge(resp, 600); age != 86400 {
+		t.Errorf("expected 86400, got %d", age)
 	}
 }
 
@@ -3030,27 +3075,31 @@ func TestHandleQuery_WhitelistReloadWildcard_MultipleQtypesBothInvalidated(t *te
 	}
 }
 
-// TestHandleQuery_WhitelistReloadWildcard_DOBitSegregatedBothInvalidated
-// verifies that DO=0 and DO=1 entries for the same domain (stored under
-// different cache keys per RFC 3225) are both invalidated when the wildcard
-// is removed from the whitelist.
-func TestHandleQuery_WhitelistReloadWildcard_DOBitSegregatedBothInvalidated(t *testing.T) {
+// TestHandleQuery_WhitelistReloadWildcard_DOBitSharedEntryInvalidated
+// verifies that DO=0 and DO=1 queries for the same domain share one cache
+// entry, and that removing the wildcard from the whitelist invalidates it, so
+// neither kind of client keeps getting the whitelisted answer.
+func TestHandleQuery_WhitelistReloadWildcard_DOBitSharedEntryInvalidated(t *testing.T) {
 	c := cache.New(100, 3600, 5, 0)
 
 	qNoDO := makeQuery("abc.example.com", dns.TypeA)
 	qDO := makeQueryDO("abc.example.com", dns.TypeA)
 
 	c.Put(qNoDO, makeNormalResp(qNoDO), false, true) // key: abc.example.com./A/IN
-	c.Put(qDO, makeNormalResp(qDO), false, true)     // key: abc.example.com./A/IN/DO
+	c.Put(qDO, makeNormalResp(qDO), false, true)     // the same key
 
-	if c.Len() != 2 {
-		t.Fatalf("precondition: expected 2 separate cache entries (DO=0 and DO=1), got %d", c.Len())
+	if c.Len() != 1 {
+		t.Fatalf("precondition: expected 1 shared cache entry for DO=0 and DO=1, got %d", c.Len())
 	}
 
 	emptySet := domainlist.EmptySet()
-	n := c.InvalidateIf(invalidatePred(emptySet))
-	if n != 2 {
-		t.Errorf("expected both DO=0 and DO=1 entries invalidated, got %d", n)
+	if n := c.InvalidateIf(invalidatePred(emptySet)); n != 1 {
+		t.Errorf("expected the shared entry invalidated, got %d", n)
+	}
+	for _, q := range []*dns.Msg{qNoDO, qDO} {
+		if entry, _ := c.Get(q); entry != nil {
+			t.Errorf("DO=%v: still served after invalidation", q.Security)
+		}
 	}
 }
 
@@ -3731,7 +3780,7 @@ func makeBlockedRespWithEDE(query *dns.Msg, ede string) *dns.Msg {
 // (cache.Put packs the response that the event describes).
 func TestJSONEvent_EDEText_NotNullBytes(t *testing.T) {
 	query := makeQuery("blocked-ede.example.com", dns.TypeA)
-	var buf syncBuf
+	var buf testutil.SyncBuffer
 	logger := logging.NewWriterLogger(&buf, logging.Config{StdoutMode: "json", Synchronous: true}, "test")
 
 	cfg := config.DefaultConfig()
@@ -3798,7 +3847,7 @@ func (c *slowMockClient) Close() {}
 // upstream signals the block first.
 func TestJSONEvent_SlowFlag_BlockedDomain(t *testing.T) {
 	query := makeQuery("malware-slow.example.com", dns.TypeA)
-	var buf syncBuf
+	var buf testutil.SyncBuffer
 	logger := logging.NewWriterLogger(&buf, logging.Config{StdoutMode: "json", Synchronous: true}, "test")
 
 	cfg := config.DefaultConfig()
@@ -3844,7 +3893,7 @@ func TestJSONEvent_SlowFlag_BlockedDomain(t *testing.T) {
 // emitted with complete upstream information once all upstreams finish.
 func TestJSONEvent_EarlyBlockedReturn_WaitAll(t *testing.T) {
 	query := makeQuery("early-block.example.com", dns.TypeA)
-	var buf syncBuf
+	var buf testutil.SyncBuffer
 	logger := logging.NewWriterLogger(&buf, logging.Config{StdoutMode: "json", Synchronous: true}, "test")
 
 	cfg := config.DefaultConfig()
@@ -3899,7 +3948,7 @@ func TestJSONEvent_EarlyBlockedReturn_WaitAll(t *testing.T) {
 func TestJSONEvent_EarlyBlockedReturn_EDEText_NotCorrupted(t *testing.T) {
 	query := makeQuery("ede-early.example.com", dns.TypeA)
 	edeText := "Blocked (early-block-ede-test)"
-	var buf syncBuf
+	var buf testutil.SyncBuffer
 	logger := logging.NewWriterLogger(&buf, logging.Config{StdoutMode: "json", Synchronous: true}, "test")
 
 	cfg := config.DefaultConfig()
@@ -4422,5 +4471,39 @@ func TestRefreshCachesEarlyBlock(t *testing.T) {
 	}
 	if !entry.Blocked {
 		t.Error("refreshed entry should be marked blocked")
+	}
+}
+
+// TestWhitelistCacheable pins that only answers from the non-filtering
+// whitelist resolver are cached: REFUSED, and SERVFAIL even when a block EDE
+// makes InspectResponse read it as a block, are failures there.
+func TestWhitelistCacheable(t *testing.T) {
+	query := new(dns.Msg)
+	dnsutil.SetQuestion(query, "example.com.", dns.TypeA)
+	reply := func(rcode uint16, ede ...uint16) *dns.Msg {
+		resp := dnsmsg.NewReply(query)
+		resp.Rcode = rcode
+		for _, code := range ede {
+			resp.UDPSize = 1232
+			resp.Pseudo = append(resp.Pseudo, &dns.EDE{InfoCode: code})
+		}
+		return resp
+	}
+	tests := []struct {
+		name string
+		resp *dns.Msg
+		want bool
+	}{
+		{"NOERROR", reply(dns.RcodeSuccess), true},
+		{"NXDOMAIN", reply(dns.RcodeNameError), true},
+		{"NOERROR+EDE 16", reply(dns.RcodeSuccess, dns.ExtendedErrorCensored), true},
+		{"REFUSED", reply(dns.RcodeRefused), false},
+		{"SERVFAIL", reply(dns.RcodeServerFailure), false},
+		{"SERVFAIL+EDE 16", reply(dns.RcodeServerFailure, dns.ExtendedErrorCensored), false},
+	}
+	for _, tt := range tests {
+		if got := whitelistCacheable(tt.resp); got != tt.want {
+			t.Errorf("%s: whitelistCacheable=%v, want %v", tt.name, got, tt.want)
+		}
 	}
 }

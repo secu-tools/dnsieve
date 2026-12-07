@@ -46,11 +46,11 @@ func FuzzPrepareUpstreamQuery(f *testing.F) {
 			return
 		}
 		// Should not panic
-		out := m.PrepareUpstreamQuery(msg, "test", false)
+		out := m.PrepareUpstreamQuery(msg, "test", TransportUDP)
 		if out == nil {
 			t.Error("PrepareUpstreamQuery returned nil")
 		}
-		_ = m.PrepareUpstreamQuery(msg, "test", true)
+		_ = m.PrepareUpstreamQuery(msg, "test", TransportTLS)
 	})
 }
 

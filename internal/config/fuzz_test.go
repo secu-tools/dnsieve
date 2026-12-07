@@ -65,15 +65,18 @@ log_level = "verbose"
 [[upstream]]
 address = "https://dns.quad9.net/dns-query"
 protocol = "doh"
-verify_certificates = false
+tls = { verify_certificates = false, cert_sha256 = ["00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF"] }
 
 [upstream_settings]
 timeout_ms = 5000
 min_wait_ms = 100
-verify_certificates = true
 bootstrap_dns = "9.9.9.9:53"
 
-[tls]
+[upstream_settings.tls]
+profile = "legacy"
+verify_certificates = true
+
+[downstream.tls]
 cert_file = "/etc/ssl/cert.pem"
 key_file = "/etc/ssl/key.pem"
 
@@ -116,6 +119,30 @@ log_max_size_mb = -1
 enabled = true
 port = 99999
 `)
+
+	// Seeds with tls tables: inheritance, pins and conflicting settings.
+	for _, tlsSeed := range []string{
+		`tls = { profile = "pqc", max_version = "1.2" }`,
+		`tls = { profile = "all", min_version = "1.2", max_version = "1.0" }`,
+		`tls = { profile = "legacy", max_version = "1.2", key_exchange = ["X25519MLKEM768"] }`,
+		`tls = { min_version = "1.2", cipher_suites = [] }`,
+		`tls = { verify_certificates = false, cert_sha256 = ["00:11", ""] }`,
+		`tls = { cert_sha256 = [] }`,
+		`tls = { cipher_suites = ["TLS_AES_128_GCM_SHA256", "TLS_RSA_WITH_RC4_128_SHA"] }`,
+	} {
+		f.Add("[[upstream]]\naddress = \"a.example:853\"\nprotocol = \"dot\"\n" + tlsSeed + `
+[upstream_settings.tls]
+profile = "legacy"
+verify_certificates = false
+cert_sha256 = ["AB"]
+[downstream.tls]
+profile = "x"
+[downstream.dot.tls]
+max_version = "1.1"
+[whitelist.tls]
+key_exchange = []
+`)
+	}
 
 	f.Fuzz(func(t *testing.T, data string) {
 		if t.Context().Err() != nil {

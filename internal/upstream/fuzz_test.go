@@ -116,13 +116,8 @@ func FuzzResolveWithMockResponses(f *testing.F) {
 		clients := []Client{
 			&mockClient{name: "fuzz-mock", response: mockMsg},
 		}
-		r := &Resolver{
-			clients:       clients,
-			timeout:       500 * time.Millisecond,
-			minWait:       10 * time.Millisecond,
-			slowThreshold: 0,
-			logger:        logger,
-		}
+		r := NewResolverFromClients(clients, 500*time.Millisecond, 10*time.Millisecond, logger)
+		r.slowThreshold = 0
 
 		// Use t.Context() so that when the fuzz run ends (fuzztime expired) the
 		// Resolve call exits cleanly via context cancellation rather than

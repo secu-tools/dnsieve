@@ -59,7 +59,7 @@ func TestDoHClient_SuccessfulQuery(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := NewDoHClient(srv.URL+"/dns-query", false, "auto", resolveDisabled, 10, nil)
+	client, err := NewDoHClient(srv.URL+"/dns-query", TLSOptions{SkipVerify: true}, "auto", resolveDisabled, 10, nil)
 	if err != nil {
 		t.Fatalf("NewDoHClient: %v", err)
 	}
@@ -103,7 +103,7 @@ func TestDoHClient_EOFRetrySucceeds(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := NewDoHClient(srv.URL+"/dns-query", false, "auto", resolveDisabled, 10, nil)
+	client, err := NewDoHClient(srv.URL+"/dns-query", TLSOptions{SkipVerify: true}, "auto", resolveDisabled, 10, nil)
 	if err != nil {
 		t.Fatalf("NewDoHClient: %v", err)
 	}
@@ -141,7 +141,7 @@ func TestDoHClient_EOFRetryFails(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := NewDoHClient(srv.URL+"/dns-query", false, "auto", resolveDisabled, 10, nil)
+	client, err := NewDoHClient(srv.URL+"/dns-query", TLSOptions{SkipVerify: true}, "auto", resolveDisabled, 10, nil)
 	if err != nil {
 		t.Fatalf("NewDoHClient: %v", err)
 	}
@@ -280,7 +280,7 @@ func TestDoHClient_NonOKStatus(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := NewDoHClient(srv.URL+"/dns-query", false, "auto", resolveDisabled, 10, nil)
+	client, err := NewDoHClient(srv.URL+"/dns-query", TLSOptions{SkipVerify: true}, "auto", resolveDisabled, 10, nil)
 	if err != nil {
 		t.Fatalf("NewDoHClient: %v", err)
 	}
@@ -320,7 +320,7 @@ func makeDoHHTTPResponse(msg *dns.Msg) (*http.Response, error) {
 // TestNewDoHClient_VerifyCertTrue verifies that verifyCert=true sets
 // InsecureSkipVerify=false on the underlying TLS configuration.
 func TestNewDoHClient_VerifyCertTrue(t *testing.T) {
-	c, err := NewDoHClient("https://dns.example.com/dns-query", true, "auto", resolveDisabled, 10, nil)
+	c, err := NewDoHClient("https://dns.example.com/dns-query", TLSOptions{}, "auto", resolveDisabled, 10, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -333,7 +333,7 @@ func TestNewDoHClient_VerifyCertTrue(t *testing.T) {
 // TestNewDoHClient_VerifyCertFalse verifies that verifyCert=false sets
 // InsecureSkipVerify=true on the underlying TLS configuration.
 func TestNewDoHClient_VerifyCertFalse(t *testing.T) {
-	c, err := NewDoHClient("https://dns.example.com/dns-query", false, "auto", resolveDisabled, 10, nil)
+	c, err := NewDoHClient("https://dns.example.com/dns-query", TLSOptions{SkipVerify: true}, "auto", resolveDisabled, 10, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -347,7 +347,7 @@ func TestNewDoHClient_VerifyCertFalse(t *testing.T) {
 
 // TestDoHClient_String verifies the String() output is the plain server URL.
 func TestDoHClient_String(t *testing.T) {
-	c, err := NewDoHClient("https://dns.quad9.net/dns-query", false, "auto", resolveDisabled, 10, nil)
+	c, err := NewDoHClient("https://dns.quad9.net/dns-query", TLSOptions{SkipVerify: true}, "auto", resolveDisabled, 10, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -382,7 +382,7 @@ func TestDoHClient_AAAAQuery(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := NewDoHClient(srv.URL+"/dns-query", false, "auto", resolveDisabled, 10, nil)
+	client, err := NewDoHClient(srv.URL+"/dns-query", TLSOptions{SkipVerify: true}, "auto", resolveDisabled, 10, nil)
 	if err != nil {
 		t.Fatalf("NewDoHClient: %v", err)
 	}
@@ -415,7 +415,7 @@ func TestDoHClient_NXDomainResponse(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := NewDoHClient(srv.URL+"/dns-query", false, "auto", resolveDisabled, 10, nil)
+	client, err := NewDoHClient(srv.URL+"/dns-query", TLSOptions{SkipVerify: true}, "auto", resolveDisabled, 10, nil)
 	if err != nil {
 		t.Fatalf("NewDoHClient: %v", err)
 	}
@@ -438,7 +438,7 @@ func TestDoHClient_ContextAlreadyExpired(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := NewDoHClient(srv.URL+"/dns-query", false, "auto", resolveDisabled, 10, nil)
+	client, err := NewDoHClient(srv.URL+"/dns-query", TLSOptions{SkipVerify: true}, "auto", resolveDisabled, 10, nil)
 	if err != nil {
 		t.Fatalf("NewDoHClient: %v", err)
 	}
@@ -457,7 +457,7 @@ func TestDoHClient_ContextAlreadyExpired(t *testing.T) {
 // TestDoHClient_UnreachableServer verifies that a connection to an unreachable
 // address returns an error.
 func TestDoHClient_UnreachableServer(t *testing.T) {
-	client, err := NewDoHClient("https://127.0.0.1:1/dns-query", false, "auto", resolveDisabled, 10, nil)
+	client, err := NewDoHClient("https://127.0.0.1:1/dns-query", TLSOptions{SkipVerify: true}, "auto", resolveDisabled, 10, nil)
 	if err != nil {
 		t.Fatalf("NewDoHClient: %v", err)
 	}
@@ -484,7 +484,7 @@ func TestDoHClient_MultipleSequentialQueries(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := NewDoHClient(srv.URL+"/dns-query", false, "auto", resolveDisabled, 10, nil)
+	client, err := NewDoHClient(srv.URL+"/dns-query", TLSOptions{SkipVerify: true}, "auto", resolveDisabled, 10, nil)
 	if err != nil {
 		t.Fatalf("NewDoHClient: %v", err)
 	}
@@ -565,7 +565,7 @@ func TestDoHClient_ResponseIDRestored(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := NewDoHClient(srv.URL+"/dns-query", false, "auto", resolveDisabled, 10, nil)
+	client, err := NewDoHClient(srv.URL+"/dns-query", TLSOptions{SkipVerify: true}, "auto", resolveDisabled, 10, nil)
 	if err != nil {
 		t.Fatalf("NewDoHClient: %v", err)
 	}
@@ -596,7 +596,7 @@ func TestDoHClient_HTTPHeaders(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := NewDoHClient(srv.URL+"/dns-query", false, "auto", resolveDisabled, 10, nil)
+	client, err := NewDoHClient(srv.URL+"/dns-query", TLSOptions{SkipVerify: true}, "auto", resolveDisabled, 10, nil)
 	if err != nil {
 		t.Fatalf("NewDoHClient: %v", err)
 	}
@@ -627,7 +627,7 @@ func TestDoHClient_MalformedResponseBody(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := NewDoHClient(srv.URL+"/dns-query", false, "auto", resolveDisabled, 10, nil)
+	client, err := NewDoHClient(srv.URL+"/dns-query", TLSOptions{SkipVerify: true}, "auto", resolveDisabled, 10, nil)
 	if err != nil {
 		t.Fatalf("NewDoHClient: %v", err)
 	}
@@ -652,7 +652,7 @@ func TestDoHClient_ConcurrentQueries(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := NewDoHClient(srv.URL+"/dns-query", false, "auto", resolveDisabled, 10, nil)
+	client, err := NewDoHClient(srv.URL+"/dns-query", TLSOptions{SkipVerify: true}, "auto", resolveDisabled, 10, nil)
 	if err != nil {
 		t.Fatalf("NewDoHClient: %v", err)
 	}
@@ -681,6 +681,57 @@ func TestDoHClient_ConcurrentQueries(t *testing.T) {
 	for n, err := range errs {
 		if err != nil {
 			t.Errorf("goroutine %d: %v", n, err)
+		}
+	}
+}
+
+// TestDoHClient_DoesNotFollowRedirects pins that a 3xx from the upstream is a
+// failed query and that nothing is sent to the Location. A followed 307 or
+// 308 resends the query body, so an https upstream could move it to an
+// http:// address (plain text, no certificate or cert_sha256 check) or to
+// another host, past the checks made on the configured address
+// (RFC 8484 s5).
+func TestDoHClient_DoesNotFollowRedirects(t *testing.T) {
+	query := dnsutil.SetQuestion(new(dns.Msg), "example.com.", dns.TypeA)
+	for _, target := range []struct {
+		name string
+		srv  func(http.Handler) *httptest.Server
+	}{
+		{"to http", httptest.NewServer},
+		{"to another https host", httptest.NewTLSServer},
+	} {
+		for _, status := range []int{
+			http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther,
+			http.StatusTemporaryRedirect, http.StatusPermanentRedirect,
+		} {
+			t.Run(fmt.Sprintf("%s/%d", target.name, status), func(t *testing.T) {
+				var reached atomic.Int32
+				dest := target.srv(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					reached.Add(1)
+					w.Header().Set("Content-Type", "application/dns-message")
+					_, _ = w.Write(makeDNSResponseBytes(t, query))
+				}))
+				defer dest.Close()
+				src := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					http.Redirect(w, r, dest.URL+"/dns-query", status)
+				}))
+				defer src.Close()
+
+				// The client is used as built, so its own redirect policy applies.
+				client, err := NewDoHClient(src.URL+"/dns-query", TLSOptions{SkipVerify: true}, "auto", resolveDisabled, 10, nil)
+				if err != nil {
+					t.Fatalf("NewDoHClient: %v", err)
+				}
+				defer client.Close()
+
+				_, err = client.Query(context.Background(), query)
+				if want := fmt.Sprintf("unexpected HTTP status %d", status); err == nil || err.Error() != want {
+					t.Errorf("Query error = %v, want %q", err, want)
+				}
+				if n := reached.Load(); n != 0 {
+					t.Errorf("redirect target got %d request(s), want 0", n)
+				}
+			})
 		}
 	}
 }

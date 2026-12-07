@@ -9,6 +9,7 @@ package app
 import (
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -19,6 +20,7 @@ import (
 	"github.com/secu-tools/dnsieve/internal/server"
 	"github.com/secu-tools/dnsieve/internal/service"
 	"github.com/secu-tools/dnsieve/internal/speed"
+	"github.com/secu-tools/dnsieve/internal/tlspolicy"
 	"github.com/secu-tools/dnsieve/internal/upstream"
 )
 
@@ -137,7 +139,7 @@ func Run() {
 	showVersion := flag.Bool("version", false, "Show version and exit")
 	installSvc := flag.Bool("install", false, "Install as system service")
 	uninstallSvc := flag.Bool("uninstall", false, "Uninstall system service")
-	speedTest := flag.String("speed", "", "Test upstream DNS speed; omit value for built-in domains or supply `domains` as a comma-separated list")
+	speedTest := flag.String("speed", "", "Test upstream DNS speed; omit value for built-in domains or supply `domains` as a comma-separated list, each optionally with record types (example.com/TXT+NS; default A+AAAA)")
 	// svcname is an internal flag embedded in the binary path by the Windows
 	// service installer.  It is not shown in --help output but must be
 	// defined here so flag.Parse() does not reject it.
@@ -261,10 +263,7 @@ func loadAndValidateConfig(cfgFile string) (*config.Config, string, []string) {
 	}
 
 	warnings, errors := cfg.Validate()
-	if len(errors) > 0 {
-		for _, e := range errors {
-			fmt.Fprintf(os.Stderr, "ERROR | %s\n", e)
-		}
+	if reportConfigErrors(os.Stderr, warnings, errors) {
 		os.Exit(1)
 	}
 
@@ -275,6 +274,38 @@ func loadAndValidateConfig(cfgFile string) (*config.Config, string, []string) {
 	upstream.SetMaxIdleConns(cfg.UpstreamSettings.MaxIdleConns)
 
 	return cfg, cfgPath, warnings
+}
+
+// reportConfigErrors prints a config's errors and reports whether there
+// were any. The warnings are printed first, since one about a deprecated or
+// unknown setting often explains an error: an old [tls] table leaves the
+// listeners without a certificate.
+func reportConfigErrors(w io.Writer, warnings, errors []string) bool {
+	if len(errors) == 0 {
+		return false
+	}
+	for _, m := range warnings {
+		fmt.Fprintf(w, "WARN  | %s\n", m)
+	}
+	for _, m := range errors {
+		fmt.Fprintf(w, "ERROR | %s\n", m)
+	}
+	return true
+}
+
+// checkSpeedConfig runs the startup config checks for the speed test, so it
+// never queries an upstream the server would refuse to use. It prints the
+// warnings (the speed test has no log file) and any errors, and reports
+// whether the test may run.
+func checkSpeedConfig(w io.Writer, cfg *config.Config) bool {
+	warnings, errors := cfg.Validate()
+	if reportConfigErrors(w, warnings, errors) {
+		return false
+	}
+	for _, m := range warnings {
+		fmt.Fprintf(w, "WARN  | %s\n", m)
+	}
+	return true
 }
 
 func setupLogging(cfg *config.Config) *logging.Logger {
@@ -301,8 +332,20 @@ func setupLogging(cfg *config.Config) *logging.Logger {
 func logStartupInfo(cfg *config.Config, logr *logging.Logger) {
 	logr.Infof("Upstream servers: %d", len(cfg.Upstream))
 	for i, u := range cfg.Upstream {
-		verify := u.ShouldVerifyCert(cfg.UpstreamSettings.VerifyCertificates)
-		logr.Infof("  [%d] %s (%s, verify_cert=%v)", i, u.Address, u.Protocol, verify)
+		sig, _ := u.ParseBlockSignals() // already checked by Validate
+		tlsInfo := ""
+		if u.Protocol != "udp" {
+			t := cfg.UpstreamTLS(u)
+			tlsInfo = fmt.Sprintf(", tls=%s, verify_cert=%v", tlspolicy.ProfileName(t.Profile), t.Verify())
+			if n := len(t.CertSHA256); n > 0 {
+				tlsInfo += fmt.Sprintf(", cert_sha256=%d", n)
+			}
+		}
+		name := ""
+		if n := strings.TrimSpace(u.Name); n != "" {
+			name = fmt.Sprintf(", name=%q", n)
+		}
+		logr.Infof("  [%d] %s (%s%s, block_signals=[%s]%s)", i, u.Address, u.Protocol, tlsInfo, sig, name)
 	}
 	if cfg.UpstreamSettings.BootstrapDNS != "" {
 		logr.Infof("Bootstrap DNS: %s", cfg.UpstreamSettings.BootstrapDNS)
@@ -327,6 +370,8 @@ func logStartupInfo(cfg *config.Config, logr *logging.Logger) {
 	}
 	logr.Infof("Cache: enabled=%v, max_entries=%d, min_ttl=%ds, blocked_ttl=%ds, renew_percent=%d",
 		cfg.Cache.Enabled, cfg.Cache.MaxEntries, cfg.Cache.MinTTL, cfg.Cache.BlockedTTL, cfg.Cache.RenewPercent)
+	logr.Infof("Client TTLs: client_min_ttl=%ds, client_blocked_ttl=%ds, negative_min_ttl=%ds",
+		cfg.Cache.ClientMinTTL, cfg.Cache.ClientBlockedTTL, cfg.Cache.NegativeMinTTL)
 	if cfg.Logging.SlowUpstreamMS > 0 {
 		logr.Debugf("Slow upstream threshold: %dms", cfg.Logging.SlowUpstreamMS)
 	}
@@ -361,6 +406,9 @@ func handleSpeedTest(cfgFile, domains string) {
 		fmt.Fprintf(os.Stderr, "ERROR | Failed to load config: %v\n", err)
 		os.Exit(1)
 	}
+	if !checkSpeedConfig(os.Stderr, cfg) {
+		os.Exit(1)
+	}
 
 	var domainList []string
 	for _, d := range strings.Split(domains, ",") {
@@ -370,5 +418,15 @@ func handleSpeedTest(cfgFile, domains string) {
 		}
 	}
 
-	speed.RunInteractiveTest(cfg, domainList)
+	if err := speed.RunInteractiveTest(cfg, domainList); err != nil {
+		// One line per bad entry (ParseTargets joins them with errors.Join).
+		errs := []error{err}
+		if j, ok := err.(interface{ Unwrap() []error }); ok {
+			errs = j.Unwrap()
+		}
+		for _, e := range errs {
+			fmt.Fprintf(os.Stderr, "ERROR | --speed: %v\n", e)
+		}
+		os.Exit(1)
+	}
 }

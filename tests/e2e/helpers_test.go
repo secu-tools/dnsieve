@@ -31,6 +31,7 @@ import (
 
 	"github.com/secu-tools/dnsieve/internal/cache"
 	"github.com/secu-tools/dnsieve/internal/config"
+	"github.com/secu-tools/dnsieve/internal/edns"
 	"github.com/secu-tools/dnsieve/internal/logging"
 	"github.com/secu-tools/dnsieve/internal/server"
 	"github.com/secu-tools/dnsieve/internal/testutil"
@@ -43,8 +44,11 @@ var (
 	hasEDEBlocked = testutil.HasEDEBlocked
 )
 
-// knownBlockedDomain is a domain blocked by the default upstreams (Quad9 + Cloudflare security).
-const knownBlockedDomain = "isitphishing.org"
+// knownBlockedDomain is Cloudflare's malware test name, which the default
+// upstreams block (security.cloudflare-dns.com answers 0.0.0.0 and :: with
+// EDE 16). Block tests fail when it is not blocked, so a passing run means
+// blocking was exercised.
+const knownBlockedDomain = "malware.testcategory.com"
 
 // queryTimeout is the per-query deadline used throughout e2e tests.
 const queryTimeout = 25 * time.Second
@@ -76,7 +80,11 @@ func startServer(t *testing.T, cfg *config.Config) context.CancelFunc {
 		if wlIPFamily == "" {
 			wlIPFamily = "auto"
 		}
-		wlResolver, err = upstream.NewWhitelistResolver(&cfg.Whitelist, cfg.UpstreamSettings.VerifyCertificates, wlBootstrapIPs, wlIPFamily, cfg.UpstreamSettings.UpstreamTTL, cfg.Cache.RenewPercent, logger)
+		wlTLS, err := upstream.NewTLSOptions(cfg.WhitelistTLS())
+		if err != nil {
+			t.Fatalf("whitelist tls: %v", err)
+		}
+		wlResolver, err = upstream.NewWhitelistResolver(&cfg.Whitelist, edns.NewMiddleware(cfg), wlTLS, wlBootstrapIPs, wlIPFamily, cfg.UpstreamSettings.UpstreamTTL, cfg.Cache.RenewPercent, logger)
 		if err != nil {
 			t.Fatalf("create whitelist resolver: %v", err)
 		}
@@ -268,13 +276,30 @@ func queryTCP(t *testing.T, port int, name string, qtype uint16) *dns.Msg {
 	return queryWithTransport(t, port, "tcp", name, qtype)
 }
 
+// queryUDPEDNS sends an EDNS query over UDP. A reply carries EDE (RFC 8914),
+// and so the Blocked code isBlockedResponse looks for, only when the query
+// had an OPT record (RFC 6891 s6.1.1), so block tests must use this.
+func queryUDPEDNS(t *testing.T, port int, name string, qtype uint16) *dns.Msg {
+	t.Helper()
+	query := makePlainQuery(name, qtype)
+	query.UDPSize = dns.DefaultMsgSize
+	return exchangeWithRetry(t, port, "udp", query)
+}
+
 func queryWithTransport(t *testing.T, port int, transport, name string, qtype uint16) *dns.Msg {
+	t.Helper()
+	return exchangeWithRetry(t, port, transport, makePlainQuery(name, qtype))
+}
+
+// exchangeWithRetry sends query, retrying transport errors and SERVFAIL.
+func exchangeWithRetry(t *testing.T, port int, transport string, query *dns.Msg) *dns.Msg {
 	t.Helper()
 	c := dns.NewClient()
 	c.Transport.ReadTimeout = 20 * time.Second
 	c.Transport.WriteTimeout = 5 * time.Second
 
-	query := makePlainQuery(name, qtype)
+	q := query.Question[0].Header()
+	name, qtype := q.Name, dns.RRToType(query.Question[0])
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 
 	var lastErr error
@@ -558,6 +583,12 @@ func queryDoHGet(t *testing.T, baseURL, name string, qtype uint16, httpClient *h
 // on success, or a non-nil error if dialling, writing, or reading fails.
 func queryDoTOnce(t *testing.T, addr string, name string, qtype uint16, tlsCfg *tls.Config) (*dns.Msg, error) {
 	t.Helper()
+	return exchangeDoTOnce(t, addr, makePlainQuery(name, qtype), tlsCfg)
+}
+
+// exchangeDoTOnce sends query over one DoT connection (RFC 7858 framing).
+func exchangeDoTOnce(t *testing.T, addr string, query *dns.Msg, tlsCfg *tls.Config) (*dns.Msg, error) {
+	t.Helper()
 	conn, err := tls.DialWithDialer(
 		&net.Dialer{Timeout: 5 * time.Second},
 		"tcp",
@@ -569,7 +600,6 @@ func queryDoTOnce(t *testing.T, addr string, name string, qtype uint16, tlsCfg *
 	}
 	defer conn.Close()
 
-	query := makePlainQuery(name, qtype)
 	if err := query.Pack(); err != nil {
 		t.Fatalf("pack DoT query: %v", err)
 	}
@@ -704,9 +734,8 @@ func findPadding(msg *dns.Msg) *dns.PADDING {
 	return nil
 }
 
-// queryWithPaddingTCP sends a DNS query with an EDNS(0) PADDING option over TCP.
-// The PADDING option signals to the proxy that padding should be echoed back in
-// the response (RFC 7830 / RFC 8467).
+// queryWithPaddingTCP sends a DNS query with an EDNS(0) PADDING option over
+// plain TCP, which is not encrypted: RFC 7830 s6 rules padding out there.
 func queryWithPaddingTCP(t *testing.T, port int, name string, qtype uint16) *dns.Msg {
 	t.Helper()
 	query := makePlainQuery(name, qtype)
@@ -723,6 +752,20 @@ func queryWithPaddingTCP(t *testing.T, port int, name string, qtype uint16) *dns
 	resp, _, err := c.Exchange(ctx, query, "tcp", addr)
 	if err != nil {
 		t.Fatalf("query %s %s with PADDING over TCP: %v", name, dns.TypeToString[qtype], err)
+	}
+	return resp
+}
+
+// queryWithPaddingDoT sends a DNS query with an EDNS(0) PADDING option over
+// DoT, the encrypted transport RFC 7830 s6 allows padding on.
+func queryWithPaddingDoT(t *testing.T, port int, name string, qtype uint16, tlsCfg *tls.Config) *dns.Msg {
+	t.Helper()
+	query := makePlainQuery(name, qtype)
+	query.UDPSize = 4096
+	query.Pseudo = append(query.Pseudo, &dns.PADDING{Padding: ""})
+	resp, err := exchangeDoTOnce(t, fmt.Sprintf("127.0.0.1:%d", port), query, tlsCfg)
+	if err != nil {
+		t.Fatalf("query %s %s with PADDING over DoT: %v", name, dns.TypeToString[qtype], err)
 	}
 	return resp
 }
@@ -811,8 +854,8 @@ func dotOnlyConfig(port int, cert *testutil.Cert) *config.Config {
 	cfg.Downstream.DoT.Enabled = true
 	cfg.Downstream.DoT.ListenAddresses = []string{"127.0.0.1"}
 	cfg.Downstream.DoT.Port = port
-	cfg.TLS.CertBase64 = cert.CertB64
-	cfg.TLS.KeyBase64 = cert.KeyB64
+	cfg.Downstream.TLS.CertBase64 = cert.CertB64
+	cfg.Downstream.TLS.KeyBase64 = cert.KeyB64
 	cfg.UpstreamSettings.TimeoutMS = 5000
 	cfg.UpstreamSettings.BootstrapIPFamily = "ipv4"
 	return cfg

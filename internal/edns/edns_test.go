@@ -3,6 +3,9 @@
 package edns
 
 import (
+	"bytes"
+	"encoding/hex"
+	"fmt"
 	"net/netip"
 	"strings"
 	"testing"
@@ -97,14 +100,14 @@ func TestPrepareUpstreamQuery_RebuildOPT(t *testing.T) {
 	q.UDPSize = 4096
 	q.Pseudo = append(q.Pseudo, &dns.PADDING{Padding: "0000"})
 
-	out := m.PrepareUpstreamQuery(q, "upstream1", false)
+	out := m.PrepareUpstreamQuery(q, "upstream1", TransportUDP)
 
 	// Verify the message-level UDPSize is set (library creates OPT during Pack)
 	if out.UDPSize != MaxUDPPayload {
 		t.Errorf("UDP size = %d, want %d", out.UDPSize, MaxUDPPayload)
 	}
 	// The client's EDNS0 options must not be copied upstream; the proxy
-	// rebuilds its own (and never pads plain UDP, RFC 7830 s3.1).
+	// rebuilds its own (and never pads plain UDP, RFC 7830 s6).
 	for _, rr := range out.Pseudo {
 		if _, ok := rr.(*dns.PADDING); ok {
 			t.Error("client PADDING option must not be forwarded upstream")
@@ -117,7 +120,7 @@ func TestPrepareUpstreamQuery_TCP_LargeBuffer(t *testing.T) {
 	m := NewMiddleware(cfg)
 
 	q := makeQuery("example.com.", dns.TypeA)
-	out := m.PrepareUpstreamQuery(q, "upstream1", true)
+	out := m.PrepareUpstreamQuery(q, "upstream1", TransportTLS)
 
 	if out.UDPSize != 65535 {
 		t.Errorf("TCP UDP size = %d, want 65535", out.UDPSize)
@@ -131,7 +134,7 @@ func TestPrepareUpstreamQuery_DOBit_Forwarded(t *testing.T) {
 	m := NewMiddleware(cfg)
 
 	q := makeQueryWithDO("example.com.", dns.TypeA)
-	out := m.PrepareUpstreamQuery(q, "upstream1", false)
+	out := m.PrepareUpstreamQuery(q, "upstream1", TransportUDP)
 
 	if !out.Security {
 		t.Error("DO bit should be forwarded to upstream via msg.Security")
@@ -145,7 +148,7 @@ func TestPrepareUpstreamQuery_DOBit_AlwaysSet(t *testing.T) {
 	// Even when the client does not set DO=1, the proxy always sets DO=1 on
 	// upstream queries to ensure DNSSEC-validated responses (AD=1) are returned.
 	q := makeQuery("example.com.", dns.TypeA)
-	out := m.PrepareUpstreamQuery(q, "upstream1", false)
+	out := m.PrepareUpstreamQuery(q, "upstream1", TransportUDP)
 
 	if !out.Security {
 		t.Error("proxy must always set DO=1 on upstream queries for DNSSEC validation")
@@ -176,7 +179,7 @@ func TestECS_Strip(t *testing.T) {
 	m := NewMiddleware(cfg)
 
 	q := makeQueryWithECS("example.com.", dns.TypeA, "192.168.1.1", 24)
-	out := m.PrepareUpstreamQuery(q, "upstream1", false)
+	out := m.PrepareUpstreamQuery(q, "upstream1", TransportUDP)
 
 	if findPseudoType[*dns.SUBNET](out) != nil {
 		t.Error("ECS should be stripped in strip mode")
@@ -188,17 +191,18 @@ func TestECS_Forward(t *testing.T) {
 	cfg.Privacy.ECS.Mode = "forward"
 	m := NewMiddleware(cfg)
 
-	// A publicly routable subnet is passed on as the client sent it. (A
-	// private one is not; see TestForwardedECS_OnlyPublicSubnets.)
+	// A publicly routable subnet is passed on with the client's prefix
+	// length, host bits cleared (RFC 7871 s6). (A private one is not; see
+	// TestForwardedECS_OnlyPublicSubnets.)
 	q := makeQueryWithECS("example.com.", dns.TypeA, "8.8.4.1", 24)
-	out := m.PrepareUpstreamQuery(q, "upstream1", false)
+	out := m.PrepareUpstreamQuery(q, "upstream1", TransportUDP)
 
 	ecs := findPseudoType[*dns.SUBNET](out)
 	if ecs == nil {
 		t.Fatal("ECS should be forwarded in forward mode")
 	}
-	if ecs.Address.String() != "8.8.4.1" || ecs.Netmask != 24 {
-		t.Errorf("ECS = %s/%d, want 8.8.4.1/24", ecs.Address, ecs.Netmask)
+	if ecs.Address.String() != "8.8.4.0" || ecs.Netmask != 24 {
+		t.Errorf("ECS = %s/%d, want 8.8.4.0/24", ecs.Address, ecs.Netmask)
 	}
 }
 
@@ -209,7 +213,7 @@ func TestECS_Substitute(t *testing.T) {
 	m := NewMiddleware(cfg)
 
 	q := makeQuery("example.com.", dns.TypeA)
-	out := m.PrepareUpstreamQuery(q, "upstream1", false)
+	out := m.PrepareUpstreamQuery(q, "upstream1", TransportUDP)
 
 	ecs := findPseudoType[*dns.SUBNET](out)
 	if ecs == nil {
@@ -233,7 +237,7 @@ func TestECS_Substitute_IPv6(t *testing.T) {
 	m := NewMiddleware(cfg)
 
 	q := makeQuery("example.com.", dns.TypeA)
-	out := m.PrepareUpstreamQuery(q, "upstream1", false)
+	out := m.PrepareUpstreamQuery(q, "upstream1", TransportUDP)
 
 	ecs := findPseudoType[*dns.SUBNET](out)
 	if ecs == nil {
@@ -253,7 +257,7 @@ func TestECS_Forward_NoClientECS(t *testing.T) {
 	m := NewMiddleware(cfg)
 
 	q := makeQuery("example.com.", dns.TypeA)
-	out := m.PrepareUpstreamQuery(q, "upstream1", false)
+	out := m.PrepareUpstreamQuery(q, "upstream1", TransportUDP)
 
 	if findPseudoType[*dns.SUBNET](out) != nil {
 		t.Error("no ECS should be added when client did not send ECS in forward mode")
@@ -268,7 +272,7 @@ func TestCookies_Strip(t *testing.T) {
 	m := NewMiddleware(cfg)
 
 	q := makeQueryWithCookie("example.com.", dns.TypeA, "abcdef0123456789")
-	out := m.PrepareUpstreamQuery(q, "upstream1", false)
+	out := m.PrepareUpstreamQuery(q, "upstream1", TransportUDP)
 
 	if findPseudoType[*dns.COOKIE](out) != nil {
 		t.Error("cookies should be stripped in strip mode")
@@ -281,7 +285,7 @@ func TestCookies_Reoriginate(t *testing.T) {
 	m := NewMiddleware(cfg)
 
 	q := makeQuery("example.com.", dns.TypeA)
-	out := m.PrepareUpstreamQuery(q, "upstream1", false)
+	out := m.PrepareUpstreamQuery(q, "upstream1", TransportUDP)
 
 	cookie := findPseudoType[*dns.COOKIE](out)
 	if cookie == nil {
@@ -298,8 +302,8 @@ func TestCookies_Reoriginate_PerUpstream(t *testing.T) {
 	m := NewMiddleware(cfg)
 
 	q := makeQuery("example.com.", dns.TypeA)
-	out1 := m.PrepareUpstreamQuery(q, "upstream1", false)
-	out2 := m.PrepareUpstreamQuery(q, "upstream2", false)
+	out1 := m.PrepareUpstreamQuery(q, "upstream1", TransportUDP)
+	out2 := m.PrepareUpstreamQuery(q, "upstream2", TransportUDP)
 
 	c1 := findPseudoType[*dns.COOKIE](out1)
 	c2 := findPseudoType[*dns.COOKIE](out2)
@@ -322,7 +326,7 @@ func TestCookies_Reoriginate_ServerCookieState(t *testing.T) {
 	m.processResponseCookie(serverCookie, "upstream1")
 
 	q := makeQuery("example.com.", dns.TypeA)
-	out := m.PrepareUpstreamQuery(q, "upstream1", false)
+	out := m.PrepareUpstreamQuery(q, "upstream1", TransportUDP)
 
 	cookie := findPseudoType[*dns.COOKIE](out)
 	if cookie == nil {
@@ -356,7 +360,7 @@ func TestNSID_Strip(t *testing.T) {
 	m := NewMiddleware(cfg)
 
 	q := makeQueryWithNSID("example.com.", dns.TypeA)
-	out := m.PrepareUpstreamQuery(q, "upstream1", false)
+	out := m.PrepareUpstreamQuery(q, "upstream1", TransportUDP)
 
 	if findPseudoType[*dns.NSID](out) != nil {
 		t.Error("NSID should be stripped in strip mode")
@@ -369,7 +373,7 @@ func TestNSID_Forward(t *testing.T) {
 	m := NewMiddleware(cfg)
 
 	q := makeQueryWithNSID("example.com.", dns.TypeA)
-	out := m.PrepareUpstreamQuery(q, "upstream1", false)
+	out := m.PrepareUpstreamQuery(q, "upstream1", TransportUDP)
 
 	if findPseudoType[*dns.NSID](out) == nil {
 		t.Error("NSID should be forwarded in forward mode")
@@ -382,7 +386,7 @@ func TestNSID_Forward_OnlyWhenRequested(t *testing.T) {
 	m := NewMiddleware(cfg)
 
 	q := makeQuery("example.com.", dns.TypeA)
-	out := m.PrepareUpstreamQuery(q, "upstream1", false)
+	out := m.PrepareUpstreamQuery(q, "upstream1", TransportUDP)
 
 	if findPseudoType[*dns.NSID](out) != nil {
 		t.Error("NSID should not be forwarded when client did not request it")
@@ -434,15 +438,21 @@ func TestTCPKeepalive_PresentOnTCP(t *testing.T) {
 	m := NewMiddleware(cfg)
 
 	q := makeQuery("example.com.", dns.TypeA)
-	out := m.PrepareUpstreamQuery(q, "upstream1", true)
+	out := m.PrepareUpstreamQuery(q, "upstream1", TransportTLS)
 
 	ka := findPseudoType[*dns.TCPKEEPALIVE](out)
 	if ka == nil {
-		t.Fatal("TCP keepalive should be present on TCP queries")
+		t.Fatal("TCP keepalive should be present on DoT queries")
 	}
-	// 120 seconds * 10 = 1200 (100ms units) for upstream
-	if ka.Timeout != uint16(cfg.TCPKeepalive.UpstreamTimeoutSec*10) {
-		t.Errorf("keepalive timeout = %d, want %d", ka.Timeout, cfg.TCPKeepalive.UpstreamTimeoutSec*10)
+	// RFC 7828 s3.2.1: a client MUST send OPTION-LENGTH 0 and omit TIMEOUT.
+	if ka.Timeout != 0 {
+		t.Errorf("keepalive timeout = %d, want 0 (omitted)", ka.Timeout)
+	}
+	if err := out.Pack(); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(out.Data, []byte{0, 11, 0, 0}) {
+		t.Errorf("packed query has no edns-tcp-keepalive option of OPTION-LENGTH 0: %x", out.Data)
 	}
 }
 
@@ -451,7 +461,7 @@ func TestTCPKeepalive_AbsentOnUDP(t *testing.T) {
 	m := NewMiddleware(cfg)
 
 	q := makeQuery("example.com.", dns.TypeA)
-	out := m.PrepareUpstreamQuery(q, "upstream1", false)
+	out := m.PrepareUpstreamQuery(q, "upstream1", TransportUDP)
 
 	if findPseudoType[*dns.TCPKEEPALIVE](out) != nil {
 		t.Error("TCP keepalive should not be present on UDP queries")
@@ -464,7 +474,7 @@ func TestTCPKeepalive_ClientResponse(t *testing.T) {
 	m := NewMiddleware(cfg)
 
 	resp := new(dns.Msg)
-	m.PrepareClientResponse(resp, true, true, false)
+	m.PrepareClientResponse(resp, TransportTLS, true, false)
 
 	ka := findPseudoType[*dns.TCPKEEPALIVE](resp)
 	if ka == nil {
@@ -748,7 +758,7 @@ func TestCookies_DefaultMode_IsReoriginate(t *testing.T) {
 	}
 	m := NewMiddleware(cfg)
 	q := makeQuery("example.com.", dns.TypeA)
-	out := m.PrepareUpstreamQuery(q, "upstream1", false)
+	out := m.PrepareUpstreamQuery(q, "upstream1", TransportUDP)
 	if findPseudoType[*dns.COOKIE](out) == nil {
 		t.Error("default mode (reoriginate) must include a cookie in upstream queries")
 	}
@@ -784,8 +794,8 @@ func TestCookies_Reoriginate_ConsistentClientCookie(t *testing.T) {
 	m := NewMiddleware(cfg)
 
 	q := makeQuery("example.com.", dns.TypeA)
-	out1 := m.PrepareUpstreamQuery(q, "upstream1", false)
-	out2 := m.PrepareUpstreamQuery(q, "upstream1", false)
+	out1 := m.PrepareUpstreamQuery(q, "upstream1", TransportUDP)
+	out2 := m.PrepareUpstreamQuery(q, "upstream1", TransportUDP)
 
 	c1 := findPseudoType[*dns.COOKIE](out1)
 	c2 := findPseudoType[*dns.COOKIE](out2)
@@ -806,7 +816,7 @@ func TestCookies_Reoriginate_ClientCookieExactLength(t *testing.T) {
 	m := NewMiddleware(cfg)
 
 	q := makeQuery("example.com.", dns.TypeA)
-	out := m.PrepareUpstreamQuery(q, "upstream1", false)
+	out := m.PrepareUpstreamQuery(q, "upstream1", TransportUDP)
 
 	cookie := findPseudoType[*dns.COOKIE](out)
 	if cookie == nil {
@@ -827,7 +837,7 @@ func TestCookies_Reoriginate_ServerCookieAppended(t *testing.T) {
 
 	// Prime client cookie.
 	q := makeQuery("example.com.", dns.TypeA)
-	out1 := m.PrepareUpstreamQuery(q, "upstream1", false)
+	out1 := m.PrepareUpstreamQuery(q, "upstream1", TransportUDP)
 	c1 := findPseudoType[*dns.COOKIE](out1)
 	if c1 == nil {
 		t.Fatal("initial cookie must be present")
@@ -840,7 +850,7 @@ func TestCookies_Reoriginate_ServerCookieAppended(t *testing.T) {
 	m.processResponseCookie(resp, "upstream1")
 
 	// Next query should carry client+server cookies.
-	out2 := m.PrepareUpstreamQuery(q, "upstream1", false)
+	out2 := m.PrepareUpstreamQuery(q, "upstream1", TransportUDP)
 	c2 := findPseudoType[*dns.COOKIE](out2)
 	if c2 == nil {
 		t.Fatal("cookie must be present after server cookie stored")
@@ -866,7 +876,7 @@ func TestCookies_Reoriginate_ServerCookieShort(t *testing.T) {
 	m.processResponseCookie(shortCookie, "upstream1")
 
 	q := makeQuery("example.com.", dns.TypeA)
-	out := m.PrepareUpstreamQuery(q, "upstream1", false)
+	out := m.PrepareUpstreamQuery(q, "upstream1", TransportUDP)
 	cookie := findPseudoType[*dns.COOKIE](out)
 	if cookie == nil {
 		t.Fatal("cookie must be present")
@@ -903,7 +913,7 @@ func TestCookies_Strip_NoClientCookieAdded(t *testing.T) {
 
 	// Even with a client-supplied cookie, the upstream query must not carry one.
 	q := makeQueryWithCookie("example.com.", dns.TypeA, "abcdef01234567890011")
-	out := m.PrepareUpstreamQuery(q, "upstream1", false)
+	out := m.PrepareUpstreamQuery(q, "upstream1", TransportUDP)
 
 	if findPseudoType[*dns.COOKIE](out) != nil {
 		t.Error("strip mode must not add any cookie to upstream queries")
@@ -919,8 +929,8 @@ func TestCookies_Reoriginate_PerUpstream_IndependentServerState(t *testing.T) {
 
 	// Prime client cookies for both upstreams.
 	q := makeQuery("example.com.", dns.TypeA)
-	out1 := m.PrepareUpstreamQuery(q, "upstream1", false)
-	out2 := m.PrepareUpstreamQuery(q, "upstream2", false)
+	out1 := m.PrepareUpstreamQuery(q, "upstream1", TransportUDP)
+	out2 := m.PrepareUpstreamQuery(q, "upstream2", TransportUDP)
 
 	c1 := findPseudoType[*dns.COOKIE](out1)
 	c2 := findPseudoType[*dns.COOKIE](out2)
@@ -932,8 +942,8 @@ func TestCookies_Reoriginate_PerUpstream_IndependentServerState(t *testing.T) {
 	serverHex := "1122334455667788"
 	m.processResponseCookie(&dns.COOKIE{Cookie: c1.Cookie + serverHex}, "upstream1")
 
-	next1 := m.PrepareUpstreamQuery(q, "upstream1", false)
-	next2 := m.PrepareUpstreamQuery(q, "upstream2", false)
+	next1 := m.PrepareUpstreamQuery(q, "upstream1", TransportUDP)
+	next2 := m.PrepareUpstreamQuery(q, "upstream2", TransportUDP)
 
 	nc1 := findPseudoType[*dns.COOKIE](next1)
 	nc2 := findPseudoType[*dns.COOKIE](next2)
@@ -979,7 +989,7 @@ func TestPrepareUpstreamQuery_DataIsNil(t *testing.T) {
 	}
 	originalDataPtr := &q.Data[0]
 
-	out := m.PrepareUpstreamQuery(q, "1.1.1.1:853", false)
+	out := m.PrepareUpstreamQuery(q, "1.1.1.1:853", TransportUDP)
 
 	// out.Data must be nil: any downstream Pack must allocate fresh memory
 	// rather than returning a small slice to the server's buffer pool.
@@ -1014,7 +1024,7 @@ func TestCookies_Reoriginate_ConcurrentAccess(t *testing.T) {
 			defer func() { done <- struct{}{} }()
 			upstream := "upstream1"
 			q := makeQuery("example.com.", dns.TypeA)
-			out := m.PrepareUpstreamQuery(q, upstream, false)
+			out := m.PrepareUpstreamQuery(q, upstream, TransportUDP)
 			c := findPseudoType[*dns.COOKIE](out)
 			if c != nil && len(c.Cookie) >= 16 {
 				// Simulate a server cookie response.
@@ -1041,7 +1051,7 @@ func TestCookies_Reoriginate_ServerCookieTooShort(t *testing.T) {
 	m.processResponseCookie(shortTotal, "upstream1")
 
 	q := makeQuery("example.com.", dns.TypeA)
-	out := m.PrepareUpstreamQuery(q, "upstream1", false)
+	out := m.PrepareUpstreamQuery(q, "upstream1", TransportUDP)
 	cookie := findPseudoType[*dns.COOKIE](out)
 	if cookie == nil {
 		t.Fatal("cookie must be present")
@@ -1064,7 +1074,7 @@ func TestCookies_Reoriginate_ServerCookieTooLong(t *testing.T) {
 	m.processResponseCookie(&dns.COOKIE{Cookie: oversized}, "upstream1")
 
 	q := makeQuery("example.com.", dns.TypeA)
-	out := m.PrepareUpstreamQuery(q, "upstream1", false)
+	out := m.PrepareUpstreamQuery(q, "upstream1", TransportUDP)
 	cookie := findPseudoType[*dns.COOKIE](out)
 	if cookie == nil {
 		t.Fatal("cookie must be present")
@@ -1085,7 +1095,7 @@ func TestProcessResponseCookieOnly_UpdatesStatePerUpstream(t *testing.T) {
 
 	// Prime client cookie for upstream1.
 	q := makeQuery("example.com.", dns.TypeA)
-	out1 := m.PrepareUpstreamQuery(q, "upstream1", false)
+	out1 := m.PrepareUpstreamQuery(q, "upstream1", TransportUDP)
 	c1 := findPseudoType[*dns.COOKIE](out1)
 	if c1 == nil {
 		t.Fatal("initial cookie must be present")
@@ -1098,7 +1108,7 @@ func TestProcessResponseCookieOnly_UpdatesStatePerUpstream(t *testing.T) {
 	m.ProcessResponseCookieOnly(resp, "upstream1")
 
 	// The next query to upstream1 must carry the stored server cookie.
-	out2 := m.PrepareUpstreamQuery(q, "upstream1", false)
+	out2 := m.PrepareUpstreamQuery(q, "upstream1", TransportUDP)
 	c2 := findPseudoType[*dns.COOKIE](out2)
 	if c2 == nil {
 		t.Fatal("cookie must be present after ProcessResponseCookieOnly")
@@ -1111,7 +1121,7 @@ func TestProcessResponseCookieOnly_UpdatesStatePerUpstream(t *testing.T) {
 	}
 
 	// upstream2 must not have received any server cookie state.
-	out3 := m.PrepareUpstreamQuery(q, "upstream2", false)
+	out3 := m.PrepareUpstreamQuery(q, "upstream2", TransportUDP)
 	c3 := findPseudoType[*dns.COOKIE](out3)
 	if c3 == nil {
 		t.Fatal("cookie must be present for upstream2")
@@ -1143,7 +1153,7 @@ func TestPrepareClientResponse_NonEDNS_NoOPT(t *testing.T) {
 	resp.UDPSize = MaxUDPPayload
 	resp.Pseudo = append(resp.Pseudo, &dns.EDE{InfoCode: 15, ExtraText: "Blocked"})
 
-	m.PrepareClientResponse(resp, false, false, false) // clientHasEDNS = false
+	m.PrepareClientResponse(resp, TransportUDP, false, false) // clientHasEDNS = false
 
 	if resp.UDPSize != 0 {
 		t.Errorf("non-EDNS client: UDPSize should be 0, got %d", resp.UDPSize)
@@ -1160,7 +1170,7 @@ func TestPrepareClientResponse_EDNS_HasOPT(t *testing.T) {
 	m := NewMiddleware(cfg)
 
 	resp := new(dns.Msg)
-	m.PrepareClientResponse(resp, false, true, false) // clientHasEDNS = true
+	m.PrepareClientResponse(resp, TransportUDP, true, false) // clientHasEDNS = true
 
 	if resp.UDPSize != MaxUDPPayload {
 		t.Errorf("EDNS client: UDPSize = %d, want %d", resp.UDPSize, MaxUDPPayload)
@@ -1175,7 +1185,7 @@ func TestPrepareClientResponse_NonEDNS_NoKeepalive(t *testing.T) {
 	m := NewMiddleware(cfg)
 
 	resp := new(dns.Msg)
-	m.PrepareClientResponse(resp, true, false, false) // TCP but not EDNS
+	m.PrepareClientResponse(resp, TransportTLS, false, false) // TCP but not EDNS
 
 	if findPseudoType[*dns.TCPKEEPALIVE](resp) != nil {
 		t.Error("non-EDNS client: TCP keepalive must not be included in response")
@@ -1459,7 +1469,7 @@ func TestPadding_UpstreamPadding_NotAddedWhenDisabled(t *testing.T) {
 	m := NewMiddleware(cfg)
 
 	q := makeQuery("example.com.", dns.TypeA)
-	out := m.PrepareUpstreamQuery(q, "upstream1", true) // isTCP=true
+	out := m.PrepareUpstreamQuery(q, "upstream1", TransportTLS)
 
 	if findPseudoType[*dns.PADDING](out) != nil {
 		t.Error("upstream padding must not be added when UpstreamPadding=false")
@@ -1467,33 +1477,33 @@ func TestPadding_UpstreamPadding_NotAddedWhenDisabled(t *testing.T) {
 }
 
 // TestPadding_UpstreamPadding_NotAddedOnUDP verifies that no upstream padding
-// is added on UDP transports even when UpstreamPadding is enabled (RFC 7830 s3.1).
+// is added on UDP transports even when UpstreamPadding is enabled (RFC 7830 s6).
 func TestPadding_UpstreamPadding_NotAddedOnUDP(t *testing.T) {
 	cfg := defaultTestConfig()
 	cfg.Privacy.Padding.UpstreamPadding = true
 	m := NewMiddleware(cfg)
 
 	q := makeQuery("example.com.", dns.TypeA)
-	out := m.PrepareUpstreamQuery(q, "upstream1", false) // isTCP=false (UDP)
+	out := m.PrepareUpstreamQuery(q, "upstream1", TransportUDP)
 
 	if findPseudoType[*dns.PADDING](out) != nil {
-		t.Error("upstream padding must not be added on UDP transport (RFC 7830 s3.1)")
+		t.Error("upstream padding must not be added on UDP transport (RFC 7830 s6)")
 	}
 }
 
-// TestPadding_UpstreamPadding_AddedOnTCP verifies that upstream padding is
-// added on TCP (encrypted) transports when UpstreamPadding is enabled.
-func TestPadding_UpstreamPadding_AddedOnTCP(t *testing.T) {
+// TestPadding_UpstreamPadding_AddedOnEncrypted verifies that upstream padding is
+// added on encrypted transports (DoT, DoH) when UpstreamPadding is enabled.
+func TestPadding_UpstreamPadding_AddedOnEncrypted(t *testing.T) {
 	cfg := defaultTestConfig()
 	cfg.Privacy.Padding.UpstreamPadding = true
 	m := NewMiddleware(cfg)
 
 	q := makeQuery("example.com.", dns.TypeA)
-	out := m.PrepareUpstreamQuery(q, "upstream1", true) // isTCP=true (DoT/DoH)
+	out := m.PrepareUpstreamQuery(q, "upstream1", TransportTLS)
 
 	pad := findPseudoType[*dns.PADDING](out)
 	if pad == nil {
-		t.Fatal("upstream padding must be added on TCP transport when UpstreamPadding=true")
+		t.Fatal("upstream padding must be added on DoT when UpstreamPadding=true")
 	}
 }
 
@@ -1505,7 +1515,7 @@ func TestPadding_UpstreamPadding_BlockSize128(t *testing.T) {
 	m := NewMiddleware(cfg)
 
 	q := makeQuery("example.com.", dns.TypeA)
-	out := m.PrepareUpstreamQuery(q, "upstream1", true)
+	out := m.PrepareUpstreamQuery(q, "upstream1", TransportTLS)
 
 	if err := out.Pack(); err != nil {
 		t.Fatalf("pack upstream query: %v", err)
@@ -1524,7 +1534,7 @@ func TestPadding_UpstreamPadding_ContentIsZeros(t *testing.T) {
 	m := NewMiddleware(cfg)
 
 	q := makeQuery("example.com.", dns.TypeA)
-	out := m.PrepareUpstreamQuery(q, "upstream1", true)
+	out := m.PrepareUpstreamQuery(q, "upstream1", TransportTLS)
 
 	pad := findPseudoType[*dns.PADDING](out)
 	if pad == nil {
@@ -1545,7 +1555,7 @@ func TestPadding_ClientPaddingStripped(t *testing.T) {
 	m := NewMiddleware(cfg)
 
 	q := makeQueryWithPadding("example.com.", dns.TypeA)
-	out := m.PrepareUpstreamQuery(q, "upstream1", false)
+	out := m.PrepareUpstreamQuery(q, "upstream1", TransportUDP)
 
 	// Client PADDING must not appear in upstream query (OPT is rebuilt from scratch)
 	if findPseudoType[*dns.PADDING](out) != nil {
@@ -1568,34 +1578,34 @@ func TestPadding_UpstreamPaddingStrippedFromResponse(t *testing.T) {
 	}
 }
 
-// TestPadding_ClientResponsePadded_TCP verifies that a padding option is added
-// to TCP responses when the client included a PADDING option (RFC 7830/8467).
-func TestPadding_ClientResponsePadded_TCP(t *testing.T) {
+// TestPadding_ClientResponsePadded_Encrypted verifies that a padding option is added
+// to DoT/DoH responses when the client included a PADDING option (RFC 7830/8467).
+func TestPadding_ClientResponsePadded_Encrypted(t *testing.T) {
 	cfg := defaultTestConfig()
 	m := NewMiddleware(cfg)
 
 	resp := new(dns.Msg)
 	resp.Response = true
 	resp.UDPSize = 4096
-	m.PrepareClientResponse(resp, true, true, true) // isTCP=true, clientHasPadding=true
+	m.PrepareClientResponse(resp, TransportTLS, true, true) // clientHasPadding=true
 
 	if findPseudoType[*dns.PADDING](resp) == nil {
-		t.Error("response must contain PADDING when client requested it over TCP")
+		t.Error("response must contain PADDING when the client requested it over DoT")
 	}
 }
 
 // TestPadding_ClientResponseNotPadded_UDP verifies that no padding is added to
-// UDP responses even when the client included a PADDING option (RFC 7830 s3.1).
+// UDP responses even when the client included a PADDING option (RFC 7830 s6).
 func TestPadding_ClientResponseNotPadded_UDP(t *testing.T) {
 	cfg := defaultTestConfig()
 	m := NewMiddleware(cfg)
 
 	resp := new(dns.Msg)
 	resp.Response = true
-	m.PrepareClientResponse(resp, false, true, true) // isTCP=false (UDP), clientHasPadding=true
+	m.PrepareClientResponse(resp, TransportUDP, true, true) // clientHasPadding=true
 
 	if findPseudoType[*dns.PADDING](resp) != nil {
-		t.Error("padding must not be added to UDP responses (RFC 7830 s3.1)")
+		t.Error("padding must not be added to UDP responses (RFC 7830 s6)")
 	}
 }
 
@@ -1607,7 +1617,7 @@ func TestPadding_ClientResponseNotPadded_WhenClientDidNotRequest(t *testing.T) {
 
 	resp := new(dns.Msg)
 	resp.Response = true
-	m.PrepareClientResponse(resp, true, true, false) // isTCP=true, clientHasPadding=false
+	m.PrepareClientResponse(resp, TransportTLS, true, false) // clientHasPadding=false
 
 	if findPseudoType[*dns.PADDING](resp) != nil {
 		t.Error("padding must not be added when client did not request it")
@@ -1622,7 +1632,7 @@ func TestPadding_ClientResponseBlockSize468(t *testing.T) {
 
 	resp := new(dns.Msg)
 	resp.Response = true
-	m.PrepareClientResponse(resp, true, true, true) // isTCP=true, clientHasPadding=true
+	m.PrepareClientResponse(resp, TransportTLS, true, true) // clientHasPadding=true
 
 	if err := resp.Pack(); err != nil {
 		t.Fatalf("pack response: %v", err)
@@ -1641,7 +1651,7 @@ func TestPadding_ClientResponseContentIsZeros(t *testing.T) {
 
 	resp := new(dns.Msg)
 	resp.Response = true
-	m.PrepareClientResponse(resp, true, true, true) // isTCP=true, clientHasPadding=true
+	m.PrepareClientResponse(resp, TransportTLS, true, true) // clientHasPadding=true
 
 	pad := findPseudoType[*dns.PADDING](resp)
 	if pad == nil {
@@ -1662,7 +1672,7 @@ func TestPadding_NonEDNSClient_NoPadding(t *testing.T) {
 
 	resp := new(dns.Msg)
 	resp.Response = true
-	m.PrepareClientResponse(resp, true, false, false) // clientHasEDNS=false
+	m.PrepareClientResponse(resp, TransportTLS, false, false) // clientHasEDNS=false
 
 	if findPseudoType[*dns.PADDING](resp) != nil {
 		t.Error("non-EDNS client must not receive a PADDING option")
@@ -1687,7 +1697,7 @@ func TestPadding_UpstreamPadding_MultipleBlockSizes(t *testing.T) {
 	}
 	for _, tc := range queries {
 		q := makeQuery(tc.name, tc.qtype)
-		out := m.PrepareUpstreamQuery(q, "upstream1", true)
+		out := m.PrepareUpstreamQuery(q, "upstream1", TransportTLS)
 		if err := out.Pack(); err != nil {
 			t.Fatalf("pack %s %s: %v", tc.name, dns.TypeToString[tc.qtype], err)
 		}
@@ -1715,7 +1725,7 @@ func TestPadding_ClientResponse_MultipleBlockSizes(t *testing.T) {
 			a.Addr = netip.MustParseAddr("192.0.2.1")
 			resp.Answer = append(resp.Answer, a)
 		}
-		m.PrepareClientResponse(resp, true, true, true)
+		m.PrepareClientResponse(resp, TransportTLS, true, true)
 		if err := resp.Pack(); err != nil {
 			t.Fatalf("pack response with %d answers: %v", answerCount, err)
 		}
@@ -1737,10 +1747,10 @@ func TestPadding_UpstreamPadding_EnabledByDefault(t *testing.T) {
 	m := NewMiddleware(cfg)
 
 	q := makeQuery("example.com.", dns.TypeA)
-	out := m.PrepareUpstreamQuery(q, "upstream1", true)
+	out := m.PrepareUpstreamQuery(q, "upstream1", TransportTLS)
 
 	if findPseudoType[*dns.PADDING](out) == nil {
-		t.Error("upstream padding must be present in default config on TCP")
+		t.Error("upstream padding must be present in default config on DoT")
 	}
 }
 
@@ -1756,7 +1766,7 @@ func TestPadding_UpstreamPadding_IsNonDeterministic(t *testing.T) {
 	sizes := make(map[int]bool)
 	for i := 0; i < 100; i++ {
 		q := makeQuery("example.com.", dns.TypeA)
-		out := m.PrepareUpstreamQuery(q, "upstream1", true)
+		out := m.PrepareUpstreamQuery(q, "upstream1", TransportTLS)
 		if err := out.Pack(); err != nil {
 			t.Fatalf("pack (iteration %d): %v", i, err)
 		}
@@ -1777,7 +1787,7 @@ func TestPadding_ClientResponse_IsNonDeterministic(t *testing.T) {
 	for i := 0; i < 100; i++ {
 		resp := new(dns.Msg)
 		resp.Response = true
-		m.PrepareClientResponse(resp, true, true, true)
+		m.PrepareClientResponse(resp, TransportTLS, true, true)
 		if err := resp.Pack(); err != nil {
 			t.Fatalf("pack (iteration %d): %v", i, err)
 		}
@@ -1801,7 +1811,7 @@ func TestPrepareUpstreamQueryRandomisesID(t *testing.T) {
 
 	seen := make(map[uint16]int)
 	for i := 0; i < 64; i++ {
-		out := m.PrepareUpstreamQuery(q, "9.9.9.9:853", false)
+		out := m.PrepareUpstreamQuery(q, "9.9.9.9:853", TransportUDP)
 		if out.ID == q.ID {
 			t.Fatalf("upstream query reused the client transaction ID 0x%04x", q.ID)
 		}
@@ -1891,6 +1901,118 @@ func TestClientRequestsDNSSECFromWire(t *testing.T) {
 		}
 		if got := ClientRequestsDNSSEC(w); got != do {
 			t.Errorf("ClientRequestsDNSSEC() = %v for a wire query with DO=%v", got, do)
+		}
+	}
+}
+
+// --- RFC 7871 s6: malformed ECS in a query ---
+
+// ecsQueryFromHex parses example.com/A with one OPT record holding the given
+// ECS option RDATA (hex), as a listener would.
+func ecsQueryFromHex(t *testing.T, ecs string) (*dns.Msg, error) {
+	t.Helper()
+	opt := fmt.Sprintf("0008%04x%s", len(ecs)/2, ecs)
+	raw, err := hex.DecodeString("123401000001000000000001076578616d706c6503636f6d0000010001" +
+		fmt.Sprintf("00002904d000008000%04x", len(opt)/2) + opt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &dns.Msg{Data: raw}
+	return m, m.Unpack()
+}
+
+func TestQueryECSMalformed(t *testing.T) {
+	for _, tc := range []struct {
+		name, ecs string
+		malformed bool
+	}{
+		{"IPv4 /24", "00011800cb0071", false},
+		{"IPv4 /20 masked", "00011400cb0070", false},
+		{"IPv4 /0", "00010000", false},
+		{"IPv6 /0", "00020000", false},
+		{"IPv6 /36 masked", "0002240020010db8f0", false},
+		{"IPv6 /128", "00028000" + "20010db8000000000000000000000001", false},
+		{"FAMILY 0", "00000000", true},
+		{"non-zero SCOPE", "00011818cb0071", true},
+		{"host bits past /20", "00011400cb0071", true},
+		{"IPv6 host bits past /36", "0002240020010db8ff", true},
+		// SOURCE 250: the library's 8-bit (250+7)/8 wraps to 0 octets.
+		{"IPv4 SOURCE /250", "0001fa00", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q, err := ecsQueryFromHex(t, tc.ecs)
+			if err != nil {
+				t.Fatalf("library does not parse it: %v", err)
+			}
+			if got := QueryECSMalformed(q); got != tc.malformed {
+				t.Errorf("QueryECSMalformed = %v, want %v", got, tc.malformed)
+			}
+		})
+	}
+	// The library rejects these itself: the listener answers FORMERR from
+	// formErrReply.
+	for _, ecs := range []string{"000118", "00031800c00002", "00012100cb00710001", "00011800cb00"} {
+		if _, err := ecsQueryFromHex(t, ecs); err == nil {
+			t.Errorf("library parses ECS %s; QueryECSMalformed would need to judge it", ecs)
+		}
+	}
+}
+
+func TestOPTRecordCount(t *testing.T) {
+	q := makeQuery("example.com.", dns.TypeA)
+	if n := OPTRecordCount(q); n != 0 {
+		t.Errorf("no EDNS: %d", n)
+	}
+	q.UDPSize = 1232
+	if n := OPTRecordCount(q); n != 1 {
+		t.Errorf("one OPT record: %d", n)
+	}
+	raw, _ := hex.DecodeString("123401000001000100000001076578616d706c6503636f6d0000010001" +
+		"00002904d0000080000000" + "00002904d0000080000000")
+	m := &dns.Msg{Data: raw}
+	if err := m.Unpack(); err != nil {
+		t.Fatal(err)
+	}
+	if n := OPTRecordCount(m); n != 2 {
+		t.Errorf("OPT in the answer and additional sections: %d, want 2", n)
+	}
+}
+
+func TestKeepaliveTimeout_Capped(t *testing.T) {
+	for sec, want := range map[int]uint16{0: 0, 120: 1200, 6553: 65530, 6554: 65535, 100000: 65535} {
+		if got := keepaliveTimeout(sec); got != want {
+			t.Errorf("keepaliveTimeout(%d) = %d, want %d", sec, got, want)
+		}
+	}
+}
+
+func TestTransportSpecificOptions(t *testing.T) {
+	cfg := defaultTestConfig()
+	cfg.Privacy.Padding.UpstreamPadding = true
+	m := NewMiddleware(cfg)
+	for _, tc := range []struct {
+		tr                 Transport
+		keepalive, padding bool
+	}{
+		{TransportUDP, false, false},
+		{TransportTCP, true, false}, // RFC 7830 s6: unencrypted
+		{TransportTLS, true, true},
+		{TransportHTTPS, false, true}, // RFC 8484 s10
+	} {
+		up := m.PrepareUpstreamQuery(makeQuery("example.com.", dns.TypeA), "u", tc.tr)
+		if got := findPseudoType[*dns.TCPKEEPALIVE](up) != nil; got != tc.keepalive {
+			t.Errorf("upstream transport %d: keepalive %v, want %v", tc.tr, got, tc.keepalive)
+		}
+		if got := findPseudoType[*dns.PADDING](up) != nil; got != tc.padding {
+			t.Errorf("upstream transport %d: padding %v, want %v", tc.tr, got, tc.padding)
+		}
+		resp := makeQuery("example.com.", dns.TypeA)
+		m.PrepareClientResponse(resp, tc.tr, true, true)
+		if got := findPseudoType[*dns.TCPKEEPALIVE](resp) != nil; got != tc.keepalive {
+			t.Errorf("client transport %d: keepalive %v, want %v", tc.tr, got, tc.keepalive)
+		}
+		if got := findPseudoType[*dns.PADDING](resp) != nil; got != tc.padding {
+			t.Errorf("client transport %d: padding %v, want %v", tc.tr, got, tc.padding)
 		}
 	}
 }

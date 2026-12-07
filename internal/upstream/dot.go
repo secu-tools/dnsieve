@@ -28,6 +28,7 @@ type DoTClient struct {
 	address     string
 	displayAddr string
 	tlsConfig   *tls.Config
+	tls         *tlsState
 	// pool holds the TLS connections and owns the address they point at.
 	pool *dotPool
 	// resolver is non-nil when TTL- or interval-based re-resolution is
@@ -48,7 +49,8 @@ type DoTClient struct {
 // renewPercent is the percentage of the TTL/interval remaining that triggers
 // a background re-resolution (from cache.renew_percent); 0 disables it.
 // logger receives debug messages when the upstream IP is re-resolved (nil = silent).
-func NewDoTClient(address string, verifyCert bool, ipFamily string, resolveMode int, renewPercent int, logger *logging.Logger, bootstrapIPs ...string) (*DoTClient, error) {
+// tlsOpts is how the client checks and negotiates TLS.
+func NewDoTClient(address string, tlsOpts TLSOptions, ipFamily string, resolveMode int, renewPercent int, logger *logging.Logger, bootstrapIPs ...string) (*DoTClient, error) {
 	if address == "" {
 		return nil, fmt.Errorf("empty DoT address")
 	}
@@ -56,12 +58,13 @@ func NewDoTClient(address string, verifyCert bool, ipFamily string, resolveMode 
 	// Extract hostname for TLS ServerName, adding the default port if absent.
 	address, host, port := addrWithDefaultPort(address, defaultDoTPort)
 
-	tlsCfg := newUpstreamTLSConfig(host, verifyCert)
+	tlsCfg, state := newUpstreamTLSConfig(address, host, tlsOpts, logger)
 
 	client := &DoTClient{
 		address:     address,
 		displayAddr: address,
 		tlsConfig:   tlsCfg,
+		tls:         state,
 	}
 	client.pool = newDotPool(effectiveMaxIdleConns(), defaultIdleTimeout, client.dial)
 
@@ -167,6 +170,10 @@ func shortNetError(err error) error {
 	}
 	return err
 }
+
+// NegotiatedTLS summarises the most recent TLS handshake, e.g.
+// "TLS 1.3, X25519MLKEM768, TLS_AES_128_GCM_SHA256"; "" before the first.
+func (c *DoTClient) NegotiatedTLS() string { return c.tls.negotiated() }
 
 // String returns the configured address for this DoT client (hostname:port as
 // specified in the configuration, not the resolved IP used for dialling).

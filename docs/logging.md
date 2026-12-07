@@ -116,7 +116,8 @@ One element per upstream server that was queried.
 | `slow`          | boolean | optional | `true` when `duration_ms` exceeds `slow_upstream_ms` |
 | `rcode`         | string  | optional | DNS response code (`NOERROR`, `NXDOMAIN`, ...). Absent when the upstream returned an error. |
 | `blocked`       | boolean | optional | Upstream returned a blocked/sink-hole response       |
-| `servfail`      | boolean | optional | Upstream returned SERVFAIL or timed out              |
+| `block_signal`  | string  | optional | The `block_signals` entry that matched, e.g. `nxdomain_no_soa`. Only when `blocked` is `true`. |
+| `servfail`      | boolean | optional | Upstream failed: error, timeout, or an unmatched rcode other than NOERROR/NXDOMAIN ([details](protocol.md#block-detection)) |
 | `dnssec`        | boolean | optional | Response carries DNSSEC data (RRSIG records or AD=1) |
 | `resolved_ips`  | array   | optional | Resolved IP addresses in the answer section          |
 | `answer_count`  | number  | optional | Number of records in the answer section              |
@@ -145,7 +146,7 @@ One element per upstream server that was queried.
 | `blocked`                      | boolean | optional | Cached entry is a blocked response               |
 | `whitelisted`                  | boolean | optional | Cached entry was whitelisted                     |
 | `background_refresh_triggered` | boolean | optional | A background re-query was queued (stale-while-revalidate) |
-| `dnssec`                       | boolean | optional | Cached entry includes DNSSEC records             |
+| `dnssec`                       | boolean | optional | Cached entry carries DNSSEC data (RRSIG records or AD=1) |
 
 #### `dns.response`
 
@@ -296,7 +297,7 @@ the response sent to the client.
   "level": "INFO",
   "type": "dns_query",
   "module": "server",
-  "message": "evil.example.com. A -> blocked by dns.quad9.net:53",
+  "message": "evil.example.com. A -> blocked by dns.quad9.net:53 (ede:15)",
   "dns": {
     "request": {
       "ip": "192.168.1.10",
@@ -318,6 +319,7 @@ the response sent to the client.
         "duration_ms": 38,
         "rcode": "NOERROR",
         "blocked": true,
+        "block_signal": "ede:15",
         "answer_count": 1,
         "ede_code": 15,
         "ede_text": "Blocked (dns.quad9.net)"

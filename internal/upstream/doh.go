@@ -22,6 +22,7 @@ import (
 type DoHClient struct {
 	url        string
 	httpClient *http.Client
+	tls        *tlsState
 	// resolver is non-nil when TTL- or interval-based re-resolution is
 	// configured. The transport's DialContext uses it to obtain the current
 	// resolved IP whenever a new TCP connection is needed.
@@ -41,7 +42,8 @@ type DoHClient struct {
 // renewPercent is the percentage of the TTL/interval remaining that triggers
 // a background re-resolution (from cache.renew_percent); 0 disables it.
 // logger receives debug messages when the upstream IP is re-resolved (nil = silent).
-func NewDoHClient(rawURL string, verifyCert bool, ipFamily string, resolveMode int, renewPercent int, logger *logging.Logger, bootstrapIPs ...string) (*DoHClient, error) {
+// tlsOpts is how the client checks and negotiates TLS.
+func NewDoHClient(rawURL string, tlsOpts TLSOptions, ipFamily string, resolveMode int, renewPercent int, logger *logging.Logger, bootstrapIPs ...string) (*DoHClient, error) {
 	if rawURL == "" {
 		return nil, fmt.Errorf("empty DoH URL")
 	}
@@ -50,8 +52,9 @@ func NewDoHClient(rawURL string, verifyCert bool, ipFamily string, resolveMode i
 	// limits only bite when an upstream falls back to HTTP/1.1. Sized to match
 	// the DoT pool; see defaultMaxIdleConns.
 	maxIdle := effectiveMaxIdleConns()
+	tlsCfg, state := newUpstreamTLSConfig(rawURL, "", tlsOpts, logger)
 	transport := &http.Transport{
-		TLSClientConfig:       newUpstreamTLSConfig("", verifyCert),
+		TLSClientConfig:       tlsCfg,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          maxIdle * 3,
 		MaxIdleConnsPerHost:   maxIdle,
@@ -65,7 +68,13 @@ func NewDoHClient(rawURL string, verifyCert bool, ipFamily string, resolveMode i
 		httpClient: &http.Client{
 			Transport: transport,
 			Timeout:   10 * time.Second,
+			// Redirects are not followed: a 307 or 308 resends the query body
+			// to the Location, which the http:// rule, verify_certificates and
+			// cert_sha256 were never checked against (RFC 8484 s5). Query
+			// reports the 3xx as an unexpected HTTP status.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
+		tls: state,
 	}
 
 	if len(bootstrapIPs) > 0 {
@@ -220,6 +229,10 @@ func (c *DoHClient) Close() {
 		t.CloseIdleConnections()
 	}
 }
+
+// NegotiatedTLS summarises the most recent TLS handshake, e.g.
+// "TLS 1.3, X25519MLKEM768, TLS_AES_128_GCM_SHA256"; "" before the first.
+func (c *DoHClient) NegotiatedTLS() string { return c.tls.negotiated() }
 
 func (c *DoHClient) String() string {
 	return c.url

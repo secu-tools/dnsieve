@@ -640,7 +640,7 @@ func TestPoolHonoursConfiguredCap(t *testing.T) {
 	t.Cleanup(func() { SetMaxIdleConns(0) })
 	SetMaxIdleConns(3)
 
-	c, err := NewDoTClient("192.0.2.1:853", true, "auto", resolveDisabled, 0, nil)
+	c, err := NewDoTClient("192.0.2.1:853", TLSOptions{}, "auto", resolveDisabled, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

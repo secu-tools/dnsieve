@@ -26,8 +26,11 @@ var errQuestionMismatch = errors.New("response question does not match the query
 
 // Result holds the outcome of a single upstream query.
 type Result struct {
-	Index      int
-	Client     string
+	Index  int
+	Client string
+	// Name identifies the upstream in text sent to DNS clients
+	// (UpstreamOptions.Name).
+	Name       string
 	Msg        *dns.Msg
 	Inspect    dnsmsg.InspectResult
 	Err        error
@@ -44,7 +47,9 @@ func (r *Result) OK() bool {
 // Resolver fans out DNS queries to multiple upstream servers and
 // applies the block-consensus logic.
 type Resolver struct {
-	clients       []Client
+	clients []Client
+	// upstreams[i] holds the options of clients[i], with every field set.
+	upstreams     []UpstreamOptions
 	timeout       time.Duration
 	minWait       time.Duration
 	slowThreshold time.Duration
@@ -64,6 +69,26 @@ type Client interface {
 	Close()
 }
 
+// UpstreamOptions are the settings a Resolver applies to one upstream.
+type UpstreamOptions struct {
+	// Signals decide when a response is a block; nil uses the default set.
+	Signals *dnsmsg.BlockSignals
+	// Name identifies the upstream in text sent to DNS clients, the EDE of
+	// a blocked reply. "" uses the client's full address.
+	Name string
+}
+
+// withDefaults fills the unset fields of o for client c.
+func (o UpstreamOptions) withDefaults(c Client) UpstreamOptions {
+	if o.Signals == nil {
+		o.Signals = dnsmsg.DefaultBlockSignals()
+	}
+	if o.Name == "" {
+		o.Name = c.String()
+	}
+	return o
+}
+
 // NewResolver creates a resolver from the given config.
 func NewResolver(cfg *config.Config, logger *logging.Logger) (*Resolver, error) {
 	bootstrapIPs := ParseBootstrapDNSAddrs(cfg.UpstreamSettings.BootstrapDNS)
@@ -74,19 +99,34 @@ func NewResolver(cfg *config.Config, logger *logging.Logger) (*Resolver, error) 
 	resolveMode := cfg.UpstreamSettings.UpstreamTTL
 	renewPercent := cfg.Cache.RenewPercent
 	clients := make([]Client, 0, len(cfg.Upstream))
+	upstreams := make([]UpstreamOptions, 0, len(cfg.Upstream))
 	for _, u := range cfg.Upstream {
-		verifyCert := u.ShouldVerifyCert(cfg.UpstreamSettings.VerifyCertificates)
-		c, err := newClient(u, verifyCert, bootstrapIPs, ipFamily, resolveMode, renewPercent, logger)
+		sig, err := u.ParseBlockSignals()
 		if err != nil {
+			closeClients(clients)
+			return nil, fmt.Errorf("upstream %s: %w", u.Address, err)
+		}
+		var opts TLSOptions
+		if u.Protocol != "udp" {
+			if opts, err = NewTLSOptions(cfg.UpstreamTLS(u)); err != nil {
+				closeClients(clients)
+				return nil, fmt.Errorf("upstream %s: tls: %w", u.Address, err)
+			}
+		}
+		c, err := NewClient(u, opts, bootstrapIPs, ipFamily, resolveMode, renewPercent, logger)
+		if err != nil {
+			closeClients(clients)
 			return nil, fmt.Errorf("upstream %s: %w", u.Address, err)
 		}
 		clients = append(clients, c)
+		upstreams = append(upstreams, UpstreamOptions{Signals: sig, Name: strings.TrimSpace(u.Name)}.withDefaults(c))
 	}
 
 	slowThreshold := time.Duration(cfg.Logging.SlowUpstreamMS) * time.Millisecond
 
 	return &Resolver{
 		clients:       clients,
+		upstreams:     upstreams,
 		timeout:       time.Duration(cfg.UpstreamSettings.TimeoutMS) * time.Millisecond,
 		minWait:       time.Duration(cfg.UpstreamSettings.MinWaitMS) * time.Millisecond,
 		slowThreshold: slowThreshold,
@@ -95,22 +135,53 @@ func NewResolver(cfg *config.Config, logger *logging.Logger) (*Resolver, error) 
 	}, nil
 }
 
-// NewResolverFromClients creates a resolver directly from client instances.
-// This is primarily useful for testing.
+// NewResolverFromClients creates a resolver directly from client instances,
+// every one with the default options. This is primarily useful for testing.
 func NewResolverFromClients(clients []Client, timeout, minWait time.Duration, logger *logging.Logger) *Resolver {
+	return NewResolverFromClientsWithOptions(clients, nil, nil, timeout, minWait, logger)
+}
+
+// NewResolverFromClientsWithOptions is NewResolverFromClients with the
+// options of each client: opts[i] belongs to clients[i], and a missing entry
+// or unset field uses the default. m is the EDNS middleware
+// (edns.NewMiddleware); nil uses the default policy.
+func NewResolverFromClientsWithOptions(clients []Client, opts []UpstreamOptions, m *edns.Middleware, timeout, minWait time.Duration, logger *logging.Logger) *Resolver {
+	upstreams := make([]UpstreamOptions, len(clients))
+	for i, c := range clients {
+		if i < len(opts) {
+			upstreams[i] = opts[i]
+		}
+		upstreams[i] = upstreams[i].withDefaults(c)
+	}
+	if m == nil {
+		m = defaultMiddleware()
+	}
 	return &Resolver{
 		clients:       clients,
+		upstreams:     upstreams,
 		timeout:       timeout,
 		minWait:       minWait,
 		slowThreshold: 200 * time.Millisecond,
 		logger:        logger,
+		edns:          m,
 	}
+}
+
+// defaultMiddleware is the EDNS middleware of a resolver built without a
+// config: the default privacy policy. Every resolver needs one, since it is
+// what sets DO=1 on upstream queries.
+func defaultMiddleware() *edns.Middleware {
+	return edns.NewMiddleware(config.DefaultConfig())
 }
 
 // Close releases the connections held by every upstream client. Callers that
 // build a Resolver for bounded work must call this.
 func (r *Resolver) Close() {
-	for _, c := range r.clients {
+	closeClients(r.clients)
+}
+
+func closeClients(clients []Client) {
+	for _, c := range clients {
 		c.Close()
 	}
 }
@@ -133,13 +204,18 @@ func normalizeDomain(name string) string {
 	return name
 }
 
-// isClientTCP returns true if the upstream client uses TCP-based transport.
-func isClientTCP(c Client) bool {
+// clientTransport is the transport an upstream client queries over, which
+// decides the transport-specific EDNS options of its queries (see
+// edns.Transport). A plain client is UDP: it adds no keepalive (RFC 7828 is a
+// MAY) and no padding (RFC 7830 s6) even when it retries over TCP.
+func clientTransport(c Client) edns.Transport {
 	switch c.(type) {
-	case *DoTClient, *DoHClient:
-		return true
+	case *DoTClient:
+		return edns.TransportTLS
+	case *DoHClient:
+		return edns.TransportHTTPS
 	default:
-		return false
+		return edns.TransportUDP
 	}
 }
 
@@ -156,13 +232,14 @@ func clientProtocol(c Client) string {
 	}
 }
 
-// newClient creates the appropriate upstream client for a server config.
-func newClient(srv config.UpstreamServer, verifyCert bool, bootstrapIPs []string, ipFamily string, resolveMode int, renewPercent int, logger *logging.Logger) (Client, error) {
+// NewClient creates the client for an upstream server.
+// opts applies to a DoH or DoT client.
+func NewClient(srv config.UpstreamServer, opts TLSOptions, bootstrapIPs []string, ipFamily string, resolveMode int, renewPercent int, logger *logging.Logger) (Client, error) {
 	switch srv.Protocol {
 	case "doh":
-		return NewDoHClient(srv.Address, verifyCert, ipFamily, resolveMode, renewPercent, logger, bootstrapIPs...)
+		return NewDoHClient(srv.Address, opts, ipFamily, resolveMode, renewPercent, logger, bootstrapIPs...)
 	case "dot":
-		return NewDoTClient(srv.Address, verifyCert, ipFamily, resolveMode, renewPercent, logger, bootstrapIPs...)
+		return NewDoTClient(srv.Address, opts, ipFamily, resolveMode, renewPercent, logger, bootstrapIPs...)
 	case "udp":
 		return NewPlainClient(srv.Address)
 	default:
@@ -180,6 +257,12 @@ type FanOutResult struct {
 	Blocked bool
 	// BlockedBy is the upstream address that signalled the block (empty if from cache).
 	BlockedBy string
+	// BlockedByName names the same upstream for text sent to DNS clients:
+	// its configured name, or else its full address. Empty if from cache.
+	BlockedByName string
+	// BlockSignal is the block signal of BlockedBy that matched, e.g.
+	// "nxdomain_no_soa". Empty unless Blocked.
+	BlockSignal string
 	// AllResponded is true if every upstream returned a valid response.
 	AllResponded bool
 	// Cacheable is true if the result should be cached.
@@ -203,11 +286,7 @@ func (r *Resolver) resolveUpstream(ctx context.Context, idx int, c Client, query
 	}
 
 	// RFC 6891: rebuild OPT record from scratch for upstream
-	isTCP := isClientTCP(c)
-	upstreamQuery := query
-	if r.edns != nil {
-		upstreamQuery = r.edns.PrepareUpstreamQuery(query, c.String(), isTCP)
-	}
+	upstreamQuery := r.edns.PrepareUpstreamQuery(query, c.String(), clientTransport(c))
 
 	start := time.Now()
 	resp, err := c.Query(ctx, upstreamQuery)
@@ -231,25 +310,26 @@ func (r *Resolver) resolveUpstream(ctx context.Context, idx int, c Client, query
 	// RFC 7873: update per-upstream cookie state immediately after receiving
 	// the response so that the correct upstream address is recorded. This must
 	// happen before result aggregation, where the address is no longer tracked.
-	if err == nil && resp != nil && r.edns != nil {
+	if err == nil && resp != nil {
 		r.edns.ProcessResponseCookieOnly(resp, c.String())
 	}
 
 	var inspect dnsmsg.InspectResult
 	if err == nil && resp != nil {
-		inspect = dnsmsg.InspectResponse(resp)
+		inspect = r.upstreams[idx].Signals.Inspect(resp)
 	} else {
 		inspect = dnsmsg.InspectResult{ServFail: true}
 	}
 
 	if r.logger.DebugEnabled() {
-		r.logger.Debugf("Upstream[%d] %s: blocked=%v servfail=%v rcode=%d err=%v",
-			idx, c, inspect.Blocked, inspect.ServFail, inspect.Rcode, err)
+		r.logger.Debugf("Upstream[%d] %s: blocked=%v signal=%q servfail=%v rcode=%d err=%v",
+			idx, c, inspect.Blocked, inspect.BlockSignal, inspect.ServFail, inspect.Rcode, err)
 	}
 
 	res := &Result{
 		Index:      idx,
 		Client:     c.String(),
+		Name:       r.upstreams[idx].Name,
 		Msg:        resp,
 		Inspect:    inspect,
 		Err:        err,
@@ -421,6 +501,8 @@ func (r *Resolver) selectResult(results []*Result) *FanOutResult {
 		out.BestResponse = blockedResult.Msg
 		out.Blocked = true
 		out.BlockedBy = blockedResult.Client
+		out.BlockedByName = blockedResult.Name
+		out.BlockSignal = blockedResult.Inspect.BlockSignal
 		out.Cacheable = out.AllResponded
 		return out
 	}

@@ -7,6 +7,7 @@ package speed
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -16,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"codeberg.org/miekg/dns"
 	"codeberg.org/miekg/dns/dnsutil"
@@ -46,11 +48,15 @@ var DefaultTestDomains = []string{
 // DomainResult holds the diagnostic outcome for a single domain query.
 type DomainResult struct {
 	Domain      string
-	Status      string        // OK, NXDOMAIN, BLOCKED, NODATA, SERVFAIL, REFUSED, CERT_ERR, CONN_ERR, ERROR, RCODEn
+	QType       uint16        // record type queried, e.g. dns.TypeA
+	Status      string        // OK, NXDOMAIN, BLOCKED, NODATA, SERVFAIL, REFUSED, TIMEOUT, CERT_ERR, CONN_ERR, ERROR, RCODEn
 	Latency     time.Duration // single round-trip from query send to response receipt; zero on transport error
 	DNSSEC      bool          // true if the response carries DNSSEC data (AD bit or RRSIG)
 	EDECode     string        // non-empty when an EDE option is present, e.g. "15:Blocked"
+	BlockSignal string        // the upstream's configured block signal that matched; empty unless blocked
 	ResolvedIPs []string      // A or AAAA addresses from the answer section; nil when no IPs were returned
+	Answers     []string      // other answer records as "TYPE rdata"; only filled for non-A/AAAA queries
+	Error       string        // why the query failed; only set for TIMEOUT, CERT_ERR, CONN_ERR and ERROR
 }
 
 // ServerResult holds the test results for a single upstream server.
@@ -65,6 +71,7 @@ type ServerResult struct {
 	MaxLatency       time.Duration
 	DNSErrors        int
 	ConnErrors       int
+	Timeouts         int // queries with no response in time (not counted in ConnErrors)
 	CertErrors       int
 	TotalQueries     int
 	SuccessCount     int
@@ -75,31 +82,44 @@ type ServerResult struct {
 	DNSSECAware      int           // responses with DNSSEC data (AD bit or RRSIG)
 	BootstrapLatency time.Duration // round-trip for bootstrap DNS hostname resolution; 0 for IP/UDP upstreams
 	BootstrapIP      string        // resolved IP of the upstream hostname; empty for IP/UDP upstreams
+	TLS              string        // what the last TLS handshake negotiated; empty for UDP or before one
+
+	// blockSignals classifies responses the way the proxy does for this
+	// upstream (its block_signals setting). nil uses the default set.
+	blockSignals *dnsmsg.BlockSignals
 }
 
-// RunInteractiveTest runs the speed test in interactive (CLI) mode.
-// Output goes to stderr so it is visible immediately.
-func RunInteractiveTest(cfg *config.Config, domains []string) {
-	usingDefaults := len(domains) == 0
+// RunInteractiveTest runs the speed test in interactive (CLI) mode. Each
+// entry is "domain" or "domain/TYPE+TYPE" (see ParseTargets); no entries
+// tests DefaultTestDomains. Output goes to stderr so it is visible
+// immediately. An invalid entry returns an error before any query is sent.
+func RunInteractiveTest(cfg *config.Config, entries []string) error {
+	usingDefaults := len(entries) == 0
 	if usingDefaults {
-		domains = DefaultTestDomains
+		entries = DefaultTestDomains
+	}
+	targets, err := ParseTargets(entries, speedIPFamily(cfg))
+	if err != nil {
+		return err
 	}
 
 	fmt.Fprintln(os.Stderr, "DNSieve Upstream Speed Test")
 	fmt.Fprintln(os.Stderr, "===========================")
-	fmt.Fprintf(os.Stderr, "Testing %d upstream server(s) with %d domain(s)...\n", len(cfg.Upstream), len(domains))
+	fmt.Fprintf(os.Stderr, "Testing %d upstream server(s) with %d domain(s), %d queries each...\n",
+		len(cfg.Upstream), len(targets), queryCount(targets))
 	if usingDefaults {
 		fmt.Fprintln(os.Stderr, "Domains (built-in defaults):")
 	} else {
 		fmt.Fprintln(os.Stderr, "Domains (user-supplied):")
 	}
-	for _, d := range domains {
-		fmt.Fprintf(os.Stderr, "  %s\n", d)
+	for _, t := range targets {
+		fmt.Fprintf(os.Stderr, "  %s\n", t)
 	}
 	fmt.Fprintln(os.Stderr)
 
-	results := runTests(cfg, domains)
+	results := runTargets(cfg, targets)
 	printResults(results, os.Stderr)
+	return nil
 }
 
 // RunStartupTest runs a brief speed test at startup and logs results.
@@ -114,9 +134,15 @@ func RunStartupTest(cfg *config.Config, logger *logging.Logger) {
 				r.MinLatency.Round(time.Millisecond), r.MaxLatency.Round(time.Millisecond),
 				r.SuccessCount, r.TotalQueries)
 		}
+		if r.TLS != "" {
+			logger.Infof("Speed test: %s TLS: %s", r.Address, r.TLS)
+		}
 
 		if r.AvgLatency > 500*time.Millisecond && r.SuccessCount > 0 {
 			logger.Warnf("Upstream %s is slow (avg %v) -- this may impact DNS resolution speed", r.Address, r.AvgLatency.Round(time.Millisecond))
+		}
+		if r.Timeouts > 0 {
+			logger.Warnf("Upstream %s had %d timeout(s) during speed test", r.Address, r.Timeouts)
 		}
 		if r.ConnErrors > 0 {
 			logger.Warnf("Upstream %s had %d connection error(s) during speed test", r.Address, r.ConnErrors)
@@ -136,34 +162,56 @@ func RunStartupTest(cfg *config.Config, logger *logging.Logger) {
 	}
 }
 
+func speedIPFamily(cfg *config.Config) string {
+	if cfg.UpstreamSettings.BootstrapIPFamily == "" {
+		return "auto"
+	}
+	return cfg.UpstreamSettings.BootstrapIPFamily
+}
+
+// runTests queries each domain once, with A (or AAAA when
+// bootstrap_ip_family is ipv6). The startup test uses it.
 func runTests(cfg *config.Config, domains []string) []ServerResult {
+	qtype := familyQueryType(speedIPFamily(cfg))
+	targets := make([]Target, len(domains))
+	for i, d := range domains {
+		targets[i] = Target{Domain: d, Types: []uint16{qtype}}
+	}
+	return runTargets(cfg, targets)
+}
+
+func runTargets(cfg *config.Config, targets []Target) []ServerResult {
 	var results []ServerResult
 
 	bootstrapDNS := cfg.UpstreamSettings.BootstrapDNS
-	ipFamily := cfg.UpstreamSettings.BootstrapIPFamily
-	if ipFamily == "" {
-		ipFamily = "auto"
-	}
+	ipFamily := speedIPFamily(cfg)
 
 	for _, u := range cfg.Upstream {
-		verifyCert := u.ShouldVerifyCert(cfg.UpstreamSettings.VerifyCertificates)
-		r := testServer(u, verifyCert, bootstrapDNS, ipFamily, domains)
+		// Test with the TLS settings the proxy would use for this upstream.
+		r := testServer(u, cfg.UpstreamTLS(u), bootstrapDNS, ipFamily, targets)
 		results = append(results, r)
 	}
 
 	return results
 }
 
-func testServer(srv config.UpstreamServer, verifyCert bool, bootstrapDNS, ipFamily string, domains []string) ServerResult {
+func testServer(srv config.UpstreamServer, tlsCfg config.ClientTLS, bootstrapDNS, ipFamily string, targets []Target) ServerResult {
 	r := ServerResult{
 		Address:  srv.Address,
 		Protocol: srv.Protocol,
 	}
 
+	signals, err := srv.ParseBlockSignals()
+	if err != nil {
+		r.Errors = append(r.Errors, fmt.Sprintf("invalid block_signals: %v", err))
+		return r
+	}
+	r.blockSignals = signals
+
 	r.ResolveOK = checkBootstrapResolve(&r, srv, bootstrapDNS, ipFamily)
 
 	bootstrapIPs := upstream.ParseBootstrapDNSAddrs(bootstrapDNS)
-	client, err := createClient(srv, verifyCert, bootstrapIPs, ipFamily)
+	client, err := createClient(srv, tlsCfg, bootstrapIPs, ipFamily)
 	if err != nil {
 		r.Errors = append(r.Errors, fmt.Sprintf("client creation failed: %v", err))
 		return r
@@ -172,8 +220,13 @@ func testServer(srv config.UpstreamServer, verifyCert bool, bootstrapDNS, ipFami
 	// for every configured upstream.
 	defer client.Close()
 
-	for _, domain := range domains {
-		queryDomain(&r, client, domain, ipFamily)
+	for _, t := range targets {
+		for _, qtype := range t.Types {
+			queryDomainType(&r, client, t.Domain, qtype)
+		}
+	}
+	if c, ok := client.(interface{ NegotiatedTLS() string }); ok {
+		r.TLS = c.NegotiatedTLS()
 	}
 
 	computeStats(&r)
@@ -205,20 +258,14 @@ func checkBootstrapResolve(r *ServerResult, srv config.UpstreamServer, bootstrap
 	return true
 }
 
-// queryDomain queries a single domain against the upstream client and records
-// the result.  ipFamily controls the record type: "ipv6" uses TypeAAAA, all
-// other values (including "", "auto", "ipv4") use TypeA.
+// queryDomainType queries one record type of a domain against the upstream
+// client and records the result.
 //
 // Latency in the resulting DomainResult is the single end-to-end round-trip
 // measured from immediately before client.Query is called to immediately after
 // it returns.  Context creation and query assembly are not included.
-func queryDomain(r *ServerResult, client upstream.Client, domain, ipFamily string) {
+func queryDomainType(r *ServerResult, client upstream.Client, domain string, qtype uint16) {
 	r.TotalQueries++
-
-	qtype := dns.TypeA
-	if ipFamily == "ipv6" {
-		qtype = dns.TypeAAAA
-	}
 
 	query := new(dns.Msg)
 	dnsutil.SetQuestion(query, dnsutil.Fqdn(domain), qtype)
@@ -233,26 +280,43 @@ func queryDomain(r *ServerResult, client upstream.Client, domain, ipFamily strin
 	// Latency is measured as the single round-trip from query send to response
 	// receipt.  Context creation and query assembly are excluded from the timing
 	// window deliberately.
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), speedQueryTimeout)
 	start := time.Now()
 	resp, err := client.Query(ctx, query)
 	elapsed := time.Since(start)
 	cancel()
 
 	if err != nil {
-		classifyError(r, domain, err)
+		classifyError(r, domain, qtype, err)
 		return
 	}
 
-	dr := buildDomainResult(domain, resp, elapsed)
+	dr := classifyDomainResult(domain, resp, elapsed, r.blockSignals)
+	dr.QType = qtype
+	if qtype != dns.TypeA && qtype != dns.TypeAAAA {
+		dr.Answers = extractAnswerRecords(resp)
+	}
 	r.DomainResults = append(r.DomainResults, dr)
 	applyDomainResult(r, dr)
 }
 
-func classifyError(r *ServerResult, domain string, err error) {
+// speedQueryTimeout bounds each speed test query. A variable so tests can
+// shorten it.
+var speedQueryTimeout = 5 * time.Second
+
+// classifyError records a query that got no DNS response. Timeouts are
+// checked first: their text can also look like a TLS or connection error
+// ("net/http: TLS handshake timeout").
+func classifyError(r *ServerResult, domain string, qtype uint16, err error) {
 	errStr := err.Error()
-	dr := DomainResult{Domain: domain}
+	dr := DomainResult{Domain: domain, QType: qtype, Error: errStr}
 	switch {
+	case isTimeout(err):
+		r.Timeouts++
+		dr.Status = "TIMEOUT"
+		if errors.Is(err, context.DeadlineExceeded) {
+			dr.Error = fmt.Sprintf("no response within %v", speedQueryTimeout)
+		}
 	case isCertError(errStr):
 		r.CertErrors++
 		dr.Status = "CERT_ERR"
@@ -266,15 +330,16 @@ func classifyError(r *ServerResult, domain string, err error) {
 	r.DomainResults = append(r.DomainResults, dr)
 }
 
-// buildDomainResult classifies a DNS response into a DomainResult using the
-// shared InspectResponse logic from the dnsmsg package.
-func buildDomainResult(domain string, resp *dns.Msg, elapsed time.Duration) DomainResult {
-	ir := dnsmsg.InspectResponse(resp)
+// classifyDomainResult classifies a DNS response into a DomainResult with the
+// upstream's block signals, the same way the proxy classifies it.
+func classifyDomainResult(domain string, resp *dns.Msg, elapsed time.Duration, signals *dnsmsg.BlockSignals) DomainResult {
+	ir := signals.Inspect(resp)
 	dr := DomainResult{
 		Domain:      domain,
 		Latency:     elapsed,
 		DNSSEC:      ir.HasDNSSEC,
 		EDECode:     extractEDECode(resp),
+		BlockSignal: ir.BlockSignal,
 		ResolvedIPs: extractAnswerIPs(resp),
 	}
 	setDomainStatus(&dr, resp, ir)
@@ -296,25 +361,45 @@ func extractAnswerIPs(msg *dns.Msg) []string {
 	return ips
 }
 
-// setDomainStatus assigns Status on dr based on the inspection result.
-// SERVFAIL responses with an EDE InfoCode indicating blocking are classified
-// as BLOCKED rather than SERVFAIL (covers Quad9-style SERVFAIL blocks).
-// Other failures (FORMERR, NOTIMP, ...) report their own rcode.
+// Limits for the answer lines printed under a non-A/AAAA query.
+const (
+	maxAnswerLines = 5
+	maxAnswerLen   = 100
+)
+
+// extractAnswerRecords returns the answer section as "TYPE rdata" lines,
+// e.g. "MX 10 mail.example.com.", at most maxAnswerLines of them (plus a
+// "(N more)" line) and each at most maxAnswerLen characters.
+func extractAnswerRecords(msg *dns.Msg) []string {
+	var out []string
+	for i, rr := range msg.Answer {
+		if i == maxAnswerLines {
+			out = append(out, fmt.Sprintf("(%d more)", len(msg.Answer)-i))
+			break
+		}
+		line := dnsutil.TypeToString(dns.RRToType(rr))
+		if d := rr.Data(); d != nil {
+			line += " " + d.String()
+		}
+		out = append(out, truncateText(line, maxAnswerLen))
+	}
+	return out
+}
+
+// setDomainStatus assigns Status on dr based on the inspection result. A
+// response that matched one of the upstream's block signals is BLOCKED (or
+// REFUSED when the signal matched a REFUSED rcode), whatever its rcode.
+// Unmatched failures report SERVFAIL or their own rcode.
 func setDomainStatus(dr *DomainResult, resp *dns.Msg, ir dnsmsg.InspectResult) {
-	servFail := ir.Rcode == dns.RcodeServerFailure || ir.Rcode == dns.RcodeBadCookie
 	switch {
-	case servFail && hasEDEBlocked(resp):
-		dr.Status = "BLOCKED"
-	case servFail:
-		dr.Status = "SERVFAIL"
-	case ir.NXDomain && ir.Blocked:
-		dr.Status = "BLOCKED"
-	case ir.NXDomain:
-		dr.Status = "NXDOMAIN"
 	case ir.Blocked && ir.Rcode == dns.RcodeRefused:
 		dr.Status = "REFUSED"
 	case ir.Blocked:
 		dr.Status = "BLOCKED"
+	case ir.Rcode == dns.RcodeServerFailure || ir.Rcode == dns.RcodeBadCookie:
+		dr.Status = "SERVFAIL"
+	case ir.NXDomain:
+		dr.Status = "NXDOMAIN"
 	case ir.Rcode != dns.RcodeSuccess:
 		dr.Status = fmt.Sprintf("RCODE%d", ir.Rcode)
 	case len(resp.Answer) == 0:
@@ -340,51 +425,24 @@ func extractEDECode(msg *dns.Msg) string {
 	return ""
 }
 
-// hasEDEBlocked reports whether msg carries an Extended DNS Error option
-// (RFC 8914) that indicates blocking: Blocked (15), Censored (16),
-// Filtered (17), or Prohibited (18).
-func hasEDEBlocked(msg *dns.Msg) bool {
-	for _, rr := range msg.Pseudo {
-		ede, ok := rr.(*dns.EDE)
-		if !ok {
-			continue
-		}
-		switch ede.InfoCode {
-		case dns.ExtendedErrorBlocked,
-			dns.ExtendedErrorCensored,
-			dns.ExtendedErrorFiltered,
-			dns.ExtendedErrorProhibited:
-			return true
-		}
-	}
-	return false
-}
-
 // applyDomainResult updates the aggregate counters on r from a classified response.
 func applyDomainResult(r *ServerResult, dr DomainResult) {
 	if dr.DNSSEC {
 		r.DNSSECAware++
 	}
-	switch dr.Status {
-	case "SERVFAIL":
+	if !countsLatency(dr.Status) {
 		r.DNSErrors++
+		return
+	}
+	r.SuccessCount++
+	r.Latencies = append(r.Latencies, dr.Latency)
+	switch dr.Status {
 	case "NXDOMAIN":
 		r.NXDomains++
-		r.SuccessCount++
-		r.Latencies = append(r.Latencies, dr.Latency)
 	case "BLOCKED":
 		r.Blocked++
-		r.SuccessCount++
-		r.Latencies = append(r.Latencies, dr.Latency)
 	case "REFUSED":
 		r.Refused++
-		r.SuccessCount++
-		r.Latencies = append(r.Latencies, dr.Latency)
-	case "OK", "NODATA":
-		r.SuccessCount++
-		r.Latencies = append(r.Latencies, dr.Latency)
-	default:
-		r.DNSErrors++
 	}
 }
 
@@ -406,17 +464,17 @@ func computeStats(r *ServerResult) {
 	}
 }
 
-func createClient(srv config.UpstreamServer, verifyCert bool, bootstrapIPs []string, ipFamily string) (upstream.Client, error) {
-	switch srv.Protocol {
-	case "doh":
-		return upstream.NewDoHClient(srv.Address, verifyCert, ipFamily, upstream.ResolveDisabled, 0, nil, bootstrapIPs...)
-	case "dot":
-		return upstream.NewDoTClient(srv.Address, verifyCert, ipFamily, upstream.ResolveDisabled, 0, nil, bootstrapIPs...)
-	case "udp":
-		return upstream.NewPlainClient(srv.Address)
-	default:
-		return nil, fmt.Errorf("unsupported protocol: %s", srv.Protocol)
+// createClient builds a client for srv the way the proxy does; a DoH or DoT
+// client connects with tlsCfg.
+func createClient(srv config.UpstreamServer, tlsCfg config.ClientTLS, bootstrapIPs []string, ipFamily string) (upstream.Client, error) {
+	var opts upstream.TLSOptions
+	if srv.Protocol != "udp" {
+		var err error
+		if opts, err = upstream.NewTLSOptions(tlsCfg); err != nil {
+			return nil, fmt.Errorf("tls: %w", err)
+		}
 	}
+	return upstream.NewClient(srv, opts, bootstrapIPs, ipFamily, upstream.ResolveDisabled, 0, nil)
 }
 
 func extractHost(address, protocol string) string {
@@ -488,6 +546,20 @@ func resolveHost(host, bootstrapDNS, ipFamily string) ([]string, error) {
 	return nil, fmt.Errorf("no records returned")
 }
 
+// isTimeout reports whether err means the upstream did not answer in time.
+func isTimeout(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "timeout") || strings.Contains(lower, "timed out") ||
+		strings.Contains(lower, "deadline exceeded")
+}
+
 func isCertError(s string) bool {
 	lower := strings.ToLower(s)
 	return strings.Contains(lower, "certificate") ||
@@ -527,6 +599,9 @@ func printServerResult(w *os.File, r *ServerResult) {
 	if r.BootstrapLatency > 0 {
 		fmt.Fprintf(w, "  Bootstrap: %s (%v)\n", r.BootstrapIP, r.BootstrapLatency.Round(time.Millisecond))
 	}
+	if r.TLS != "" {
+		fmt.Fprintf(w, "  TLS:       %s\n", r.TLS)
+	}
 
 	if r.SuccessCount > 0 {
 		fmt.Fprintf(w, "  Queries:   %d/%d responded\n", r.SuccessCount, r.TotalQueries)
@@ -544,6 +619,9 @@ func printServerResult(w *os.File, r *ServerResult) {
 			stddev := time.Duration(math.Sqrt(sumSq / float64(len(r.Latencies))))
 			fmt.Fprintf(w, "  Stddev:    %v\n", stddev.Round(time.Millisecond))
 		}
+		if byType := typeAverages(r.DomainResults); byType != "" {
+			fmt.Fprintf(w, "  By type:   %s\n", byType)
+		}
 	} else {
 		fmt.Fprintf(w, "  FAILED: all %d queries failed\n", r.TotalQueries)
 	}
@@ -556,46 +634,138 @@ func printServerResult(w *os.File, r *ServerResult) {
 	fmt.Fprintln(w)
 }
 
+// typeAverages returns the average latency per record type, e.g.
+// "A 21ms, AAAA 23ms, TXT 30ms", over the responses counted in the overall
+// average. It is empty when only one record type was queried.
+func typeAverages(results []DomainResult) string {
+	var order []uint16
+	sums := map[uint16]time.Duration{}
+	counts := map[uint16]int{}
+	for _, dr := range results {
+		if _, seen := sums[dr.QType]; !seen {
+			order = append(order, dr.QType)
+			sums[dr.QType] = 0
+		}
+		if countsLatency(dr.Status) {
+			sums[dr.QType] += dr.Latency
+			counts[dr.QType]++
+		}
+	}
+	if len(order) < 2 {
+		return ""
+	}
+	parts := make([]string, 0, len(order))
+	for _, qt := range order {
+		avg := "--"
+		if counts[qt] > 0 {
+			avg = (sums[qt] / time.Duration(counts[qt])).Round(time.Millisecond).String()
+		}
+		parts = append(parts, dnsutil.TypeToString(qt)+" "+avg)
+	}
+	return strings.Join(parts, ", ")
+}
+
+// countsLatency reports whether a status is a response: it counts as a
+// success and its latency goes into the averages. Every other status is an
+// error.
+func countsLatency(status string) bool {
+	switch status {
+	case "OK", "NODATA", "NXDOMAIN", "BLOCKED", "REFUSED":
+		return true
+	}
+	return false
+}
+
 // domainTableIndent is the fixed 4-space indent applied to every table line.
 const domainTableIndent = "    "
+
+// minTypeWidth is the narrowest Type column, wide enough for its header.
+const minTypeWidth = 4
 
 func printDomainResults(w *os.File, results []DomainResult) {
 	if len(results) == 0 {
 		return
 	}
+	typeWidth := minTypeWidth
+	for _, dr := range results {
+		typeWidth = max(typeWidth, len(resultTypeName(dr)))
+	}
 	fmt.Fprintln(w, "  Domain Details:")
 	// Header row
-	fmt.Fprintf(w, "%s%-40s  %-8s  %-10s  %s\n",
-		domainTableIndent, "Domain", "Latency", "Status", "EDE/Info")
+	fmt.Fprintf(w, "%s%-40s  %-*s  %-8s  %-10s  %s\n",
+		domainTableIndent, "Domain", typeWidth, "Type", "Latency", "Status", "EDE/Info")
 	// Separator
-	fmt.Fprintf(w, "%s%-40s  %-8s  %-10s  %s\n",
+	fmt.Fprintf(w, "%s%-40s  %-*s  %-8s  %-10s  %s\n",
 		domainTableIndent,
 		strings.Repeat("-", 40),
+		typeWidth, strings.Repeat("-", typeWidth),
 		strings.Repeat("-", 8),
 		strings.Repeat("-", 10),
 		strings.Repeat("-", 8))
 	for _, dr := range results {
-		printDomainRow(w, dr)
+		printDomainRow(w, dr, typeWidth)
 	}
 }
 
-func printDomainRow(w *os.File, dr DomainResult) {
+// resultTypeName is the Type column text; "-" when the type is unknown.
+func resultTypeName(dr DomainResult) string {
+	if dr.QType == 0 {
+		return "-"
+	}
+	return dnsutil.TypeToString(dr.QType)
+}
+
+func printDomainRow(w *os.File, dr DomainResult, typeWidth int) {
 	latStr := "--"
 	if dr.Latency > 0 {
 		latStr = dr.Latency.Round(time.Millisecond).String()
 	}
-	// Column order: domain | latency | status | EDE code
-	line := fmt.Sprintf("    %-40s  %-8s  %-10s", truncateDomain(dr.Domain, 40), latStr, dr.Status)
-	if dr.EDECode != "" {
+	// Column order: domain | type | latency | status | EDE code
+	line := fmt.Sprintf("%s%-40s  %-*s  %-8s  %-10s", domainTableIndent, truncateDomain(dr.Domain, 40),
+		typeWidth, resultTypeName(dr), latStr, dr.Status)
+	if dr.BlockSignal != "" {
+		line += "  (" + dr.BlockSignal + ")"
+	}
+	switch {
+	case dr.Error != "":
+		line += "  " + truncateText(dr.Error, maxErrorLen)
+	case dr.EDECode != "":
 		line += "  " + dr.EDECode
-	} else if dr.DNSSEC {
+	case dr.DNSSEC:
 		line += "  [DNSSEC]"
 	}
 	fmt.Fprintln(w, line)
 	if len(dr.ResolvedIPs) > 0 {
 		fmt.Fprintf(w, "      Resolved IPs: %s\n", strings.Join(dr.ResolvedIPs, ", "))
 	}
+	for _, a := range dr.Answers {
+		fmt.Fprintf(w, "      Answer: %s\n", a)
+	}
 	fmt.Fprintln(w)
+}
+
+// maxErrorLen caps the failure reason shown in the EDE/Info column.
+const maxErrorLen = 80
+
+// truncateText shortens s to at most maxLen bytes, ending in "...", without
+// splitting a UTF-8 character.
+func truncateText(s string, maxLen int) string {
+	if len(s) <= maxLen {
+		return s
+	}
+	cut := maxLen - 3
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "..."
+}
+
+// truncateHead keeps the start of s; it needs maxLen > 3 to fit "...".
+func truncateHead(s string, maxLen int) string {
+	if maxLen > 3 {
+		return truncateText(s, maxLen)
+	}
+	return s[:maxLen]
 }
 
 // truncateDomain shortens domain to at most maxLen runes for display.
@@ -614,10 +784,7 @@ func truncateDomain(domain string, maxLen int) string {
 	}
 	lastDot := strings.LastIndex(domain, ".")
 	if lastDot < 1 {
-		if maxLen > 3 {
-			return domain[:maxLen-3] + "..."
-		}
-		return domain[:maxLen]
+		return truncateHead(domain, maxLen)
 	}
 	tld := domain[lastDot+1:]
 	beforeTLD := domain[:lastDot]
@@ -626,10 +793,7 @@ func truncateDomain(domain string, maxLen int) string {
 	suffixLen := 3 + tailLen + 1 + len(tld)
 	prefixLen := maxLen - suffixLen
 	if prefixLen < 1 || len(beforeTLD) < tailLen {
-		if maxLen > 3 {
-			return domain[:maxLen-3] + "..."
-		}
-		return domain[:maxLen]
+		return truncateHead(domain, maxLen)
 	}
 	tail := beforeTLD[len(beforeTLD)-tailLen:]
 	return domain[:prefixLen] + "..." + tail + "." + tld

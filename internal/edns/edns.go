@@ -27,6 +27,27 @@ import (
 // MaxUDPPayload is the recommended maximum UDP payload size per RFC 9715.
 const MaxUDPPayload = 1232
 
+// Transport is the transport a DNS message travels over, between a client and
+// DNSieve or between DNSieve and an upstream. It decides which
+// transport-specific EDNS options a message may carry.
+type Transport int
+
+const (
+	TransportUDP   Transport = iota // plain DNS over UDP
+	TransportTCP                    // plain DNS over TCP (RFC 7766)
+	TransportTLS                    // DNS over TLS (RFC 7858)
+	TransportHTTPS                  // DNS over HTTPS (RFC 8484)
+)
+
+// keepalive reports whether edns-tcp-keepalive applies: only to DNS over a
+// TCP connection (RFC 7828 s3.2.1, s3.3.1), and not to DoH, where RFC 8484 s10
+// rules transport-specific extensions such as RFC 7828 out.
+func (t Transport) keepalive() bool { return t == TransportTCP || t == TransportTLS }
+
+// encrypted reports whether the transport is encrypted. RFC 7830 s6:
+// implementations MUST NOT use Padding on a transport that is not.
+func (t Transport) encrypted() bool { return t == TransportTLS || t == TransportHTTPS }
+
 // Middleware processes EDNS0 options on queries and responses according
 // to the configured privacy policy.
 type Middleware struct {
@@ -52,10 +73,10 @@ func NewMiddleware(cfg *config.Config) *Middleware {
 // Parameters:
 //   - query: the original client query (will not be modified)
 //   - upstreamAddr: address of the target upstream (for cookie state)
-//   - isTCP: whether the upstream connection uses TCP
+//   - transport: how the upstream is reached
 //
 // Returns a new query message ready to send upstream.
-func (m *Middleware) PrepareUpstreamQuery(query *dns.Msg, upstreamAddr string, isTCP bool) *dns.Msg {
+func (m *Middleware) PrepareUpstreamQuery(query *dns.Msg, upstreamAddr string, transport Transport) *dns.Msg {
 	// Build a fresh upstream message instead of query.Copy(). Copy shares the
 	// query's Data slice, which for a query read off the wire is a buffer the
 	// server took from its receive pool; packing the copy would write into
@@ -64,10 +85,10 @@ func (m *Middleware) PrepareUpstreamQuery(query *dns.Msg, upstreamAddr string, i
 	out := &dns.Msg{Question: query.Question}
 
 	// The header is built here, not copied from the client. The cache stores
-	// the answer under name/type/class (plus DO and CD), so any client header
+	// the answer under name/type/class (plus CD), so any client header
 	// bit that changes what the upstream returns would let one client decide
 	// what every other client is told: an opcode such as NOTIFY or UPDATE, or
-	// RD=0, draws REFUSED (which counts as a block signal, cached for
+	// RD=0, draws REFUSED (a block signal by default, cached for
 	// blocked_ttl), a NOTIMP or a cache-only referral.
 	//
 	// RFC 5452 s9.1: the resolver picks its own transaction ID, so no client
@@ -88,16 +109,15 @@ func (m *Middleware) PrepareUpstreamQuery(query *dns.Msg, upstreamAddr string, i
 
 	// Set message-level EDNS flags that the library uses to construct the OPT RR.
 	// RFC 9715: advertise 1232 bytes for UDP, max for TCP
-	if isTCP {
+	if transport != TransportUDP {
 		out.UDPSize = 65535
 	} else {
 		out.UDPSize = MaxUDPPayload
 	}
 
-	// RFC 3225: always request DNSSEC data from upstream so that validated
-	// responses (with AD=1) are returned. Clients that did not set DO=1 will
-	// receive the correct AD bit and can verify the chain; any RRSIG records
-	// in the response are benign for clients that did not request them.
+	// RFC 3225: always request DNSSEC data, so one cache entry serves every
+	// client. A client that did not set DO gets the DNSSEC records removed
+	// (dnsmsg.StripDNSSEC) and AD cleared unless it set AD (RFC 6840 s5.8).
 	out.Security = true
 
 	// RFC 7871: ECS handling
@@ -109,14 +129,17 @@ func (m *Middleware) PrepareUpstreamQuery(query *dns.Msg, upstreamAddr string, i
 	// RFC 5001: NSID handling
 	m.addNSIDOption(query, out)
 
-	// RFC 7828: TCP keepalive
-	if isTCP {
-		m.addKeepaliveOption(out, true)
+	// RFC 7828 s3.2.1: a client MAY ask a TCP server to keep the connection
+	// open, and MUST then send the option with OPTION-LENGTH 0 and no
+	// TIMEOUT (the library packs a zero Timeout that way). Never over UDP or
+	// DoH (see Transport.keepalive).
+	if transport.keepalive() {
+		out.Pseudo = append(out.Pseudo, &dns.TCPKEEPALIVE{})
 	}
 
 	// RFC 7830/8467: add block-length padding to encrypted upstream queries
-	// when enabled. Padding MUST NOT be added to UDP upstreams (RFC 7830 s3.1).
-	if isTCP && m.cfg.Privacy.Padding.UpstreamPadding {
+	// when enabled. RFC 7830 s6: never on an unencrypted transport.
+	if transport.encrypted() && m.cfg.Privacy.Padding.UpstreamPadding {
 		addPadding(out, upstreamPaddingBlock)
 	}
 
@@ -185,10 +208,10 @@ func (m *Middleware) ProcessUpstreamResponse(resp *dns.Msg) {
 // client did not send one. When false, any EDNS0 options already present on
 // resp (such as EDE from MakeBlockedResponse) are cleared before sending.
 // clientHasPadding must be true when the originating query contained a PADDING
-// option; per RFC 7830/8467 the proxy then adds padding to the response when
-// the transport is TCP-based (isTCP true). Padding is never added to UDP
-// responses (RFC 7830 s3.1).
-func (m *Middleware) PrepareClientResponse(resp *dns.Msg, isTCP bool, clientHasEDNS bool, clientHasPadding bool) {
+// option; per RFC 7830/8467 the proxy then pads the response when the
+// transport is encrypted (DoT, DoH). transport also decides whether TCP
+// keepalive applies (plain TCP, DoT).
+func (m *Middleware) PrepareClientResponse(resp *dns.Msg, transport Transport, clientHasEDNS bool, clientHasPadding bool) {
 	if resp == nil {
 		return
 	}
@@ -212,15 +235,18 @@ func (m *Middleware) PrepareClientResponse(resp *dns.Msg, isTCP bool, clientHasE
 	// RFC 9715: advertise the proxy's UDP payload size.
 	resp.UDPSize = MaxUDPPayload
 
-	// RFC 7828: TCP keepalive for client connections.
-	if isTCP {
-		m.addKeepaliveOption(resp, false)
+	// RFC 7828 s3.3.2: a server MAY tell a TCP client its idle timeout, and
+	// MUST then send the one the connection has: the plain and DoT listeners
+	// hold idle connections for client_timeout_sec (clientIdleTimeout). Never
+	// over UDP (s3.3.1) or DoH (see Transport.keepalive).
+	if transport.keepalive() {
+		resp.Pseudo = append(resp.Pseudo, &dns.TCPKEEPALIVE{Timeout: keepaliveTimeout(m.cfg.TCPKeepalive.ClientTimeoutSec)})
 	}
 
-	// RFC 7830/8467: add block-length response padding (468-byte blocks) when
-	// the client included a Padding option and the transport is TCP-based.
-	// Padding MUST NOT be added to UDP responses (RFC 7830 s3.1).
-	if isTCP && clientHasPadding {
+	// RFC 7830 s4 / RFC 8467: a padded query gets a response padded to a
+	// multiple of 468 octets. RFC 7830 s6: only on an encrypted transport
+	// (DoT, DoH), never plain UDP or TCP.
+	if transport.encrypted() && clientHasPadding {
 		addPadding(resp, responsePaddingBlock)
 	}
 }
@@ -333,7 +359,7 @@ func (m *Middleware) addECSOption(clientQuery *dns.Msg, out *dns.Msg) {
 		return
 	case "forward":
 		if ecs := m.ForwardedECS(clientQuery); ecs != nil {
-			out.Pseudo = append(out.Pseudo, ecs.Clone().(dns.EDNS0))
+			out.Pseudo = append(out.Pseudo, ecs)
 		}
 	case "substitute":
 		ecs := buildSubstituteECS(m.cfg.Privacy.ECS.Subnet)
@@ -343,27 +369,37 @@ func (m *Middleware) addECSOption(clientQuery *dns.Msg, out *dns.Msg) {
 	}
 }
 
-// ForwardedECS returns the client's ECS option that "forward" mode passes on
-// to the upstreams, or nil when nothing is forwarded: another mode is
-// configured, the client sent no ECS, or its subnet is not publicly routable.
+// ForwardedECS returns the ECS option that "forward" mode sends to the
+// upstreams for the client's, or nil when nothing is forwarded: another mode
+// is configured, the client sent no ECS, its family is not IPv4 or IPv6, or
+// its subnet is not publicly routable.
 //
-// A private, loopback or otherwise non-public subnet tells an upstream nothing
-// about where the client is, only how its network is laid out, and Google
-// Public DNS answers such a query REFUSED, which DNSieve counts as a block
-// signal. A /0 is forwarded: it is the client asking for no subnet to be used
-// (RFC 7871 s7.1.2) and reveals nothing.
+// The option is rebuilt from the client's source prefix, so what goes upstream
+// is exactly the prefix the cache key names. A non-public subnet is dropped:
+// it reveals internal addressing and some upstreams answer it REFUSED. A /0
+// (RFC 7871 s7.1.2) is forwarded.
 func (m *Middleware) ForwardedECS(query *dns.Msg) *dns.SUBNET {
-	if m.cfg.Privacy.ECS.Mode != "forward" {
+	p, ok := m.forwardedPrefix(query)
+	if !ok {
 		return nil
+	}
+	return SubnetFromPrefix(p)
+}
+
+// forwardedPrefix is the source prefix ForwardedECS sends, if any.
+func (m *Middleware) forwardedPrefix(query *dns.Msg) (netip.Prefix, bool) {
+	if m.cfg.Privacy.ECS.Mode != "forward" {
+		return netip.Prefix{}, false
 	}
 	ecs := findECS(query)
 	if ecs == nil {
-		return nil
+		return netip.Prefix{}, false
 	}
-	if p, ok := ecsPrefix(ecs); !ok || (p.Bits() > 0 && !dnsmsg.IsPublicUnicast(p.Addr())) {
-		return nil
+	p, ok := ecsPrefix(ecs)
+	if !ok || (p.Bits() > 0 && !dnsmsg.IsPublicUnicast(p.Addr())) {
+		return netip.Prefix{}, false
 	}
-	return ecs
+	return p, true
 }
 
 // ECSCacheKey returns the cache-key segment for the subnet ForwardedECS sends
@@ -371,21 +407,76 @@ func (m *Middleware) ForwardedECS(query *dns.Msg) *dns.SUBNET {
 // to that subnet, so RFC 7871 s7.3 caches them per subnet; without this, one
 // client's answer (and its subnet in the reply) would be served to all.
 func (m *Middleware) ECSCacheKey(query *dns.Msg) string {
-	ecs := m.ForwardedECS(query)
-	if ecs == nil {
+	p, ok := m.forwardedPrefix(query)
+	if !ok {
 		return ""
 	}
-	p, _ := ecsPrefix(ecs)
 	return "ECS=" + p.String()
 }
 
 // ecsPrefix returns the ECS option's source prefix with host bits cleared.
+// Only FAMILY 1 (IPv4) and 2 (IPv6) carry a prefix (RFC 7871 s6); the library
+// also unpacks FAMILY 0, which it then cannot pack again.
 func ecsPrefix(ecs *dns.SUBNET) (netip.Prefix, bool) {
+	if ecs.Family != 1 && ecs.Family != 2 {
+		return netip.Prefix{}, false
+	}
 	p := netip.PrefixFrom(ecs.Address.Unmap(), int(ecs.Netmask))
 	if !p.IsValid() {
 		return netip.Prefix{}, false
 	}
 	return p.Masked(), true
+}
+
+// QueryECSMalformed reports whether a client query carries a malformed ECS
+// option, answered FORMERR (RFC 7871 s6, RFC 6891 s7): a FAMILY other than 1
+// or 2, a SOURCE PREFIX-LENGTH past the family's width, a non-zero SCOPE, or
+// ADDRESS bits set past the prefix. Too few ADDRESS octets already fail the
+// library's parse; too many are accepted (a library limit).
+func QueryECSMalformed(query *dns.Msg) bool {
+	for _, rr := range query.Pseudo {
+		if s, ok := rr.(*dns.SUBNET); ok && !queryECSValid(s) {
+			return true
+		}
+	}
+	return false
+}
+
+func queryECSValid(s *dns.SUBNET) bool {
+	width := 0
+	switch s.Family {
+	case 1:
+		width = 32
+	case 2:
+		width = 128
+	default:
+		return false
+	}
+	if s.Scope != 0 || int(s.Netmask) > width {
+		return false
+	}
+	p := netip.PrefixFrom(s.Address, int(s.Netmask))
+	return p.IsValid() && p.Masked().Addr() == s.Address
+}
+
+// OPTRecordCount is the number of OPT records in a parsed message: the one
+// the library read from the additional section into the message's EDNS
+// fields, plus any it left in the answer or authority section as records.
+// A second OPT record in the additional section fails the parse instead.
+// RFC 6891 s6.1.1: a message holds at most one.
+func OPTRecordCount(msg *dns.Msg) int {
+	n := 0
+	if ClientHasEDNS(msg) {
+		n++
+	}
+	for _, section := range [][]dns.RR{msg.Answer, msg.Ns} {
+		for _, rr := range section {
+			if _, ok := rr.(*dns.OPT); ok {
+				n++
+			}
+		}
+	}
+	return n
 }
 
 func findECS(msg *dns.Msg) *dns.SUBNET {
@@ -408,6 +499,16 @@ func buildSubstituteECS(subnet string) *dns.SUBNET {
 	if err != nil {
 		return nil
 	}
+	return SubnetFromPrefix(prefix)
+}
+
+// SubnetFromPrefix builds the ECS option a query sends for prefix: FAMILY
+// from the address, host bits cleared (RFC 7871 s6) and SCOPE PREFIX-LENGTH
+// 0 (s7.1.1). Forward and substitute mode use it, and so does the DoH JSON
+// API for its edns_client_subnet parameter, so every ECS option DNSieve
+// sends upstream is built the same way. prefix must be valid.
+func SubnetFromPrefix(prefix netip.Prefix) *dns.SUBNET {
+	prefix = prefix.Masked()
 	ecs := &dns.SUBNET{
 		Address: prefix.Addr(),
 		Netmask: uint8(prefix.Bits()),
@@ -561,16 +662,11 @@ func hasNSID(msg *dns.Msg) bool {
 
 // --- TCP Keepalive (RFC 7828) ---
 
-func (m *Middleware) addKeepaliveOption(out *dns.Msg, forUpstream bool) {
-	var timeoutSec int
-	if forUpstream {
-		timeoutSec = m.cfg.TCPKeepalive.UpstreamTimeoutSec
-	} else {
-		timeoutSec = m.cfg.TCPKeepalive.ClientTimeoutSec
-	}
-	// RFC 7828: timeout in units of 100 milliseconds
-	ka := &dns.TCPKEEPALIVE{Timeout: uint16(timeoutSec * 10)}
-	out.Pseudo = append(out.Pseudo, ka)
+// keepaliveTimeout is a TIMEOUT for edns-tcp-keepalive (RFC 7828 s3.1, in
+// units of 100 milliseconds) of sec seconds, capped at the largest a 16-bit
+// field holds rather than wrapping to a shorter one.
+func keepaliveTimeout(sec int) uint16 {
+	return uint16(min(sec*10, 0xffff))
 }
 
 // --- DNAME Synthesis (RFC 6672) ---

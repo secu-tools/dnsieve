@@ -30,7 +30,7 @@ func TestPrepareUpstreamQuery_HeaderNotClientControlled(t *testing.T) {
 	q.CompactAnswers = true
 	q.Delegation = true
 
-	out := m.PrepareUpstreamQuery(q, "upstream1", false)
+	out := m.PrepareUpstreamQuery(q, "upstream1", TransportUDP)
 
 	if out.Opcode != dns.OpcodeQuery {
 		t.Errorf("Opcode = %d, want QUERY", out.Opcode)
@@ -101,7 +101,7 @@ func TestPrepareClientResponse_NonEDNSClientGetsNoOPT(t *testing.T) {
 	resp.Flags = 0x1
 	resp.Version = 1
 
-	m.PrepareClientResponse(resp, false, false, false)
+	m.PrepareClientResponse(resp, TransportUDP, false, false)
 
 	if err := resp.Pack(); err != nil {
 		t.Fatalf("pack: %v", err)

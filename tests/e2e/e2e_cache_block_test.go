@@ -68,19 +68,23 @@ func TestE2E_Cache_Blocked(t *testing.T) {
 	cancel := startServer(t, cfg)
 	defer cancel()
 
-	resp1 := queryUDP(t, port, knownBlockedDomain, dns.TypeA)
+	resp1 := queryUDPEDNS(t, port, knownBlockedDomain, dns.TypeA)
 	blocked1 := isBlockedIPv4(resp1)
 
 	start := time.Now()
-	resp2 := queryUDP(t, port, knownBlockedDomain, dns.TypeA)
+	resp2 := queryUDPEDNS(t, port, knownBlockedDomain, dns.TypeA)
 	elapsed := time.Since(start)
 	blocked2 := isBlockedIPv4(resp2)
 
-	if blocked1 && blocked2 {
-		t.Logf("cache blocked: confirmed EDE Blocked, second elapsed=%v", elapsed)
-	} else if !blocked1 {
-		t.Logf("info: %s not blocked by configured upstreams", knownBlockedDomain)
+	if !blocked1 {
+		t.Fatalf("%s was not blocked (rcode=%s answers=%v)",
+			knownBlockedDomain, dns.RcodeToString[resp1.Rcode], resp1.Answer)
 	}
+	if !blocked2 {
+		t.Errorf("cached %s was not blocked (rcode=%s answers=%v)",
+			knownBlockedDomain, dns.RcodeToString[resp2.Rcode], resp2.Answer)
+	}
+	t.Logf("cache blocked: confirmed EDE Blocked, second elapsed=%v", elapsed)
 }
 
 // TestE2E_Cache_CNAME verifies CNAME chains are cached correctly.
@@ -196,11 +200,12 @@ func TestE2E_Block_IPv4(t *testing.T) {
 	cancel := startServer(t, cfg)
 	defer cancel()
 
-	resp := queryUDP(t, port, knownBlockedDomain, dns.TypeA)
+	resp := queryUDPEDNS(t, port, knownBlockedDomain, dns.TypeA)
 	if isBlockedIPv4(resp) {
 		t.Logf("block IPv4: confirmed EDE Blocked (rcode=%s)", dns.RcodeToString[resp.Rcode])
 	} else {
-		t.Logf("info: %s not blocked (depends on upstream)", knownBlockedDomain)
+		t.Errorf("%s was not blocked (rcode=%s answers=%v)",
+			knownBlockedDomain, dns.RcodeToString[resp.Rcode], resp.Answer)
 	}
 }
 
@@ -213,11 +218,12 @@ func TestE2E_Block_IPv6(t *testing.T) {
 	cancel := startServer(t, cfg)
 	defer cancel()
 
-	resp := queryUDP(t, port, knownBlockedDomain, dns.TypeAAAA)
+	resp := queryUDPEDNS(t, port, knownBlockedDomain, dns.TypeAAAA)
 	if isBlockedIPv6(resp) {
 		t.Logf("block IPv6: confirmed EDE Blocked (rcode=%s)", dns.RcodeToString[resp.Rcode])
 	} else {
-		t.Logf("info: %s AAAA not blocked", knownBlockedDomain)
+		t.Errorf("%s AAAA was not blocked (rcode=%s answers=%v)",
+			knownBlockedDomain, dns.RcodeToString[resp.Rcode], resp.Answer)
 	}
 }
 
@@ -232,8 +238,10 @@ func TestE2E_Block_NeverLeaked(t *testing.T) {
 	defer cancel()
 
 	for i := 0; i < 3; i++ {
-		resp := queryUDP(t, port, knownBlockedDomain, dns.TypeA)
-		if isBlockedResponse(resp) {
+		resp := queryUDPEDNS(t, port, knownBlockedDomain, dns.TypeA)
+		if !isBlockedResponse(resp) {
+			t.Errorf("attempt %d: %s was not blocked (answers=%v)", i+1, knownBlockedDomain, resp.Answer)
+		} else {
 			for _, rr := range resp.Answer {
 				if a, ok := rr.(*dns.A); ok {
 					if a.Addr != netip.AddrFrom4([4]byte{0, 0, 0, 0}) {

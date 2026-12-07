@@ -241,8 +241,8 @@ func TestE2E_DoH_HTTPS(t *testing.T) {
 	cfg.Downstream.DoH.ListenAddresses = []string{"127.0.0.1"}
 	cfg.Downstream.DoH.Port = dohPort
 	cfg.Downstream.DoH.UsePlaintextHTTP = false
-	cfg.TLS.CertBase64 = cert.CertB64
-	cfg.TLS.KeyBase64 = cert.KeyB64
+	cfg.Downstream.TLS.CertBase64 = cert.CertB64
+	cfg.Downstream.TLS.KeyBase64 = cert.KeyB64
 	cancel := startServer(t, cfg)
 	defer cancel()
 
@@ -469,8 +469,8 @@ func TestE2E_AllProtocols(t *testing.T) {
 	cfg.Downstream.DoH.ListenAddresses = []string{"127.0.0.1"}
 	cfg.Downstream.DoH.Port = dohPort
 	cfg.Downstream.DoH.UsePlaintextHTTP = true
-	cfg.TLS.CertBase64 = cert.CertB64
-	cfg.TLS.KeyBase64 = cert.KeyB64
+	cfg.Downstream.TLS.CertBase64 = cert.CertB64
+	cfg.Downstream.TLS.KeyBase64 = cert.KeyB64
 	cfg.UpstreamSettings.TimeoutMS = 5000
 
 	cancel := startServerReachable(t, cfg)

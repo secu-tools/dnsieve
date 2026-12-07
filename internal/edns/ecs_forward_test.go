@@ -60,7 +60,7 @@ func TestForwardedECS_OnlyPublicSubnets(t *testing.T) {
 		if got != tc.forward {
 			t.Errorf("%s/%d: forwarded=%v, want %v", tc.addr, tc.bits, got, tc.forward)
 		}
-		out := m.PrepareUpstreamQuery(q, "u", false)
+		out := m.PrepareUpstreamQuery(q, "u", TransportUDP)
 		if sent := findPseudoType[*dns.SUBNET](out) != nil; sent != tc.forward {
 			t.Errorf("%s/%d: upstream query carries ECS=%v, want %v", tc.addr, tc.bits, sent, tc.forward)
 		}
@@ -133,5 +133,132 @@ func TestDropUnsolicitedECS(t *testing.T) {
 	DropUnsolicitedECS(ecsQuery("8.8.4.0", 24), resp)
 	if findPseudoType[*dns.SUBNET](resp) == nil {
 		t.Error("ECS dropped for a client that sent one")
+	}
+}
+
+// sentECS packs the upstream query built for q and reads its ECS option back
+// off the wire, so the result shows the ADDRESS bytes an upstream receives
+// rather than the struct before packing.
+func sentECS(t *testing.T, m *Middleware, q *dns.Msg) *dns.SUBNET {
+	t.Helper()
+	out := m.PrepareUpstreamQuery(q, "u", TransportUDP)
+	if err := out.Pack(); err != nil {
+		t.Fatalf("pack upstream query: %v", err)
+	}
+	back := new(dns.Msg)
+	back.Data = append([]byte(nil), out.Data...)
+	if err := back.Unpack(); err != nil {
+		t.Fatalf("unpack upstream query: %v", err)
+	}
+	return findPseudoType[*dns.SUBNET](back)
+}
+
+// TestForwardedECS_ClearsHostBitsOnTheWire pins that forward mode sends the
+// client's prefix with the address bits past SOURCE PREFIX-LENGTH cleared
+// (RFC 7871 s6). The library packs the ADDRESS octets the prefix covers as
+// they are, so for a prefix that ends inside an octet a copied option would
+// carry the client's host bits upstream, revealing more of its address than
+// the prefix it chose and inviting a FORMERR.
+func TestForwardedECS_ClearsHostBitsOnTheWire(t *testing.T) {
+	cfg := defaultTestConfig()
+	cfg.Privacy.ECS.Mode = "forward"
+	m := NewMiddleware(cfg)
+
+	for _, tc := range []struct {
+		addr string
+		bits uint8
+		want string
+	}{
+		{"8.8.5.77", 23, "8.8.4.0"},
+		{"8.8.4.255", 22, "8.8.4.0"},
+		{"8.8.4.77", 24, "8.8.4.0"},
+		{"8.8.4.77", 32, "8.8.4.77"},
+		{"2001:4860:1234:56ff::1", 56, "2001:4860:1234:5600::"},
+		{"2001:4860:1234:56ff::1", 52, "2001:4860:1234:5000::"},
+	} {
+		got := sentECS(t, m, ecsQuery(tc.addr, tc.bits))
+		if got == nil {
+			t.Errorf("%s/%d: no ECS sent", tc.addr, tc.bits)
+			continue
+		}
+		if got.Address.String() != tc.want || got.Netmask != tc.bits {
+			t.Errorf("%s/%d: upstream got %s/%d, want %s/%d", tc.addr, tc.bits, got.Address, got.Netmask, tc.want, tc.bits)
+		}
+		if key := m.ECSCacheKey(ecsQuery(tc.addr, tc.bits)); key != "ECS="+netip.PrefixFrom(netip.MustParseAddr(tc.want), int(tc.bits)).String() {
+			t.Errorf("%s/%d: ECSCacheKey=%q does not name the subnet sent", tc.addr, tc.bits, key)
+		}
+	}
+}
+
+// TestForwardedECS_ScopeIsZero pins that a client's non-zero SCOPE
+// PREFIX-LENGTH is not passed on: it MUST be 0 in a query (RFC 7871 s7.1.1).
+func TestForwardedECS_ScopeIsZero(t *testing.T) {
+	cfg := defaultTestConfig()
+	cfg.Privacy.ECS.Mode = "forward"
+	m := NewMiddleware(cfg)
+
+	q := ecsQuery("8.8.4.0", 24)
+	findECS(q).Scope = 16
+	got := sentECS(t, m, q)
+	if got == nil || got.Scope != 0 || got.Family != 1 {
+		t.Fatalf("upstream ECS = %v, want family 1, scope 0", got)
+	}
+}
+
+// TestForwardedECS_LeavesTheClientOptionAlone pins that rebuilding the option
+// does not write into the client's query, which the server still uses for
+// the reply (DropUnsolicitedECS) and the cache key.
+func TestForwardedECS_LeavesTheClientOptionAlone(t *testing.T) {
+	cfg := defaultTestConfig()
+	cfg.Privacy.ECS.Mode = "forward"
+	m := NewMiddleware(cfg)
+
+	q := ecsQuery("8.8.5.77", 23)
+	findECS(q).Scope = 8
+	out := m.PrepareUpstreamQuery(q, "u", TransportUDP)
+	client := findECS(q)
+	if client.Address.String() != "8.8.5.77" || client.Netmask != 23 || client.Scope != 8 {
+		t.Errorf("client option changed to %s/%d scope %d", client.Address, client.Netmask, client.Scope)
+	}
+	if findPseudoType[*dns.SUBNET](out) == client {
+		t.Error("the upstream query shares the client's option")
+	}
+}
+
+// TestForwardedECS_RejectsUnknownFamily pins that an option whose FAMILY is
+// neither 1 nor 2 is not forwarded. The library unpacks FAMILY 0 as
+// 0.0.0.0 but refuses to pack it, so forwarding it would make the upstream
+// query unpackable.
+func TestForwardedECS_RejectsUnknownFamily(t *testing.T) {
+	cfg := defaultTestConfig()
+	cfg.Privacy.ECS.Mode = "forward"
+	m := NewMiddleware(cfg)
+
+	for _, family := range []uint16{0, 3} {
+		q := makeQuery("example.com.", dns.TypeA)
+		q.UDPSize = 1232
+		q.Pseudo = append(q.Pseudo, &dns.SUBNET{Family: family, Netmask: 0, Address: netip.MustParseAddr("0.0.0.0")})
+		if m.ForwardedECS(q) != nil {
+			t.Errorf("family %d: forwarded", family)
+		}
+		if key := m.ECSCacheKey(q); key != "" {
+			t.Errorf("family %d: ECSCacheKey=%q", family, key)
+		}
+		out := m.PrepareUpstreamQuery(q, "u", TransportUDP)
+		if err := out.Pack(); err != nil {
+			t.Errorf("family %d: upstream query does not pack: %v", family, err)
+		}
+	}
+}
+
+// TestSubstituteECS_ClearsHostBits pins that a substitute subnet written with
+// host bits set ("8.8.5.77/23") is sent as its network (RFC 7871 s6).
+func TestSubstituteECS_ClearsHostBits(t *testing.T) {
+	cfg := defaultTestConfig()
+	cfg.Privacy.ECS.Mode = "substitute"
+	cfg.Privacy.ECS.Subnet = "8.8.5.77/23"
+	got := sentECS(t, NewMiddleware(cfg), makeQuery("example.com.", dns.TypeA))
+	if got == nil || got.Address.String() != "8.8.4.0" || got.Netmask != 23 || got.Scope != 0 {
+		t.Fatalf("upstream ECS = %v, want 8.8.4.0/23 scope 0", got)
 	}
 }

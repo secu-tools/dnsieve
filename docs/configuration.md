@@ -25,6 +25,8 @@ dnsieve
 
 DNSieve queries all configured upstream servers concurrently. If **any**
 upstream signals a domain is blocked, the blocked response is returned.
+What counts as a block is set per upstream with
+[`block_signals`](#block-signals-block_signals).
 
 > [!TIP]
 > Pick 2-3 fast providers with complementary filtering. More than 3
@@ -47,16 +49,110 @@ Supported protocols:
 - `"dot"` -- DNS-over-TLS (RFC 7858). Address is `host:port` (default 853). Encrypted.
 - `"udp"` -- Plain DNS over UDP with TCP fallback. Address is `host:port`. **Unencrypted** -- queries can be intercepted.
 
-### Per-Upstream Certificate Verification
+Each upstream can also set its own [TLS profile](#tls-profiles).
 
-Each upstream can override the global `verify_certificates` setting:
+### Certificate Checks
+
+By default a DoH or DoT upstream's certificate must chain to a trusted CA
+and match the host name. Two keys in a [tls table](#tls-profiles) change
+that:
+
+| Key | Set in | Meaning |
+|---|---|---|
+| `verify_certificates` | `[upstream_settings.tls]`, an upstream's `tls`, `[whitelist.tls]` | Check the chain and host name. Default `true` |
+| `cert_sha256` | `[upstream_settings.tls]`, an upstream's `tls`, `[whitelist.tls]` | SHA-256 fingerprints; the server's certificate must match one |
+
+For a server with a self-signed certificate, turn verification off and pin
+the certificate. Only the fingerprint is then checked, not the CA, host name
+or expiry date:
 
 ```toml
 [[upstream]]
-address = "https://internal-dns.corp.example.com/dns-query"
+address = "https://192.168.1.10/dns-query"
 protocol = "doh"
-verify_certificates = false  # Only for trusted internal servers
+tls = { verify_certificates = false, cert_sha256 = ["EA:0F:F2:E6:F1:BF:1A:82:2D:2E:F2:06:85:E5:7C:7E:84:0E:FE:2A:4E:C8:C7:0B:55:18:71:8B:0A:73:D0:41"] }
 ```
+
+Get the fingerprint from the certificate file, or from the running server:
+
+```bash
+openssl x509 -in cert.pem -noout -fingerprint -sha256
+```
+
+```bash
+openssl s_client -connect 192.168.1.10:853 </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256
+```
+
+| `verify_certificates` | `cert_sha256` | What is checked |
+|---|---|---|
+| `true` (default) | not set | CA chain, host name, expiry |
+| `true` | set | CA chain, host name, expiry, and the fingerprint |
+| `false` | set | The fingerprint only |
+| `false` | not set | Nothing; DNSieve warns at startup |
+
+- Colons and letter case are optional.
+- A DoH upstream at an `http://` address is not encrypted. It needs
+  `verify_certificates = false` and cannot use `cert_sha256`.
+- Redirects from a DoH upstream are not followed, so these checks always apply
+  to the address you configured.
+- A new certificate has a new fingerprint. List both while you replace one.
+- A pin in `[upstream_settings.tls]` applies to every encrypted upstream and
+  the whitelist resolver. An upstream's own `cert_sha256` replaces it;
+  `cert_sha256 = []` removes it.
+
+### Upstream Name (`name`)
+
+The label clients see in blocked replies ([Blocking Mode](#blocking-mode)).
+Defaults to the address; set it to hide an account ID in the address:
+
+```toml
+[[upstream]]
+address = "abc123.dns.nextdns.io:853"
+protocol = "dot"
+name = "NextDNS"   # clients see "Blocked (NextDNS)"
+```
+
+### Block Signals (`block_signals`)
+
+Which responses from this upstream count as a block. Omit it to use
+`default`. [How it works](protocol.md#block-detection).
+
+```toml
+[[upstream]]
+address = "https://dns.quad9.net/dns-query"
+protocol = "doh"
+block_signals = ["ede:15", "ede:16", "ede:17", "nxdomain_no_soa"]
+```
+
+| Signal                      | Matches                                                        |
+|-----------------------------|----------------------------------------------------------------|
+| `null_ip`                   | A `0.0.0.0` or `::` answer                                     |
+| `ip:<addr>`, `ip:<cidr>`    | An answer address, e.g. `ip:127.0.0.1`, `ip:146.112.61.104/29` |
+| `cname:<domain>`            | A CNAME to the domain or a subdomain                           |
+| `nxdomain`                  | Any NXDOMAIN                                                   |
+| `nxdomain_no_soa`           | NXDOMAIN without a SOA record (Quad9 style)                    |
+| `nodata`                    | An empty NOERROR answer                                        |
+| `refused`, `servfail`       | That response code                                             |
+| `rcode:<name or number>`    | Any response code, e.g. `rcode:NOTIMP`                         |
+| `ede:<code>`                | An Extended DNS Error code, e.g. `ede:17`                      |
+| `default`                   | `ede:15`, `ede:16`, `ede:17`, `null_ip`, `nxdomain_no_soa`, `refused` |
+| `none`                      | Never block (must be the only entry)                           |
+
+Join signals with `+` to require all of them, e.g. `nxdomain+ede:17`.
+`nxdomain`, `nodata` and `servfail` alone also match normal names.
+
+Suggested values:
+
+| Provider                     | `block_signals`                                          |
+|------------------------------|----------------------------------------------------------|
+| Quad9                        | `["ede:15", "ede:16", "ede:17", "nxdomain_no_soa"]`        |
+| Cloudflare 1.1.1.2 / 1.1.1.3 | `["ede:15", "ede:16", "ede:17", "null_ip", "refused"]`     |
+| AdGuard DNS                  | `["ede:15", "ede:16", "ede:17", "null_ip"]`                |
+| NextDNS                      | `["ede:15", "ede:16", "ede:17", "null_ip"]`                |
+| Control D                    | Match your chosen block response, e.g. `["null_ip"]`     |
+
+> [!TIP]
+> `dnsieve --speed <blocked-domain>` shows which signal each upstream matched.
 
 ### Additional Providers
 
@@ -83,7 +179,6 @@ protocol = "udp"
 [upstream_settings]
 timeout_ms = 2000            # Per-upstream query timeout
 min_wait_ms = 200            # Minimum wait for block consensus
-verify_certificates = true   # Global TLS cert verification
 bootstrap_dns = "9.9.9.9:53,149.112.112.112:53"  # Bootstrap DNS for DoH/DoT hostname resolution
 max_idle_conns = 128         # Connections kept per upstream (DoT/DoH)
 ```
@@ -196,17 +291,79 @@ upstream_ttl = -1   # default: disabled (one-time startup resolution)
 # upstream_ttl = 300  # re-resolve every 5 minutes
 ```
 
-## TLS Certificate (Shared)
+## TLS Profiles
 
-A single TLS certificate is shared by both DoT and DoH downstream listeners.
-TLS 1.2+ is enforced with strong AEAD cipher suites only (AES-GCM,
-ChaCha20-Poly1305). Weak algorithms (RC4, 3DES, MD5-based) are not supported.
-Key exchange uses Go's defaults, which include the X25519MLKEM768
-post-quantum hybrid. If a middlebox cannot handle the larger TLS handshake,
-setting the environment variable `GODEBUG=tlsmlkem=0` turns it off.
+A profile sets which TLS versions, key exchanges and cipher suites are
+allowed on every encrypted connection: DoH and DoT upstreams, the whitelist
+resolver, and the DoT and DoH listeners.
+
+| Profile | TLS versions | Key exchange | TLS 1.2 cipher suites |
+|---|---|---|---|
+| `pqc` | 1.3 | Post-quantum hybrids only | n/a |
+| `modern` (upstream default) | 1.3 | Post-quantum preferred, classical fallback | n/a |
+| `legacy` (listener default) | 1.2, 1.3 | Same as `modern` | ECDHE with AES-GCM or ChaCha20 |
+| `all` | 1.0 to 1.3 | Every group Go supports | Every suite Go supports, weak ones included |
+
+| Table | Applies to |
+|---|---|
+| `[upstream_settings.tls]` | DoH and DoT upstreams, and the whitelist resolver |
+| `tls = { ... }` in an `[[upstream]]` | That upstream |
+| `[whitelist.tls]` | The whitelist resolver |
+| `[downstream.tls]` | The DoT and DoH listeners |
+| `[downstream.dot.tls]`, `[downstream.doh.tls]` | That listener |
+
+A more specific table overrides the general one key by key: keys it leaves
+out come from the general table. Upstream tables also take
+`verify_certificates` and `cert_sha256` ([Certificate Checks](#certificate-checks)).
 
 ```toml
-[tls]
+[upstream_settings.tls]
+profile = "modern"
+
+[[upstream]]
+address = "https://security.cloudflare-dns.com/dns-query"
+protocol = "doh"
+tls = { profile = "pqc" }
+
+[downstream.tls]
+profile = "legacy"
+
+[downstream.doh.tls]
+profile = "modern"   # TLS 1.3 clients only
+```
+
+Optional keys replace that part of the profile:
+
+| Key | Values |
+|---|---|
+| `min_version`, `max_version` | `"1.0"`, `"1.1"`, `"1.2"`, `"1.3"` |
+| `key_exchange` | `X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, `X25519`, `P-256`, `P-384`, `P-521` |
+| `cipher_suites` | TLS 1.0-1.2 suite names, e.g. `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`. TLS 1.3 suites are always on |
+
+Weak options (TLS 1.0 and 1.1, CBC, RSA key exchange, 3DES, RC4) need
+`profile = "all"`, and DNSieve logs `Insecure TLS profile: <where>` at startup.
+
+Things to know:
+
+- `pqc` fails against servers without post-quantum key exchange. When this
+  was written, Quad9 had none; Cloudflare, Google, AdGuard and NextDNS did.
+- Listeners default to `legacy`, since many clients still lack TLS 1.3.
+  Upstreams default to `modern`: a server that only speaks TLS 1.2 needs
+  `legacy`.
+- If a middlebox breaks the larger post-quantum handshake, set
+  `key_exchange = ["X25519", "P-256", "P-384"]`.
+- `dnsieve --speed` shows what each upstream negotiated. Debug logging shows
+  every handshake.
+- With TLS 1.2 on, a listener needs a cipher suite that suits its
+  certificate's key (ECDHE_ECDSA or ECDHE_RSA), and the DoH listener also
+  needs an ECDHE AES-128-GCM suite for HTTP/2.
+
+## Listener Certificate
+
+A single TLS certificate is shared by both DoT and DoH downstream listeners.
+
+```toml
+[downstream.tls]
 cert_file = "/etc/dnsieve/cert.pem"
 key_file = "/etc/dnsieve/key.pem"
 
@@ -272,17 +429,23 @@ in this mode. A warning is logged at startup as a reminder.
 [cache]
 enabled = true
 max_entries = 10000  # evict closest-to-expiry entry when full
-blocked_ttl = 86400  # TTL for blocked-domain entries (seconds)
-min_ttl = 60         # floor for upstream TTLs (seconds)
-renew_percent = 10   # background refresh when this % of TTL remains (0 = off)
+blocked_ttl = 86400        # how long a blocked reply is cached (seconds)
+min_ttl = 1800             # minimum cache lifetime of an answer (seconds)
+client_min_ttl = 0         # minimum record TTL sent to clients (0 = upstream TTL)
+client_blocked_ttl = 86400 # TTL of a blocked reply as clients see it
+negative_min_ttl = 600     # minimum negative-caching time for NXDOMAIN/NODATA
+renew_percent = 10         # background refresh when this % of TTL remains (0 = off)
 ```
 
 | Option | Description |
 |--------|-------------|
 | `enabled` | Enable or disable the in-memory response cache. Default: `true`. |
 | `max_entries` | Maximum number of cached entries. When full, the entry closest to expiry is removed first (TTL-priority, not LRU). |
-| `blocked_ttl` | How long to cache blocked responses. Default: 86400 (24 hours). |
-| `min_ttl` | Floor for upstream TTLs. Upstream TTLs shorter than this are raised to `min_ttl`. Prevents short-lived records from flooding the cache. Default: 60. |
+| `blocked_ttl` | How long a blocked reply is cached. `0` = not cached. Default: 86400. |
+| `min_ttl` | Minimum time an answer is cached, so short CDN TTLs do not cause constant upstream queries. `0` = no minimum. Default: 1800. |
+| `client_min_ttl` | Minimum record TTL sent to clients. Raise it to cut client re-queries. `0` = upstream TTLs as-is. Default: 0. |
+| `client_blocked_ttl` | TTL clients get for a blocked reply. Default: 86400. |
+| `negative_min_ttl` | Minimum time clients cache "does not exist" answers. `0` = as the domain owner set it. Default: 600. |
 | `renew_percent` | Threshold (0-99) at which a near-expiry entry triggers a background upstream re-query while the cached response is served immediately. `0` disables background refresh. Default: 10. |
 
 For detailed behavior -- TTL adjustment on serve, eviction algorithm, background
@@ -302,13 +465,14 @@ mode = "null"   # "null", "nxdomain", "nodata", or "refused"
 
 All modes include an Extended DNS Error (EDE) option with info code 15
 ("Blocked") per RFC 8914. The EDE extra text identifies which upstream
-service detected the block, for example: `Blocked (dns.quad9.net)`.
+service detected the block: its [`name`](#upstream-name-name), or else its
+address, for example `Blocked (https://dns.quad9.net/dns-query)`.
 
 ### Modes
 
 | Mode        | Rcode    | Answer                    | Notes                                              |
 |-------------|----------|---------------------------|----------------------------------------------------|
-| `"null"`    | NOERROR  | 0.0.0.0 (A) or :: (AAAA)  | **Default, recommended.** Immediate "connection refused"; other query types get NODATA. 10-second answer TTL. |
+| `"null"`    | NOERROR  | 0.0.0.0 (A) or :: (AAAA)  | **Default, recommended.** Immediate "connection refused"; other query types get NODATA. Answer TTL: `cache.client_blocked_ttl`. |
 | `"nxdomain"`| NXDOMAIN | Empty                     | Some clients retry NXDOMAIN more aggressively.     |
 | `"nodata"`  | NOERROR  | Empty                     | Domain exists, no records of the requested type.   |
 | `"refused"` | REFUSED  | Empty                     | See warning below.                                 |
@@ -530,6 +694,9 @@ resolver_protocol = "doh"
 # resolver_protocol = "udp"
 ```
 
+The resolver uses `[upstream_settings.tls]` unless `[whitelist.tls]` sets
+its own [TLS profile](#tls-profiles).
+
 ## Blacklist
 
 The blacklist blocks specific domains locally without querying upstream
@@ -623,7 +790,7 @@ upstream_padding = true     # Add RFC 8467 block-length padding to encrypted ups
 |---------------|-----------------------------------------------------------|
 | `"strip"`     | Remove ECS from all forwarded queries (default, best for privacy) |
 | `"forward"`   | Forward a client's ECS to upstreams if its subnet is publicly routable; answers are cached per subnet |
-| `"substitute"`| Replace client ECS with the configured `subnet`, which must be publicly routable (Google Public DNS refuses private and documentation ranges, and REFUSED counts as a block) |
+| `"substitute"`| Replace client ECS with the configured `subnet`; use a public subnet, as some upstreams refuse private ones |
 
 ### DNS Cookies (RFC 7873)
 
@@ -645,21 +812,20 @@ upstream_padding = true     # Add RFC 8467 block-length padding to encrypted ups
 | Setting                      | Behaviour                                                                             |
 |------------------------------|---------------------------------------------------------------------------------------|
 | `upstream_padding = false`   | No padding added to upstream queries                                                  |
-| `upstream_padding = true`    | Pad upstream queries to 128-byte blocks with random jitter (RFC 8467 s4.1) (default) |
+| `upstream_padding = true`    | Pad queries to encrypted upstreams (default) |
+
+Client padding is automatic; see [Padding](protocol.md#padding-rfc-7830--rfc-8467).
 
 ## TCP Keepalive (RFC 7828)
 
-Controls TCP keepalive EDNS0 timeouts for persistent connections.
+Controls the idle timeout of client TCP and DoT connections.
 
 ```toml
 [tcp_keepalive]
-client_timeout_sec = 120    # Keepalive timeout advertised to clients (seconds)
-upstream_timeout_sec = 120  # Keepalive timeout sent to upstreams (seconds)
+client_timeout_sec = 120    # Idle timeout of client TCP/DoT connections (seconds)
 ```
 
-The timeout is included in responses to TCP clients via the EDNS TCP
-Keepalive option. Clients that support RFC 7828 can reuse the TCP
-connection for the indicated period.
+[Details](protocol.md#tcp-keepalive-rfc-7828).
 
 ## Discovery of Designated Resolvers (RFC 9461/9462)
 
@@ -684,7 +850,7 @@ with SVCB records advertising the proxy's enabled encrypted listeners
 | `--version`      | Show version and exit                            |
 | `--install`      | Install as system service (prompts for label)    |
 | `--uninstall`    | Uninstall system service (lists and prompts)     |
-| `--speed`        | Test upstream speed and diagnose resolver behaviour (optional: comma-separated domains) |
+| `--speed`        | Test upstream speed and diagnose resolver behaviour (optional: comma-separated domains, each optionally `/TYPE+TYPE`; see the [FAQ](faq.md)) |
 
 Both single-dash (`-cfgfile`) and double-dash (`--cfgfile`) are accepted.
 
@@ -698,6 +864,8 @@ Upstreams:
 - No `[[upstream]]` entries configured
 - `upstream[N].address` is empty
 - `upstream[N].protocol` not one of `doh`, `dot`, `udp`
+- `upstream[N].block_signals` has an invalid entry
+- `upstream[N].name` is blank, over 64 bytes, or has control characters
 - `upstream_settings.bootstrap_ip_family` not one of `auto`, `ipv4`, `ipv6`
 - `upstream_settings.upstream_ttl` < -1 (must be -1, 0, or a positive integer)
 - `upstream_settings.upstream_ttl` > 2,147,483,647
@@ -710,12 +878,20 @@ Listeners:
 - `downstream.*.port` > 65535
 
 TLS:
-- DoT enabled but no TLS certificate configured (`cert_file`/`key_file` or `cert_base64`/`key_base64`)
+- DoT enabled but no TLS certificate in `[downstream.tls]` (`cert_file`/`key_file` or `cert_base64`/`key_base64`)
 - DoH (HTTPS mode) enabled but no TLS certificate configured
+- A [tls table](#tls-profiles) with an unknown profile, version, group or
+  cipher suite, or a weak option without `profile = "all"`
+- A malformed `cert_sha256`
+- A `tls` table on a `udp` upstream or a `udp` whitelist resolver
+- An `http://` DoH upstream or whitelist resolver without
+  `verify_certificates = false`, or with `cert_sha256`
 
 Cache:
 - `cache.renew_percent` < 0 or > 99
-- `cache.max_entries`, `cache.blocked_ttl`, or `cache.min_ttl` < 0
+- `cache.max_entries` < 0
+- `cache.blocked_ttl`, `cache.min_ttl`, `cache.client_min_ttl`,
+  `cache.client_blocked_ttl`, or `cache.negative_min_ttl` outside 0-2147483647
 
 Logging:
 - `logging.log_level_stdout` / `logging.log_level_file` not one of `json`, `debug`, `info`, `warn`, `error`, `off`
@@ -729,7 +905,7 @@ Privacy:
 - `privacy.ecs.mode = "substitute"` but `privacy.ecs.subnet` is not set
 - `privacy.cookies.mode` not one of `strip`, `reoriginate`
 - `privacy.nsid.mode` not one of `strip`, `forward`, `substitute`
-- `tcp_keepalive.client_timeout_sec` or `tcp_keepalive.upstream_timeout_sec` < 0
+- `tcp_keepalive.client_timeout_sec` < 0
 
 Whitelist:
 - `whitelist.resolver_protocol` not one of `doh`, `dot`, `udp`
@@ -738,13 +914,19 @@ Whitelist:
 
 **Warnings (startup proceeds, logged to stderr):**
 
+Settings:
+- An unknown setting (ignored)
+- A [deprecated setting](#deprecated-settings) (ignored)
+
 Upstreams:
-- Any upstream has `verify_certificates = false`
-- Global `upstream_settings.verify_certificates = false`
+- An encrypted upstream, or the whitelist resolver, with
+  `verify_certificates = false` and no `cert_sha256`
+- `Insecure TLS profile` where `profile = "all"` is in use
 - `upstream_settings.timeout_ms` < 100 ms
 - `upstream_settings.min_wait_ms` >= `timeout_ms` (block consensus may not function correctly)
 - More than 3 upstream servers configured
 - Any upstream uses `protocol = "udp"` (plain DNS, unencrypted)
+- `upstream[N].block_signals` has a signal that also matches normal names, e.g. a bare `nxdomain`
 
 Listeners:
 - DoH listener running in plain HTTP mode (`use_plaintext_http = true`)
@@ -782,3 +964,17 @@ covers, at any depth and across files. The result is reported at startup:
 > `whitelist.resolver_address` is not checked at startup. An unreachable
 > address does not prevent startup; whitelisted queries return SERVFAIL and
 > the error is logged per query.
+
+---
+
+## Deprecated Settings
+
+Only relevant when upgrading. These settings are ignored; delete them from
+your config file.
+
+| Setting | Version | Reason |
+|---|---|---|
+| `tcp_keepalive.upstream_timeout_sec` | v1.3.0 | upstreams no longer get a keepalive timeout |
+| `upstream_settings.verify_certificates` | v1.3.0 | moved to upstream_settings.tls |
+| `upstream.verify_certificates` | v1.3.0 | moved to the upstream's tls |
+| `tls` | v1.3.0 | moved to downstream.tls |

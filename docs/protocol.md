@@ -18,8 +18,8 @@ both sides:
 - Uses HTTP/2 POST with `Content-Type: application/dns-message`
 - DNS query ID is set to 0 in wire format per section 4.1
 - Responses are unpacked from `application/dns-message` body
-- TLS 1.2 minimum; Go's default key exchange, including the X25519MLKEM768
-  post-quantum hybrid
+- TLS per the [TLS profile](configuration.md#tls-profiles); by default TLS 1.3
+  with post-quantum key exchange preferred
 - Per-upstream certificate verification (configurable)
 - One automatic retry on unexpected EOF: HTTP keep-alive connections can be
   closed by the server between requests; since `net/http` does not retry POST
@@ -32,7 +32,7 @@ both sides:
 - Standard DNS TCP wire format (2-byte length prefix) over TLS
 - Default port: 853
 - TLS `ServerName` extracted from address for SNI
-- TLS 1.2 minimum
+- TLS per the [TLS profile](configuration.md#tls-profiles)
 - Connections are pooled and pipelined (RFC 7766): up to 32 queries share one
   connection, and replies are matched to queries by ID in whatever order they
   arrive. A connection that drops fails over every query on it to a fresh
@@ -52,8 +52,8 @@ Standard DNS wire format. No encryption.
 
 ### DoT Server
 
-Serves DNS-over-TLS. Requires a TLS certificate (shared `[tls]` config).
-Uses TLS 1.2 minimum.
+Serves DNS-over-TLS. Requires a TLS certificate (shared `[downstream.tls]` config).
+TLS per the [TLS profile](configuration.md#tls-profiles).
 
 ### DoH Server
 
@@ -62,37 +62,55 @@ Serves DNS-over-HTTPS on the `/dns-query` path. Supports:
   The media type is parsed per RFC 2045: MIME parameters (e.g. `charset=utf-8`)
   and case differences (e.g. `Application/DNS-Message`) are accepted.
 - **GET** -- `?dns=<base64url>` parameter with base64url-encoded DNS query
-- **JSON API** -- `?name=<domain>&type=<type>` with `Accept: application/dns-json` (Google JSON DNS API compatible)
+  (unpadded, RFC 8484 s6; `=` padding is tolerated). Anything else is HTTP 400.
+- **JSON API** -- `?name=<domain>&type=<type>` with `Accept: application/dns-json` (Google JSON DNS API compatible).
+  `?do=` and `?cd=` set the DO and CD bits; `?edns_client_subnet=` is
+  handled by the [ECS mode](#ecs-rfc-7871) like a wire client's ECS.
 - **OPTIONS** -- CORS preflight responses
 
 Can run in plaintext HTTP mode (`use_plaintext_http = true`) for
 reverse proxy setups.
 
-HTTP/2 is supported natively via Go's TLS HTTP server.
+Over HTTPS, HTTP/2 is offered through ALPN (`h2`, then `http/1.1`), as
+RFC 8484 s5.2 recommends and DDR advertises. TLS per the
+[TLS profile](configuration.md#tls-profiles).
 
 Cache-Control header behaviour per RFC 8484 s5.1:
-- Answers (NOERROR, NXDOMAIN): `Cache-Control: public, max-age=<min-TTL>`
-- Every other rcode (SERVFAIL, REFUSED, FORMERR, NOTIMP, BADVERS, ...):
-  `Cache-Control: no-store`, matching what DNSieve's own cache keeps
-- All HTTP error responses (4xx, 5xx): `Cache-Control: no-store`
+- Answers and blocked replies: `public, max-age=<lowest TTL sent>`, capped at the SOA MINIMUM when there are no answers (RFC 8484 s5.1)
+  ([TTL handling](caching.md#ttl-handling))
+- Other rcodes and HTTP errors: `no-store`
+- Every DoH response carries `Vary: Accept` (JSON and wire share a URL).
 
 ## Query Header Handling
 
 Answers are cached and shared by every client, so no client decides what the
 upstream is asked beyond the question itself:
 
-- Only standard queries (opcode QUERY) are proxied. Other opcodes (NOTIFY,
-  UPDATE, IQUERY, STATUS, ...) are answered NOTIMP without contacting an
-  upstream.
-- The upstream query header is built by DNSieve: opcode QUERY, RD=1 and a
-  fresh random transaction ID (RFC 5452). Only the client's CD and AD bits are
-  passed on; CD is part of the cache key.
-- An upstream reply is accepted only if its question section matches the
-  query (name compared case-insensitively, type and class; RFC 5452 s9.1).
-- An EDNS version above 0 is answered BADVERS (RFC 6891 s6.1.3).
-- All three listeners apply the same request checks: a message that is not a
-  query is ignored (DoH: HTTP 400), and more than one question or a query for
-  RRSIG records is answered FORMERR.
+- The upstream query is built by DNSieve: opcode QUERY, RD=1, a random ID
+  (RFC 5452). Only the client's CD and AD bits are passed on; CD is part of
+  the cache key. The reply carries the client's own RD and CD bits.
+- An upstream reply is used only if its question matches the query
+  (RFC 5452 s9.1).
+
+### Request checks
+
+Every listener (UDP, TCP, DoT, DoH) checks a query the same way and answers
+without contacting an upstream:
+
+| Query | Reply |
+|---|---|
+| Not a query (QR=1) | Ignored (DoH: HTTP 400) |
+| Opcode other than QUERY | NOTIMP |
+| Not exactly one question (RFC 9619) | FORMERR |
+| More than one OPT record (RFC 6891 s6.1.1) | FORMERR |
+| EDNS version above 0 | BADVERS |
+| Malformed ECS option (RFC 7871 s6) | FORMERR |
+| Records that cannot be parsed | FORMERR |
+| Header or question that cannot be parsed | No reply (DoH: HTTP 400) |
+
+These replies carry an OPT record with the client's DO bit when the query had
+one. The exception is a query the DNS library cannot parse (two OPT records,
+an unparsable record or ECS option): its FORMERR has no OPT record.
 
 ## EDNS0 Processing
 
@@ -111,22 +129,21 @@ verbatim.
   records (RRSIG) and the Authenticated Data (AD) bit, which DNSieve uses for
   DNSSEC-preference selection (see below).
 - The DO bit in the response to the client reflects the client's original request.
-- Cache entries are segregated by DO bit (DO=1 and DO=0 have separate entries).
+- The AD bit is sent only if the query set DO or AD (RFC 6840 s5.8). JSON
+  replies always report it.
+- A client that did not set DO gets no RRSIG, NSEC, DNSKEY or NSEC3 records,
+  unless it asked for that type (RFC 3225 s3).
+- DO=0 and DO=1 queries share one cache entry; DNSSEC records are removed per
+  client when the reply is written.
 
 ### ECS (RFC 7871)
 - Configurable: strip (default), forward, or substitute with a fixed subnet
-- forward: only a publicly routable client subnet is passed on. A private,
-  CGNAT, loopback, link-local, ULA or documentation subnet is dropped: it
-  only exposes internal addressing, and Google Public DNS answers it REFUSED.
-  A /0 (the client opting out) is passed on as is.
-- forward: answers are cached per forwarded subnet (RFC 7871 s7.3), so one
-  client's location-specific answer is never served to another.
-- A reply carries an ECS option only in forward mode, and only to a client
-  that sent one; in substitute mode the configured subnet is never shown to
-  clients.
-- substitute: use a publicly routable subnet. Google Public DNS answers REFUSED
-  to ECS carrying a non-public subnet, including the RFC 5737 documentation
-  ranges, and DNSieve treats REFUSED as a block signal.
+- forward: only a public client subnet (or /0) is passed on, and answers
+  are cached per subnet (RFC 7871 s7.3).
+- The option sent upstream has host bits cleared and SCOPE 0.
+- A reply carries ECS only in forward mode, to a client that sent one.
+- substitute: use a public subnet; some upstreams answer REFUSED to private
+  ones, which counts as a block by default.
 
 ### Cookies (RFC 7873)
 
@@ -164,25 +181,20 @@ The proxy handles EDNS(0) Padding in two directions:
 
 **Client padding (inbound)**
 
-The proxy always accepts the PADDING option from clients, regardless of any
-configuration. Client padding is stripped from queries forwarded to upstream
-servers (the proxy rebuilds the OPT record from scratch). When the client
-included a PADDING option and the transport is TCP-based (plain TCP, DoT, or
-DoH), the proxy adds padding to the response (RFC 8467 s4.2). Padding is never
-added to UDP responses (RFC 7830 s3.1).
+Client padding is never forwarded upstream. A client that sends PADDING
+over DoT or DoH gets a reply padded to 468-byte blocks. Unencrypted
+transports are never padded (RFC 7830 s6).
 
 | Condition                              | Server response padding          |
 |----------------------------------------|----------------------------------|
-| Client sent PADDING over TCP/DoT/DoH   | Added (468-byte blocks, random)  |
-| Client sent PADDING over UDP           | Not added (RFC 7830 s3.1)        |
+| Client sent PADDING over DoT or DoH    | Added (468-byte blocks, random)  |
+| Client sent PADDING over plain UDP/TCP | Not added                        |
 | Client did not send PADDING            | Not added                        |
 
 **Upstream padding (outbound)**
 
-Controlled by `privacy.padding.upstream_padding` (default: `true`). When
-enabled, the proxy pads queries forwarded to encrypted upstreams (DoT, DoH)
-to a multiple of 128 bytes (RFC 8467 s4.1). Plain UDP upstreams are never
-padded (RFC 7830 s3.1).
+`privacy.padding.upstream_padding` (default `true`) pads queries to DoT and
+DoH upstreams to 128-byte blocks (RFC 8467 s4.1).
 
 **Randomisation (RFC 8467 s3)**
 
@@ -192,11 +204,14 @@ different wire size on each request, defeating cross-query size correlation.
 Padding bytes are all zeros (RFC 7830 recommendation).
 
 ### TCP Keepalive (RFC 7828)
-- Proxy advertises keepalive timeout to TCP clients
-- Configurable client and upstream timeout values
+- TCP and DoT replies to EDNS clients carry the connection's idle timeout,
+  `tcp_keepalive.client_timeout_sec`.
+- DoT upstream queries carry the option without a timeout (RFC 7828 s3.2.1).
+- Not used on UDP or DoH (RFC 8484 s10).
 
 ### Extended DNS Errors (RFC 8914)
 - EDE options from upstream responses are forwarded to clients
+- Upstream EDE codes can be block signals (see [Block Detection](#block-detection))
 
 ### DNAME (RFC 6672)
 - If an upstream response contains a DNAME but no synthesized CNAME,
@@ -211,16 +226,23 @@ Padding bytes are all zeros (RFC 7830 recommendation).
 
 ## Block Detection
 
-DNSieve detects blocked domains by inspecting upstream responses:
+Each upstream response is checked against that upstream's
+[`block_signals`](configuration.md#block-signals-block_signals), in order:
 
-1. **0.0.0.0 / :: in Answer** -- Common blocking response (Cloudflare,
-   AdGuard, Control D, etc.)
-2. **NXDOMAIN without Authority (SOA)** -- Quad9-style blocking. A genuine
-   NXDOMAIN includes a SOA record in the Authority section; a blocked
-   NXDOMAIN has no Authority section (NSCOUNT=0).
-3. **REFUSED (rcode 5)** -- Some providers return REFUSED for blocked domains.
-4. **SERVFAIL** -- Treated as a server error, not a block signal. Excluded
-   from consensus.
+1. **Failure** -- TC=1, or an opcode other than QUERY.
+2. **Blocked** -- matches any signal, whatever the rcode. The first match is
+   logged as [`block_signal`](logging.md#dnsupstream-array).
+3. **Answer** -- unmatched NOERROR or NXDOMAIN.
+4. **Failure** -- any other unmatched rcode (REFUSED, SERVFAIL, ...).
+   Excluded from consensus and never cached.
+
+The default set, used when `block_signals` is not set:
+
+- `ede:15`, `ede:16`, `ede:17` -- EDE Blocked, Censored, Filtered.
+- `null_ip` -- 0.0.0.0 / ::.
+- `nxdomain_no_soa` -- Quad9 style; a real NXDOMAIN carries a SOA.
+- `refused` -- Cloudflare's block for non-A/AAAA queries. Also used for rate
+  limits, so drop it for upstreams that do not block with it.
 
 ### Consensus Algorithm
 
@@ -247,10 +269,10 @@ The response format depends on the configured `blocking.mode`
 
 All modes include an **Extended DNS Error** (EDE) option with
 `InfoCode = 15` (Blocked, RFC 8914) whose extra text identifies the upstream
-that detected the block, e.g. `Blocked (dns.quad9.net)`. The EDE is only
+that detected the block by its `name`, or else its address, e.g.
+`Blocked (https://dns.quad9.net/dns-query)`. The EDE is only
 present when the client sent an OPT record (EDNS0 is required to carry EDE,
 RFC 6891 s7).
 
-In the default `null` mode the synthesized answer uses a 10-second TTL, and
-query types other than A/AAAA receive NODATA since there is no meaningful
-null address for types like MX or TXT.
+Records use `cache.client_blocked_ttl`. In `null` mode, types other than
+A/AAAA get NODATA.

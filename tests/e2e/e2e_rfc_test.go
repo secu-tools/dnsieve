@@ -49,8 +49,8 @@ func TestE2E_DDR_Enabled(t *testing.T) {
 	cfg.Downstream.DoH.UsePlaintextHTTP = true
 	cfg.Downstream.DoT.Enabled = false
 	cfg.DDR.Enabled = true
-	cfg.TLS.CertBase64 = cert.CertB64
-	cfg.TLS.KeyBase64 = cert.KeyB64
+	cfg.Downstream.TLS.CertBase64 = cert.CertB64
+	cfg.Downstream.TLS.KeyBase64 = cert.KeyB64
 	cfg.UpstreamSettings.TimeoutMS = 5000
 
 	cancel := startServer(t, cfg)
@@ -79,8 +79,8 @@ func TestE2E_DDR_WrongType(t *testing.T) {
 	cfg.Downstream.DoH.UsePlaintextHTTP = true
 	cfg.Downstream.DoT.Enabled = false
 	cfg.DDR.Enabled = true
-	cfg.TLS.CertBase64 = cert.CertB64
-	cfg.TLS.KeyBase64 = cert.KeyB64
+	cfg.Downstream.TLS.CertBase64 = cert.CertB64
+	cfg.Downstream.TLS.KeyBase64 = cert.KeyB64
 	cfg.UpstreamSettings.TimeoutMS = 5000
 
 	cancel := startServer(t, cfg)
@@ -197,8 +197,11 @@ func TestE2E_RFC3225_DOBit(t *testing.T) {
 	t.Logf("DO=1: rcode=%s security=%v", dns.RcodeToString[resp.Rcode], resp.Security)
 }
 
-// TestE2E_RFC3225_CacheSegregation verifies DO=0 and DO=1 use separate cache entries.
-func TestE2E_RFC3225_CacheSegregation(t *testing.T) {
+// TestE2E_RFC3225_SharedCacheEntry verifies that a DO=0 and a DO=1 query for
+// the same name, which share one cache entry, are each answered for their
+// own DO bit: the DO bit echoed (RFC 3225 s3) and no RRSIG for the DO=0
+// client, whichever filled the entry.
+func TestE2E_RFC3225_SharedCacheEntry(t *testing.T) {
 	port := findFreePort(t)
 	cfg := plainConfig(port)
 	cfg.Cache.Enabled = true
@@ -234,6 +237,14 @@ func TestE2E_RFC3225_CacheSegregation(t *testing.T) {
 	}
 	if resp2.Rcode != dns.RcodeSuccess {
 		t.Fatalf("DO=1: rcode=%s", dns.RcodeToString[resp2.Rcode])
+	}
+	if resp1.Security || !resp2.Security {
+		t.Errorf("DO echo: DO=0 reply security=%v, DO=1 reply security=%v", resp1.Security, resp2.Security)
+	}
+	for _, rr := range append(append([]dns.RR{}, resp1.Answer...), resp1.Ns...) {
+		if _, ok := rr.(*dns.RRSIG); ok {
+			t.Error("DO=0 reply carries an RRSIG")
+		}
 	}
 	t.Logf("DO=0 answers=%d, DO=1 answers=%d", len(resp1.Answer), len(resp2.Answer))
 }

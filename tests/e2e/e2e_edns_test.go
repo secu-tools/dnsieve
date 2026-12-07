@@ -12,6 +12,7 @@ import (
 	"codeberg.org/miekg/dns"
 
 	"github.com/secu-tools/dnsieve/internal/config"
+	"github.com/secu-tools/dnsieve/internal/testutil"
 )
 
 // ============================================================
@@ -238,10 +239,10 @@ func TestE2E_EDNS_TCPKeepalive_NotOnUDP(t *testing.T) {
 // EDNS: Padding (RFC 7830 / RFC 8467)
 // ============================================================
 
-// TestE2E_EDNS_Padding_ResponsePadded_TCP verifies that when a client sends a
-// PADDING option over TCP the proxy echoes padding back in the response
-// (RFC 7830 / RFC 8467 s4.2).
-func TestE2E_EDNS_Padding_ResponsePadded_TCP(t *testing.T) {
+// TestE2E_EDNS_Padding_NoPaddingOnPlainTCP verifies that a padded query over
+// plain TCP gets an unpadded response: RFC 7830 s6, implementations MUST NOT
+// use padding on a transport that is not encrypted.
+func TestE2E_EDNS_Padding_NoPaddingOnPlainTCP(t *testing.T) {
 	port := findFreePort(t)
 	cfg := plainConfig(port)
 	cancel := startServerReachable(t, cfg)
@@ -251,36 +252,38 @@ func TestE2E_EDNS_Padding_ResponsePadded_TCP(t *testing.T) {
 	if resp.Rcode != dns.RcodeSuccess {
 		t.Fatalf("padding TCP: rcode=%s", dns.RcodeToString[resp.Rcode])
 	}
-	if findPadding(resp) == nil {
-		t.Error("RFC 7830: response must contain PADDING when client sent PADDING over TCP")
+	if findPadding(resp) != nil {
+		t.Error("RFC 7830 s6: padding must not be added on unencrypted plain TCP")
 	}
-	t.Logf("padding TCP: PADDING present in response")
 }
 
-// TestE2E_EDNS_Padding_ResponseBlockSize468 verifies that the padded TCP
-// response is aligned to 468-byte blocks (RFC 8467 s4.2).
-func TestE2E_EDNS_Padding_ResponseBlockSize468(t *testing.T) {
+// TestE2E_EDNS_Padding_ResponsePadded_DoT verifies that a padded query over
+// DoT gets a response padded to a multiple of 468 octets (RFC 7830 s4,
+// RFC 8467 s4.1).
+func TestE2E_EDNS_Padding_ResponsePadded_DoT(t *testing.T) {
+	cert := testutil.SelfSignedCert(t)
 	port := findFreePort(t)
-	cfg := plainConfig(port)
-	cancel := startServerReachable(t, cfg)
+	cfg := dotOnlyConfig(port, cert)
+	cancel := startServer(t, cfg)
 	defer cancel()
 
-	resp := queryWithPaddingTCP(t, port, "example.com", dns.TypeA)
+	resp := queryWithPaddingDoT(t, port, "example.com", dns.TypeA, insecureDoTTLS())
 	if resp.Rcode != dns.RcodeSuccess {
-		t.Fatalf("padding block size: rcode=%s", dns.RcodeToString[resp.Rcode])
+		t.Fatalf("padding DoT: rcode=%s", dns.RcodeToString[resp.Rcode])
+	}
+	if findPadding(resp) == nil {
+		t.Fatal("RFC 7830 s4: response must contain PADDING when the client sent PADDING over DoT")
 	}
 	if err := resp.Pack(); err != nil {
 		t.Fatalf("pack response: %v", err)
 	}
-	size := len(resp.Data)
-	if size%468 != 0 {
+	if size := len(resp.Data); size%468 != 0 {
 		t.Errorf("RFC 8467: padded response size = %d, not a multiple of 468 bytes", size)
 	}
-	t.Logf("padding block size: response = %d bytes (%d blocks of 468)", size, size/468)
 }
 
 // TestE2E_EDNS_Padding_NoPaddingOnUDP verifies that no PADDING is added to
-// UDP responses even when the client included a PADDING option (RFC 7830 s3.1).
+// UDP responses even when the client included a PADDING option (RFC 7830 s6).
 func TestE2E_EDNS_Padding_NoPaddingOnUDP(t *testing.T) {
 	port := findFreePort(t)
 	cfg := plainConfig(port)
@@ -292,7 +295,7 @@ func TestE2E_EDNS_Padding_NoPaddingOnUDP(t *testing.T) {
 		t.Fatalf("padding UDP: rcode=%s", dns.RcodeToString[resp.Rcode])
 	}
 	if findPadding(resp) != nil {
-		t.Error("RFC 7830 s3.1: padding must not be added to UDP responses")
+		t.Error("RFC 7830 s6: padding must not be added to UDP responses")
 	}
 	t.Logf("padding UDP: no PADDING in response (correct)")
 }

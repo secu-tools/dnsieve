@@ -724,50 +724,97 @@ func TestCloneMsg_nil(t *testing.T) {
 	}
 }
 
-// TestCacheKey_DOBitSegregation verifies that queries with the DO (DNSSEC OK)
-// bit set are stored under a different cache key than the same query without
-// DO=1. This is required by RFC 3225 and prevents a DO=0 client from reading
-// a cached DNSSEC-signed response that was fetched on behalf of a DO=1 client.
-func TestCacheKey_DOBitSegregation(t *testing.T) {
-	c := New(100, 3600, 5, 0)
-
-	queryNoDO := makeQuery("dnssec.example.com", dns.TypeA)
-	respNoDO := makeResp(queryNoDO, 300)
-	c.Put(queryNoDO, respNoDO, false, false)
-
-	// Build the same query but with DO=1, as it arrives off the wire.
-	// Msg.Unpack decomposes the OPT record into the message-level UDPSize and
-	// Security fields, so a hand-appended *dns.OPT in Pseudo is a shape no
-	// client can send and would not exercise the real DO detection path.
-	queryDO := makeQuery("dnssec.example.com", dns.TypeA)
-	queryDO.UDPSize = 4096
-	queryDO.Security = true
-	if err := queryDO.Pack(); err != nil {
+// doQuery builds a DO=1 query the way one arrives off the wire. Msg.Unpack
+// decomposes the OPT record into the message-level UDPSize and Security
+// fields, so a hand-appended *dns.OPT in Pseudo is a shape no client can send
+// and would not exercise the real DO detection path.
+func doQuery(t *testing.T, name string, qtype uint16) *dns.Msg {
+	t.Helper()
+	q := makeQuery(name, qtype)
+	q.UDPSize = 4096
+	q.Security = true
+	if err := q.Pack(); err != nil {
 		t.Fatalf("pack DO query: %v", err)
 	}
-	wire := append([]byte(nil), queryDO.Data...)
-	queryDO = new(dns.Msg)
-	queryDO.Data = wire
-	if err := queryDO.Unpack(); err != nil {
+	out := new(dns.Msg)
+	out.Data = append([]byte(nil), q.Data...)
+	if err := out.Unpack(); err != nil {
 		t.Fatalf("unpack DO query: %v", err)
 	}
+	return out
+}
 
-	// DO=1 query must not hit the DO=0 cache entry.
-	if entry, _ := c.Get(queryDO); entry != nil {
-		t.Error("DO=1 query must not get a cache hit from a DO=0 entry")
+// TestCacheKey_DOBitShared pins that DO=0 and DO=1 queries share one entry.
+// Upstreams are always asked with DO=1, so the stored answer is the same for
+// both; what a client without DO is sent is cut down when the reply is
+// written, not by keeping a second copy (RFC 3225 s3: "cached data MUST NOT
+// be modified"; RFC 4035 s4.5 indexes the entry by <QNAME, QTYPE, QCLASS>).
+func TestCacheKey_DOBitShared(t *testing.T) {
+	for _, doFirst := range []bool{false, true} {
+		c := New(100, 3600, 5, 0)
+		plain := makeQuery("dnssec.example.com", dns.TypeA)
+		signed := doQuery(t, "dnssec.example.com", dns.TypeA)
+		first, second := plain, signed
+		if doFirst {
+			first, second = signed, plain
+		}
+
+		c.Put(first, makeResp(first, 300), false, false)
+		if entry, _ := c.Get(second); entry == nil {
+			t.Errorf("doFirst=%v: the other DO value missed the entry", doFirst)
+		}
+		if got := cacheKey(plain); got != cacheKey(signed) || got != "dnssec.example.com./A/IN" {
+			t.Errorf("keys %q and %q, want both dnssec.example.com./A/IN", cacheKey(plain), cacheKey(signed))
+		}
+		c.Put(second, makeResp(second, 300), false, false)
+		if c.Len() != 1 {
+			t.Errorf("doFirst=%v: %d entries, want 1", doFirst, c.Len())
+		}
 	}
+}
 
-	// Cache a response for the DO=1 query and verify DO=0 still gets its own entry.
-	respDO := makeResp(queryDO, 300)
-	c.Put(queryDO, respDO, false, false)
-
-	if c.Len() != 2 {
-		t.Errorf("expected 2 separate cache entries (DO=0 and DO=1), got %d", c.Len())
+// TestCachePut_DNSSECFlagFromContent pins that an entry's DNSSEC flag says
+// whether the stored response carries DNSSEC data (RRSIG records or AD=1),
+// as the cache.dnssec log field documents, and not which client's DO bit
+// happened to fill the shared entry.
+func TestCachePut_DNSSECFlagFromContent(t *testing.T) {
+	signedResp := func(q *dns.Msg) *dns.Msg {
+		r := makeResp(q, 300)
+		r.Answer = append(r.Answer, &dns.RRSIG{
+			Hdr:   dns.Header{Name: q.Question[0].Header().Name, Class: dns.ClassINET, TTL: 300},
+			RRSIG: rdata.RRSIG{TypeCovered: dns.TypeA, Algorithm: 8, Labels: 3, OrigTTL: 300, SignerName: "example.com."},
+		})
+		return r
 	}
-
-	// DO=0 query still returns the DO=0 entry.
-	if entry, _ := c.Get(queryNoDO); entry == nil {
-		t.Error("DO=0 query should still return the DO=0 cache entry")
+	validated := func(q *dns.Msg) *dns.Msg {
+		r := makeResp(q, 300)
+		r.AuthenticatedData = true
+		return r
+	}
+	for _, tc := range []struct {
+		name string
+		resp func(*dns.Msg) *dns.Msg
+		want bool
+	}{
+		{"plain", func(q *dns.Msg) *dns.Msg { return makeResp(q, 300) }, false},
+		{"rrsig", signedResp, true},
+		{"ad", validated, true},
+	} {
+		for _, do := range []bool{false, true} {
+			c := New(100, 3600, 5, 0)
+			q := makeQuery("flag.example.com", dns.TypeA)
+			if do {
+				q = doQuery(t, "flag.example.com", dns.TypeA)
+			}
+			c.Put(q, tc.resp(q), false, false)
+			entry, _ := c.Get(q)
+			if entry == nil {
+				t.Fatalf("%s DO=%v: not cached", tc.name, do)
+			}
+			if entry.DNSSEC != tc.want {
+				t.Errorf("%s DO=%v: DNSSEC=%v, want %v", tc.name, do, entry.DNSSEC, tc.want)
+			}
+		}
 	}
 }
 
@@ -1248,7 +1295,8 @@ func TestKeyDomain(t *testing.T) {
 		want string
 	}{
 		{"example.com./A/IN", "example.com."},
-		{"example.com./A/IN/DO", "example.com."},
+		{"example.com./A/IN/CD", "example.com."},
+		{"example.com./A/IN/ECS=8.8.4.0/24", "example.com."},
 		{"example.com.", "example.com."},
 		{"", ""},
 	}
@@ -1410,5 +1458,109 @@ func TestSetKeyExtra(t *testing.T) {
 	}
 	if n := c.InvalidateIf(func(name string, _ *Entry) bool { return name == "example.com." }); n != 2 {
 		t.Errorf("InvalidateIf by name removed %d entries, want both", n)
+	}
+}
+
+// TestNew_DefaultMinTTLIs1800 verifies the server-side floor default: a 60s
+// answer is kept 1800s.
+// Only a negative value (rejected by Validate) falls back to the defaults.
+func TestNew_DefaultMinTTLIs1800(t *testing.T) {
+	c := New(100, -1, -1, 0)
+	query := makeQuery("short.example.com", dns.TypeA)
+	if ttl := c.computeTTL(makeResp(query, 60), false); ttl != 1800*time.Second {
+		t.Errorf("computeTTL(60s answer) = %v, want 1800s", ttl)
+	}
+	if ttl := c.computeTTL(makeResp(query, 86400), false); ttl != 86400*time.Second {
+		t.Errorf("computeTTL(86400s answer) = %v, want 86400s", ttl)
+	}
+	if ttl := c.computeTTL(makeResp(query, 60), true); ttl != 86400*time.Second {
+		t.Errorf("computeTTL(blocked) = %v, want 86400s", ttl)
+	}
+}
+
+// TestTimeLeft verifies the seconds an entry has left, at least 1.
+func TestTimeLeft(t *testing.T) {
+	now := time.Now()
+	cases := []struct {
+		expires time.Time
+		want    uint32
+	}{
+		{now.Add(1800*time.Second + 500*time.Millisecond), 1800},
+		{now.Add(500 * time.Millisecond), 1},
+		{now.Add(-time.Hour), 1},
+	}
+	for _, tc := range cases {
+		if got := TimeLeft(&Entry{ExpiresAt: tc.expires}); got != tc.want {
+			t.Errorf("TimeLeft(%v from now) = %d, want %d", time.Until(tc.expires).Round(time.Second), got, tc.want)
+		}
+	}
+}
+
+// TestMakeCachedResponse_CapsAtTimeLeft verifies a hit never carries a TTL
+// above the time the entry has left, and keeps a lower one.
+func TestMakeCachedResponse_CapsAtTimeLeft(t *testing.T) {
+	c := New(100, 3600, 5, 0)
+	query := makeQuery("cap.example.com", dns.TypeA)
+	c.Put(query, makeResp(query, 86400), false, false)
+	entry, _ := c.Get(query)
+	if entry == nil {
+		t.Fatal("not cached")
+	}
+	entry.ExpiresAt = time.Now().Add(700*time.Second + 500*time.Millisecond)
+	if got := MakeCachedResponse(query, entry).Answer[0].Header().TTL; got != 700 {
+		t.Errorf("TTL = %d, want 700", got)
+	}
+	entry.ExpiresAt = time.Now().Add(90000 * time.Second)
+	if got := MakeCachedResponse(query, entry).Answer[0].Header().TTL; got != 86400 {
+		t.Errorf("TTL = %d, want the stored 86400", got)
+	}
+}
+
+// TestNew_ZeroTTLSettingsAreLiteral verifies min_ttl 0 means no floor and
+// blocked_ttl 0 means blocked replies are not cached.
+func TestNew_ZeroTTLSettingsAreLiteral(t *testing.T) {
+	c := New(100, 0, 0, 0)
+	query := makeQuery("zero.example.com", dns.TypeA)
+	if ttl := c.computeTTL(makeResp(query, 60), false); ttl != 60*time.Second {
+		t.Errorf("computeTTL(60s answer) with min_ttl 0 = %v, want 60s", ttl)
+	}
+	if ttl := c.computeTTL(makeResp(query, 60), true); ttl != 0 {
+		t.Errorf("computeTTL(blocked) with blocked_ttl 0 = %v, want 0", ttl)
+	}
+}
+
+// TestPut_ZeroLifetimeNotStored verifies a zero lifetime stores nothing, so
+// an already-expired entry cannot take a slot or evict a live one.
+func TestPut_ZeroLifetimeNotStored(t *testing.T) {
+	c := New(1, 0, 0, 0)
+	live := makeQuery("live.example.com", dns.TypeA)
+	if !c.Put(live, makeResp(live, 300), false, false) {
+		t.Fatal("Put of a 300s answer reported not stored")
+	}
+
+	zero := makeQuery("zero.example.com", dns.TypeA)
+	if c.Put(zero, makeResp(zero, 0), false, false) {
+		t.Error("Put of a 0-TTL answer with min_ttl 0 reported stored")
+	}
+	if c.Put(zero, makeResp(zero, 300), true, false) {
+		t.Error("Put of a block with blocked_ttl 0 reported stored")
+	}
+	if c.Len() != 1 {
+		t.Errorf("Len = %d, want 1", c.Len())
+	}
+	if e, _ := c.Get(live); e == nil {
+		t.Error("the live entry was evicted by a zero-lifetime Put")
+	}
+}
+
+// TestPut_ReportsStored verifies Put reports a normal store.
+func TestPut_ReportsStored(t *testing.T) {
+	c := New(100, 3600, 5, 0)
+	query := makeQuery("ok.example.com", dns.TypeA)
+	if !c.Put(query, makeResp(query, 60), false, false) {
+		t.Error("Put reported not stored")
+	}
+	if !c.Put(query, makeResp(query, 60), true, false) {
+		t.Error("Put of a block reported not stored")
 	}
 }

@@ -5,9 +5,7 @@ package upstream
 import (
 	"context"
 	"crypto/tls"
-	"encoding/binary"
 	"fmt"
-	"io"
 	"net"
 	"net/netip"
 	"strings"
@@ -37,69 +35,7 @@ func startTLSDNSServer(t *testing.T, cert tls.Certificate, handler func(q *dns.M
 // without re-implementing the listener.
 func startTLSDNSServerHook(t *testing.T, cert tls.Certificate, handler func(q *dns.Msg) *dns.Msg, onAccept func(net.Conn)) string {
 	t.Helper()
-	tlsCfg := &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		MinVersion:   tls.VersionTLS12,
-	}
-	ln, err := tls.Listen("tcp", "127.0.0.1:0", tlsCfg)
-	if err != nil {
-		t.Fatalf("start TLS listener: %v", err)
-	}
-	t.Cleanup(func() { ln.Close() })
-
-	go func() {
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			if onAccept != nil {
-				onAccept(conn)
-			}
-			go serveDNSTCPConn(conn, handler)
-		}
-	}()
-
-	return ln.Addr().String()
-}
-
-// serveDNSTCPConn reads DNS messages from a TCP (or TLS) connection and writes
-// responses.  Messages use the standard 2-byte big-endian length prefix.
-func serveDNSTCPConn(conn net.Conn, handler func(q *dns.Msg) *dns.Msg) {
-	defer conn.Close()
-	for {
-		// Read the 2-byte message length.
-		var msgLen uint16
-		if err := binary.Read(conn, binary.BigEndian, &msgLen); err != nil {
-			return
-		}
-		// Read exactly msgLen bytes.
-		buf := make([]byte, msgLen)
-		if _, err := io.ReadFull(conn, buf); err != nil {
-			return
-		}
-		// Parse the query.
-		q := new(dns.Msg)
-		q.Data = buf
-		if err := q.Unpack(); err != nil {
-			return
-		}
-		// Generate the response.
-		resp := handler(q)
-		if resp == nil {
-			return // handler signals: close without responding
-		}
-		if err := resp.Pack(); err != nil {
-			return
-		}
-		// Write 2-byte length prefix + response.
-		out := make([]byte, 2+len(resp.Data))
-		binary.BigEndian.PutUint16(out, uint16(len(resp.Data)))
-		copy(out[2:], resp.Data)
-		if _, err := conn.Write(out); err != nil {
-			return
-		}
-	}
+	return testutil.StartDoTServer(t, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}, handler, onAccept)
 }
 
 // makeSuccessResponse returns a valid A-record response for the given query.
@@ -121,7 +57,7 @@ func makeSuccessResponse(query *dns.Msg) *dns.Msg {
 // TestNewDoTClient_BareIPv4DefaultPort verifies that a raw IPv4 address without
 // a port gets the default DoT port (853) appended.
 func TestNewDoTClient_BareIPv4DefaultPort(t *testing.T) {
-	c, err := NewDoTClient("1.1.1.1", false, "auto", resolveDisabled, 10, nil)
+	c, err := NewDoTClient("1.1.1.1", TLSOptions{SkipVerify: true}, "auto", resolveDisabled, 10, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -133,7 +69,7 @@ func TestNewDoTClient_BareIPv4DefaultPort(t *testing.T) {
 // TestNewDoTClient_HostnameWithPort verifies that a hostname:port address
 // preserves the port and uses the hostname as the TLS ServerName.
 func TestNewDoTClient_HostnameWithPort(t *testing.T) {
-	c, err := NewDoTClient("dns.example.com:853", false, "auto", resolveDisabled, 10, nil)
+	c, err := NewDoTClient("dns.example.com:853", TLSOptions{SkipVerify: true}, "auto", resolveDisabled, 10, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -148,7 +84,7 @@ func TestNewDoTClient_HostnameWithPort(t *testing.T) {
 // TestNewDoTClient_VerifyCertTrue verifies that verifyCert=true sets
 // InsecureSkipVerify to false (certificate verification is enabled).
 func TestNewDoTClient_VerifyCertTrue(t *testing.T) {
-	c, err := NewDoTClient("1.1.1.1:853", true, "auto", resolveDisabled, 10, nil)
+	c, err := NewDoTClient("1.1.1.1:853", TLSOptions{}, "auto", resolveDisabled, 10, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -160,7 +96,7 @@ func TestNewDoTClient_VerifyCertTrue(t *testing.T) {
 // TestNewDoTClient_VerifyCertFalse verifies that verifyCert=false sets
 // InsecureSkipVerify to true (certificate verification is disabled).
 func TestNewDoTClient_VerifyCertFalse(t *testing.T) {
-	c, err := NewDoTClient("1.1.1.1:853", false, "auto", resolveDisabled, 10, nil)
+	c, err := NewDoTClient("1.1.1.1:853", TLSOptions{SkipVerify: true}, "auto", resolveDisabled, 10, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -172,7 +108,7 @@ func TestNewDoTClient_VerifyCertFalse(t *testing.T) {
 // --- String ---
 
 func TestDoTClient_String(t *testing.T) {
-	c, err := NewDoTClient("1.1.1.1:853", false, "auto", resolveDisabled, 10, nil)
+	c, err := NewDoTClient("1.1.1.1:853", TLSOptions{SkipVerify: true}, "auto", resolveDisabled, 10, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -194,7 +130,7 @@ func TestDoTClient_SuccessfulQuery(t *testing.T) {
 	addr := startTLSDNSServer(t, cert, makeSuccessResponse)
 
 	// verifyCert=false so the client accepts our self-signed cert.
-	client, err := NewDoTClient(addr, false, "auto", resolveDisabled, 10, nil)
+	client, err := NewDoTClient(addr, TLSOptions{SkipVerify: true}, "auto", resolveDisabled, 10, nil)
 	if err != nil {
 		t.Fatalf("NewDoTClient: %v", err)
 	}
@@ -234,7 +170,7 @@ func TestDoTClient_SuccessfulAAAAQuery(t *testing.T) {
 		return resp
 	})
 
-	client, err := NewDoTClient(addr, false, "auto", resolveDisabled, 10, nil)
+	client, err := NewDoTClient(addr, TLSOptions{SkipVerify: true}, "auto", resolveDisabled, 10, nil)
 	if err != nil {
 		t.Fatalf("NewDoTClient: %v", err)
 	}
@@ -261,7 +197,7 @@ func TestDoTClient_NXDomainResponse(t *testing.T) {
 		return resp
 	})
 
-	client, err := NewDoTClient(addr, false, "auto", resolveDisabled, 10, nil)
+	client, err := NewDoTClient(addr, TLSOptions{SkipVerify: true}, "auto", resolveDisabled, 10, nil)
 	if err != nil {
 		t.Fatalf("NewDoTClient: %v", err)
 	}
@@ -288,7 +224,7 @@ func TestDoTClient_ServerClosesConnection(t *testing.T) {
 		return nil
 	})
 
-	client, err := NewDoTClient(addr, false, "auto", resolveDisabled, 10, nil)
+	client, err := NewDoTClient(addr, TLSOptions{SkipVerify: true}, "auto", resolveDisabled, 10, nil)
 	if err != nil {
 		t.Fatalf("NewDoTClient: %v", err)
 	}
@@ -309,7 +245,7 @@ func TestDoTClient_ContextAlreadyExpired(t *testing.T) {
 	cert := testutil.SelfSignedCert(t).TLS
 	addr := startTLSDNSServer(t, cert, makeSuccessResponse)
 
-	client, err := NewDoTClient(addr, false, "auto", resolveDisabled, 10, nil)
+	client, err := NewDoTClient(addr, TLSOptions{SkipVerify: true}, "auto", resolveDisabled, 10, nil)
 	if err != nil {
 		t.Fatalf("NewDoTClient: %v", err)
 	}
@@ -328,7 +264,7 @@ func TestDoTClient_ContextAlreadyExpired(t *testing.T) {
 // returns a non-nil error.
 func TestDoTClient_UnreachableServer(t *testing.T) {
 	// Port 1 should be unreachable.
-	client, err := NewDoTClient("127.0.0.1:1", false, "auto", resolveDisabled, 10, nil)
+	client, err := NewDoTClient("127.0.0.1:1", TLSOptions{SkipVerify: true}, "auto", resolveDisabled, 10, nil)
 	if err != nil {
 		t.Fatalf("NewDoTClient: %v", err)
 	}
@@ -347,7 +283,7 @@ func TestDoTClient_UnreachableServer(t *testing.T) {
 // does not repeat the upstream address. The address is already present in
 // DoTClient.String() so including it again in the error is redundant.
 func TestDoTClient_NoAddressInError(t *testing.T) {
-	client, err := NewDoTClient("127.0.0.1:1", false, "auto", resolveDisabled, 10, nil)
+	client, err := NewDoTClient("127.0.0.1:1", TLSOptions{SkipVerify: true}, "auto", resolveDisabled, 10, nil)
 	if err != nil {
 		t.Fatalf("NewDoTClient: %v", err)
 	}
@@ -413,7 +349,7 @@ func TestDoTClient_MultipleSequentialQueries(t *testing.T) {
 	cert := testutil.SelfSignedCert(t).TLS
 	addr := startTLSDNSServer(t, cert, makeSuccessResponse)
 
-	client, err := NewDoTClient(addr, false, "auto", resolveDisabled, 10, nil)
+	client, err := NewDoTClient(addr, TLSOptions{SkipVerify: true}, "auto", resolveDisabled, 10, nil)
 	if err != nil {
 		t.Fatalf("NewDoTClient: %v", err)
 	}
@@ -440,7 +376,7 @@ func TestDoTClient_WithBootstrap(t *testing.T) {
 	bootstrapAddr := startMockBootstrapServer(t, "127.0.0.1", false)
 
 	// "dns.example.test" is not a real hostname; the bootstrap should resolve it.
-	c, err := NewDoTClient("dns.example.test:853", false, "auto", resolveDisabled, 10, nil, bootstrapAddr)
+	c, err := NewDoTClient("dns.example.test:853", TLSOptions{SkipVerify: true}, "auto", resolveDisabled, 10, nil, bootstrapAddr)
 	if err != nil {
 		t.Fatalf("NewDoTClient with bootstrap: %v", err)
 	}
@@ -459,7 +395,7 @@ func TestDoTClient_WithBootstrap(t *testing.T) {
 // constructor.
 func TestDoTClient_BootstrapFailureFallback(t *testing.T) {
 	// Bootstrap server at port 1 is unreachable.
-	c, err := NewDoTClient("dns.example.test:853", false, "auto", resolveDisabled, 10, nil, "127.0.0.1:1")
+	c, err := NewDoTClient("dns.example.test:853", TLSOptions{SkipVerify: true}, "auto", resolveDisabled, 10, nil, "127.0.0.1:1")
 	if err != nil {
 		t.Fatalf("NewDoTClient should not fail on bootstrap timeout: %v", err)
 	}

@@ -24,6 +24,12 @@ var (
 // isBlockedResponse reports whether a DNS response represents a blocked domain.
 // In default "null" mode: NOERROR with 0.0.0.0 (A) or :: (AAAA) and EDE Blocked.
 // In other modes: checks for EDE Blocked regardless of rcode.
+// blockedTestDomain is Cloudflare's malware test name, which the default
+// upstreams block (security.cloudflare-dns.com answers 0.0.0.0 and :: with
+// EDE 16). A test fails when it is not blocked, so a passing run means
+// blocking was exercised.
+const blockedTestDomain = "malware.testcategory.com"
+
 func isBlockedResponse(resp *dns.Msg) bool {
 	return hasEDEBlocked(resp)
 }
@@ -51,10 +57,10 @@ func isBlockedNull(resp *dns.Msg) bool {
 
 func TestIntegration_BlockedDomain_IPv4(t *testing.T) {
 	cfg := config.DefaultConfig()
-	port, cancel := startTestServer(t, cfg)
+	port, cancel := startBlockTestServer(t, cfg)
 	defer cancel()
 
-	resp := queryLocal(t, port, "isitphishing.org", dns.TypeA)
+	resp := queryLocal(t, port, blockedTestDomain, dns.TypeA)
 	if isBlockedNull(resp) {
 		t.Logf("block IPv4: confirmed NOERROR + 0.0.0.0 + EDE Blocked (null mode)")
 		return
@@ -63,15 +69,15 @@ func TestIntegration_BlockedDomain_IPv4(t *testing.T) {
 		t.Logf("block IPv4: confirmed EDE Blocked (rcode=%s)", dns.RcodeToString[resp.Rcode])
 		return
 	}
-	t.Log("warning: test domain was not blocked by any configured upstream")
+	t.Errorf("%s A was not blocked (rcode=%s answers=%v)", blockedTestDomain, dns.RcodeToString[resp.Rcode], resp.Answer)
 }
 
 func TestIntegration_BlockedDomain_IPv6(t *testing.T) {
 	cfg := config.DefaultConfig()
-	port, cancel := startTestServer(t, cfg)
+	port, cancel := startBlockTestServer(t, cfg)
 	defer cancel()
 
-	resp := queryLocal(t, port, "isitphishing.org", dns.TypeAAAA)
+	resp := queryLocal(t, port, blockedTestDomain, dns.TypeAAAA)
 	if isBlockedNull(resp) {
 		t.Logf("block IPv6: confirmed NOERROR + :: + EDE Blocked (null mode)")
 		return
@@ -80,17 +86,19 @@ func TestIntegration_BlockedDomain_IPv6(t *testing.T) {
 		t.Logf("block IPv6: confirmed EDE Blocked (rcode=%s)", dns.RcodeToString[resp.Rcode])
 		return
 	}
-	t.Log("warning: AAAA block not observed (may not be blocked by configured upstreams)")
+	t.Errorf("%s AAAA was not blocked (rcode=%s answers=%v)", blockedTestDomain, dns.RcodeToString[resp.Rcode], resp.Answer)
 }
 
 func TestIntegration_BlockedNeverLeaked(t *testing.T) {
 	cfg := config.DefaultConfig()
-	port, cancel := startTestServer(t, cfg)
+	port, cancel := startBlockTestServer(t, cfg)
 	defer cancel()
 
 	for i := 0; i < 5; i++ {
-		resp := queryLocal(t, port, "isitphishing.org", dns.TypeA)
-		if isBlockedResponse(resp) {
+		resp := queryLocal(t, port, blockedTestDomain, dns.TypeA)
+		if !isBlockedResponse(resp) {
+			t.Errorf("attempt %d: %s was not blocked (answers=%v)", i+1, blockedTestDomain, resp.Answer)
+		} else {
 			// In null mode: answer should only contain 0.0.0.0
 			for _, rr := range resp.Answer {
 				if a, ok := rr.(*dns.A); ok {
@@ -105,10 +113,10 @@ func TestIntegration_BlockedNeverLeaked(t *testing.T) {
 
 func TestIntegration_BlockedDomain_EDE(t *testing.T) {
 	cfg := config.DefaultConfig()
-	port, cancel := startTestServer(t, cfg)
+	port, cancel := startBlockTestServer(t, cfg)
 	defer cancel()
 
-	resp := queryLocal(t, port, "isitphishing.org", dns.TypeA)
+	resp := queryLocal(t, port, blockedTestDomain, dns.TypeA)
 	if hasEDEBlocked(resp) {
 		t.Logf("block EDE: confirmed EDE Blocked (code %d)", dns.ExtendedErrorBlocked)
 		// Verify EDE extra text contains upstream info
@@ -118,18 +126,18 @@ func TestIntegration_BlockedDomain_EDE(t *testing.T) {
 			}
 		}
 	} else {
-		t.Logf("info: blocked EDE not observed (rcode=%s, may not be blocked by upstream)",
-			dns.RcodeToString[resp.Rcode])
+		t.Errorf("blocked EDE not observed for %s (rcode=%s)",
+			blockedTestDomain, dns.RcodeToString[resp.Rcode])
 	}
 }
 
 func TestIntegration_BlockedDomain_NXDomainMode(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.Blocking.Mode = dnsmsg.BlockingModeNXDomain
-	port, cancel := startTestServer(t, cfg)
+	port, cancel := startBlockTestServer(t, cfg)
 	defer cancel()
 
-	resp := queryLocal(t, port, "isitphishing.org", dns.TypeA)
+	resp := queryLocal(t, port, blockedTestDomain, dns.TypeA)
 	if hasEDEBlocked(resp) {
 		if resp.Rcode != dns.RcodeNameError {
 			t.Errorf("nxdomain mode: rcode=%s, want NXDOMAIN", dns.RcodeToString[resp.Rcode])
@@ -139,17 +147,17 @@ func TestIntegration_BlockedDomain_NXDomainMode(t *testing.T) {
 		}
 		t.Logf("block nxdomain: confirmed NXDOMAIN + EDE Blocked")
 	} else {
-		t.Log("info: domain not blocked by upstream in nxdomain mode test")
+		t.Errorf("nxdomain mode: %s was not blocked (rcode=%s)", blockedTestDomain, dns.RcodeToString[resp.Rcode])
 	}
 }
 
 func TestIntegration_BlockedDomain_NODATAMode(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.Blocking.Mode = dnsmsg.BlockingModeNODATA
-	port, cancel := startTestServer(t, cfg)
+	port, cancel := startBlockTestServer(t, cfg)
 	defer cancel()
 
-	resp := queryLocal(t, port, "isitphishing.org", dns.TypeA)
+	resp := queryLocal(t, port, blockedTestDomain, dns.TypeA)
 	if hasEDEBlocked(resp) {
 		if resp.Rcode != dns.RcodeSuccess {
 			t.Errorf("nodata mode: rcode=%s, want NOERROR", dns.RcodeToString[resp.Rcode])
@@ -159,17 +167,17 @@ func TestIntegration_BlockedDomain_NODATAMode(t *testing.T) {
 		}
 		t.Logf("block nodata: confirmed NOERROR + empty answer + EDE Blocked")
 	} else {
-		t.Log("info: domain not blocked by upstream in nodata mode test")
+		t.Errorf("nodata mode: %s was not blocked (rcode=%s)", blockedTestDomain, dns.RcodeToString[resp.Rcode])
 	}
 }
 
 func TestIntegration_BlockedDomain_RefusedMode(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.Blocking.Mode = dnsmsg.BlockingModeRefused
-	port, cancel := startTestServer(t, cfg)
+	port, cancel := startBlockTestServer(t, cfg)
 	defer cancel()
 
-	resp := queryLocal(t, port, "isitphishing.org", dns.TypeA)
+	resp := queryLocal(t, port, blockedTestDomain, dns.TypeA)
 	if hasEDEBlocked(resp) {
 		if resp.Rcode != dns.RcodeRefused {
 			t.Errorf("refused mode: rcode=%s, want REFUSED", dns.RcodeToString[resp.Rcode])
@@ -179,6 +187,6 @@ func TestIntegration_BlockedDomain_RefusedMode(t *testing.T) {
 		}
 		t.Logf("block refused: confirmed REFUSED + EDE Blocked")
 	} else {
-		t.Log("info: domain not blocked by upstream in refused mode test")
+		t.Errorf("refused mode: %s was not blocked (rcode=%s)", blockedTestDomain, dns.RcodeToString[resp.Rcode])
 	}
 }

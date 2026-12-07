@@ -101,12 +101,12 @@ func TestE2E_Whitelist_Cache_Bypass_Blocked(t *testing.T) {
 	cancel := startServer(t, cfg)
 	defer cancel()
 
-	resp1 := queryUDP(t, port, knownBlocked, dns.TypeA)
+	resp1 := queryUDPEDNS(t, port, knownBlocked, dns.TypeA)
 
 	// If the first query succeeded (unblocked by whitelist resolver), verify
 	// the second query is also unblocked (served from cache).
 	if resp1.Rcode == dns.RcodeSuccess && !isBlockedIPv4(resp1) {
-		resp2 := queryUDP(t, port, knownBlocked, dns.TypeA)
+		resp2 := queryUDPEDNS(t, port, knownBlocked, dns.TypeA)
 		if isBlockedIPv4(resp2) {
 			t.Error("whitelist bypass+cache: second query should not be blocked (must come from whitelist cache)")
 		} else {
@@ -115,7 +115,8 @@ func TestE2E_Whitelist_Cache_Bypass_Blocked(t *testing.T) {
 		return
 	}
 
-	t.Logf("info: domain %s not resolved unblocked by whitelist resolver (may vary by network)", knownBlocked)
+	t.Errorf("whitelisted %s was not resolved unblocked (rcode=%s answers=%v)",
+		knownBlocked, dns.RcodeToString[resp1.Rcode], resp1.Answer)
 }
 
 // TestE2E_Whitelist_Cache_Disabled verifies that when cache is disabled,

@@ -11,7 +11,7 @@ the cache sits in the query pipeline see
 ## Overview
 
 DNSieve keeps a single in-memory cache shared by all query paths, keyed by
-the DNS question (name + type + class, plus the DO and CD bits). Each entry stores the wire-format
+the DNS question (name + type + class, plus the CD bit). Each entry stores the wire-format
 response plus metadata (expiry, Blocked / Whitelisted / DNSSEC flags).
 
 - **Single cache**: whitelist, blocked, and general responses share one map,
@@ -41,17 +41,19 @@ Each entry uses roughly 500-1500 bytes depending on response size:
 ## Cache Key Format
 
 ```
-<lowercased-fqdn>/<qtype>/<qclass>[/DO][/CD]
+<lowercased-fqdn>/<qtype>/<qclass>[/CD][/ECS=<prefix>]
 ```
 
-Example: `example.com./A/IN`, or `example.com./A/IN/DO` for a DO=1 query.
+Example: `example.com./A/IN`, or `example.com./A/IN/CD` for a CD=1 query.
 
 - **Case-insensitive**: names are lowercased (RFC 4343), ASCII letters only.
 - **Type-segregated**: A and AAAA for the same name are separate entries.
 - **CD-segregated**: a CD=1 query asks the upstream to skip DNSSEC
   validation, so its answer is never served to CD=0 clients (RFC 4035 s4.7).
-- **DO-bit segregated**: DO=0 and DO=1 queries use different keys (RFC 3225),
-  so DNSSEC and non-DNSSEC clients never see each other's responses.
+- **ECS-segregated**: in ECS `forward` mode, answers are kept per client
+  subnet.
+- **Shared across the DO bit**: upstreams are always asked with DO=1, so one
+  entry serves both; DNSSEC records are removed per client on the way out.
 - **Unknown types/classes**: encoded numerically as `TYPEn`/`CLASSn`.
 
 ## Entry Structure
@@ -61,23 +63,32 @@ Example: `example.com./A/IN`, or `example.com./A/IN/DO` for a DO=1 query.
 | `Data`       | `[]byte`   | Wire-format packed DNS message                    |
 | `Blocked`    | `bool`     | Entry represents a blocked response               |
 | `Whitelisted`| `bool`     | Entry was resolved via the whitelist resolver     |
-| `DNSSEC`     | `bool`     | Originating query had DO=1                        |
+| `DNSSEC`     | `bool`     | Stored response carries DNSSEC data (RRSIG or AD=1) |
 | `ExpiresAt`  | `time.Time`| Expiry time                                       |
 | `InsertedAt` | `time.Time`| Insertion time                                    |
 
 ## TTL Handling
 
+How long DNSieve keeps an entry:
+
 - **Normal responses**: `cached_ttl = max(min(all Answer/Authority TTLs), min_ttl)`.
-  Responses without such records (e.g. NODATA) use `min_ttl`.
+  Responses without such records (e.g. NODATA without an SOA) use `min_ttl`.
 - **Blocked responses**: always cached for `blocked_ttl`, regardless of the
   upstream TTL. (Local blacklist hits bypass the cache entirely; see below.)
-- **On serve**: record TTLs are capped at the seconds remaining until expiry,
-  with a 1-second minimum so clients never receive 0-TTL records.
+- A lifetime of 0 means the response is not cached.
+
+The cache keeps upstream TTLs unchanged. What clients get:
+
+- **Fresh answers**: `max(upstream TTL, client_min_ttl)` per record.
+- **Cache hits**: the same, capped at the seconds left (at least 1).
+- **Negative answers (NXDOMAIN / NODATA)**: the SOA TTL is raised to
+  `negative_min_ttl` (its MINIMUM too, for clients without DNSSEC).
+- **Blocked replies**: `client_blocked_ttl`, capped at the seconds left.
+- **DoH `Cache-Control`**: `max-age` is the lowest TTL sent; for a reply with no answers, never above its SOA MINIMUM.
 
 > [!TIP]
-> `min_ttl` (default 60) stops very short CDN TTLs from causing bursts of
-> upstream queries. Setting it too high serves stale data longer than the
-> upstream intended.
+> `min_ttl` stops short CDN TTLs from causing bursts of upstream queries;
+> `client_min_ttl` does the same for clients. Too high serves stale data.
 
 ## Eviction Policy
 
@@ -131,8 +142,8 @@ whitelist membership:
 
 The membership check uses full wildcard matching (`*.example.com` covers the
 apex and all subdomains at any depth), so adding or removing a wildcard
-correctly invalidates deep-subdomain entries. DO-bit variants and all query
-types for a domain are covered by the same pass.
+correctly invalidates deep-subdomain entries. CD and ECS variants and all
+query types for a domain are covered by the same pass.
 
 Invalidation is selective (only changed domains), runs off the hot path, and
 holds the write lock only for an in-memory scan -- a few milliseconds even on

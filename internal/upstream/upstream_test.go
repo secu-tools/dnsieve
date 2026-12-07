@@ -22,7 +22,6 @@ import (
 	"github.com/secu-tools/dnsieve/internal/config"
 	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 	"github.com/secu-tools/dnsieve/internal/domainlist"
-	"github.com/secu-tools/dnsieve/internal/edns"
 	"github.com/secu-tools/dnsieve/internal/logging"
 	"github.com/secu-tools/dnsieve/internal/testutil"
 )
@@ -114,22 +113,13 @@ func makeNXDomainResp(query *dns.Msg, withSOA bool) *dns.Msg {
 }
 
 func newTestResolverWithClients(clients []Client) *Resolver {
-	logger := logging.NewStdoutOnly(logging.DefaultConfig(), "test")
-	return &Resolver{
-		clients: clients,
-		timeout: 2 * time.Second,
-		minWait: 50 * time.Millisecond,
-		logger:  logger,
-	}
+	return newTestResolverWithLogger(clients, logging.NewStdoutOnly(logging.DefaultConfig(), "test"))
 }
 
 func newTestResolverWithLogger(clients []Client, logger *logging.Logger) *Resolver {
-	return &Resolver{
-		clients: clients,
-		timeout: 2 * time.Second,
-		minWait: 50 * time.Millisecond,
-		logger:  logger,
-	}
+	r := NewResolverFromClients(clients, 2*time.Second, 50*time.Millisecond, logger)
+	r.slowThreshold = 0
+	return r
 }
 
 func TestNewResolver_ValidConfig(t *testing.T) {
@@ -138,9 +128,8 @@ func TestNewResolver_ValidConfig(t *testing.T) {
 			{Address: "https://dns.quad9.net/dns-query", Protocol: "doh"},
 		},
 		UpstreamSettings: config.UpstreamSettings{
-			TimeoutMS:          2000,
-			MinWaitMS:          200,
-			VerifyCertificates: true,
+			TimeoutMS: 2000,
+			MinWaitMS: 200,
 		},
 		Logging: config.LoggingConfig{LogLevelStdout: "info"},
 	}
@@ -453,12 +442,8 @@ func TestResolve_UpstreamTimeoutWarning(t *testing.T) {
 
 	var buf bytes.Buffer
 	logger := logging.NewWriterLogger(&buf, logging.Config{StdoutMode: "info", Synchronous: true}, "test")
-	r := &Resolver{
-		clients: clients,
-		timeout: 50 * time.Millisecond,
-		minWait: 10 * time.Millisecond,
-		logger:  logger,
-	}
+	r := NewResolverFromClients(clients, 50*time.Millisecond, 10*time.Millisecond, logger)
+	r.slowThreshold = 0
 
 	r.Resolve(context.Background(), query)
 
@@ -678,14 +663,14 @@ func TestWhitelistResolver_Disabled(t *testing.T) {
 }
 
 func TestNewDoHClient_EmptyURL(t *testing.T) {
-	_, err := NewDoHClient("", true, "auto", resolveDisabled, 10, nil)
+	_, err := NewDoHClient("", TLSOptions{}, "auto", resolveDisabled, 10, nil)
 	if err == nil {
 		t.Error("expected error for empty DoH URL")
 	}
 }
 
 func TestNewDoTClient_EmptyAddress(t *testing.T) {
-	_, err := NewDoTClient("", true, "auto", resolveDisabled, 10, nil)
+	_, err := NewDoTClient("", TLSOptions{}, "auto", resolveDisabled, 10, nil)
 	if err == nil {
 		t.Error("expected error for empty DoT address")
 	}
@@ -744,7 +729,7 @@ func TestNewPlainClient_IPv6WithPort(t *testing.T) {
 }
 
 func TestNewDoTClient_BareHostname(t *testing.T) {
-	c, err := NewDoTClient("dns.quad9.net", true, "auto", resolveDisabled, 10, nil)
+	c, err := NewDoTClient("dns.quad9.net", TLSOptions{}, "auto", resolveDisabled, 10, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -757,7 +742,7 @@ func TestNewDoTClient_BareHostname(t *testing.T) {
 }
 
 func TestNewDoTClient_BareIPv6(t *testing.T) {
-	c, err := NewDoTClient("2620:fe::fe", true, "auto", resolveDisabled, 10, nil)
+	c, err := NewDoTClient("2620:fe::fe", TLSOptions{}, "auto", resolveDisabled, 10, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -770,7 +755,7 @@ func TestNewDoTClient_BareIPv6(t *testing.T) {
 }
 
 func TestNewDoTClient_IPv6WithPort(t *testing.T) {
-	c, err := NewDoTClient("[2620:fe::fe]:853", true, "auto", resolveDisabled, 10, nil)
+	c, err := NewDoTClient("[2620:fe::fe]:853", TLSOptions{}, "auto", resolveDisabled, 10, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -783,7 +768,7 @@ func TestNewDoTClient_IPv6WithPort(t *testing.T) {
 }
 
 func TestNewDoTClient_IPv4WithPort(t *testing.T) {
-	c, err := NewDoTClient("9.9.9.9:853", true, "auto", resolveDisabled, 10, nil)
+	c, err := NewDoTClient("9.9.9.9:853", TLSOptions{}, "auto", resolveDisabled, 10, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -793,7 +778,7 @@ func TestNewDoTClient_IPv4WithPort(t *testing.T) {
 }
 
 func TestNewDoHClient_ValidURL(t *testing.T) {
-	c, err := NewDoHClient("https://dns.quad9.net/dns-query", true, "auto", resolveDisabled, 10, nil)
+	c, err := NewDoHClient("https://dns.quad9.net/dns-query", TLSOptions{}, "auto", resolveDisabled, 10, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -803,7 +788,7 @@ func TestNewDoHClient_ValidURL(t *testing.T) {
 }
 
 func TestNewDoHClient_EmptyURL_Second(t *testing.T) {
-	_, err := NewDoHClient("", true, "auto", resolveDisabled, 10, nil)
+	_, err := NewDoHClient("", TLSOptions{}, "auto", resolveDisabled, 10, nil)
 	if err == nil {
 		t.Error("expected error for empty DoH URL")
 	}
@@ -1602,8 +1587,8 @@ func (c *recordingWLClient) Close()         {}
 // client's transaction ID.
 func TestWhitelistQueryAppliesEDNSPolicy(t *testing.T) {
 	rc := &recordingWLClient{}
+	// The default middleware applies the default privacy policy: ecs.mode=strip.
 	w := NewWhitelistResolverFromClient(rc, &config.WhitelistConfig{Enabled: true}, nil)
-	w.SetEDNS(edns.NewMiddleware(config.DefaultConfig())) // ecs.mode defaults to "strip"
 
 	q := dnsutil.SetQuestion(new(dns.Msg), "example.com.", dns.TypeA)
 	q.ID = 0x4142
@@ -1630,6 +1615,31 @@ func TestWhitelistQueryAppliesEDNSPolicy(t *testing.T) {
 	}
 	if rc.got.ID == q.ID {
 		t.Errorf("upstream query reused the client transaction ID 0x%04x", q.ID)
+	}
+}
+
+// TestUpstreamQueriesAlwaysSetDO pins that every query the proxy sends
+// upstream carries DO=1 (RFC 3225), whatever the client asked. The cache key
+// has no DO bit, so an answer cached from a DO=0 query would lack the DNSSEC
+// records a later DO=1 client needs. Both resolvers are built without any
+// explicit EDNS setup, as tests and embedders do.
+func TestUpstreamQueriesAlwaysSetDO(t *testing.T) {
+	q := dnsutil.SetQuestion(new(dns.Msg), "example.com.", dns.TypeA) // no OPT, DO=0
+
+	wlc := &recordingWLClient{}
+	w := NewWhitelistResolverFromClient(wlc, &config.WhitelistConfig{Enabled: true}, nil)
+	if _, err := w.Query(context.Background(), q); err != nil {
+		t.Fatalf("whitelist Query: %v", err)
+	}
+	if wlc.got == nil || !wlc.got.Security {
+		t.Error("whitelist upstream query sent without DO=1")
+	}
+
+	rc := &recordingWLClient{}
+	r := newTestResolverWithClients([]Client{rc})
+	r.Resolve(context.Background(), q)
+	if rc.got == nil || !rc.got.Security {
+		t.Error("fan-out upstream query sent without DO=1")
 	}
 }
 

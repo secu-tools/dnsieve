@@ -7,32 +7,45 @@ package config
 
 import (
 	"bufio"
+	"bytes"
+	"crypto/sha256"
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/BurntSushi/toml"
 
 	"github.com/secu-tools/dnsieve/internal/dnsmsg"
+	"github.com/secu-tools/dnsieve/internal/tlspolicy"
 )
 
 // UpstreamServer defines a single upstream DNS server.
 type UpstreamServer struct {
-	Address            string `toml:"address"`
-	Protocol           string `toml:"protocol"` // "doh", "dot", "udp"
-	VerifyCertificates *bool  `toml:"verify_certificates,omitempty"`
+	Address  string `toml:"address"`
+	Protocol string `toml:"protocol"` // "doh", "dot", "udp"
+	// BlockSignals lists the responses from this upstream that mean a block
+	// (see dnsmsg.ParseBlockSignals for the syntax). Absent or empty uses
+	// dnsmsg.DefaultBlockSignalNames; ["none"] never blocks. A response that
+	// matches no signal passes: NOERROR and NXDOMAIN as answers, any other
+	// rcode as an upstream failure.
+	BlockSignals []string `toml:"block_signals,omitempty"`
+	// Name identifies the upstream in the EDE text of blocked replies sent
+	// to clients, e.g. "Blocked (NextDNS)". Empty uses Address, which for
+	// some providers carries an account ID (a DoH path or a DoT hostname).
+	Name string `toml:"name,omitempty"`
+	// TLS overrides upstream_settings.tls for this upstream, key by key.
+	TLS *ClientTLS `toml:"tls,omitempty"`
 }
 
-// ShouldVerifyCert returns whether this upstream should verify TLS certs.
-// If not explicitly set, falls back to the global setting.
-func (u *UpstreamServer) ShouldVerifyCert(globalDefault bool) bool {
-	if u.VerifyCertificates != nil {
-		return *u.VerifyCertificates
-	}
-	return globalDefault
+// ParseBlockSignals compiles the upstream's block_signals list.
+func (u *UpstreamServer) ParseBlockSignals() (*dnsmsg.BlockSignals, error) {
+	return dnsmsg.ParseBlockSignals(u.BlockSignals)
 }
 
 // defaultMaxIdleConns is the default for upstream_settings.max_idle_conns.
@@ -42,10 +55,9 @@ const defaultMaxIdleConns = 128
 
 // UpstreamSettings holds settings for upstream resolution.
 type UpstreamSettings struct {
-	TimeoutMS          int    `toml:"timeout_ms"`
-	MinWaitMS          int    `toml:"min_wait_ms"`
-	VerifyCertificates bool   `toml:"verify_certificates"`
-	BootstrapDNS       string `toml:"bootstrap_dns"`
+	TimeoutMS    int    `toml:"timeout_ms"`
+	MinWaitMS    int    `toml:"min_wait_ms"`
+	BootstrapDNS string `toml:"bootstrap_dns"`
 	// BootstrapIPFamily controls which address family the bootstrap DNS
 	// resolver queries when resolving upstream hostnames.
 	// "auto" races A and AAAA and uses whichever responds first (RFC 6555).
@@ -67,19 +79,74 @@ type UpstreamSettings struct {
 	// connections are shared further.
 	// Default 128, which suits roughly 100 clients. 0 uses the default.
 	MaxIdleConns int `toml:"max_idle_conns"`
+	// TLS is how DoH and DoT upstreams and the whitelist resolver connect;
+	// their own tls tables override it key by key.
+	TLS ClientTLS `toml:"tls"`
 }
 
-// TLSConfig holds shared TLS certificate settings used by both DoT and DoH
-// downstream listeners when they require TLS.
-type TLSConfig struct {
+// ClientTLS is a tls table for connections DNSieve makes: to DoH and DoT
+// upstreams and the whitelist resolver.
+type ClientTLS struct {
+	tlspolicy.Settings
+	// VerifyCertificates checks the server's certificate chain and host
+	// name. Unset means true.
+	VerifyCertificates *bool `toml:"verify_certificates,omitempty"`
+	// CertSHA256 pins the server's certificate: the SHA-256 of its DER
+	// encoding must equal one entry. It is checked whether or not
+	// VerifyCertificates is on; with it off, the pin is the only check, which
+	// is how a self-signed server is trusted. An empty list set in a more
+	// specific table turns off a pin it would inherit.
+	CertSHA256 []string `toml:"cert_sha256,omitempty"`
+}
+
+// Verify reports whether the certificate chain and host name are checked.
+func (t ClientTLS) Verify() bool {
+	return t.VerifyCertificates == nil || *t.VerifyCertificates
+}
+
+// Inherit returns t with every key it leaves unset taken from base.
+func (t ClientTLS) Inherit(base ClientTLS) ClientTLS {
+	t.Settings = t.Settings.Inherit(base.Settings)
+	if t.VerifyCertificates == nil {
+		t.VerifyCertificates = base.VerifyCertificates
+	}
+	if t.CertSHA256 == nil {
+		t.CertSHA256 = base.CertSHA256
+	}
+	return t
+}
+
+// Pins parses CertSHA256.
+func (t ClientTLS) Pins() ([][sha256.Size]byte, error) {
+	var pins [][sha256.Size]byte
+	var errs []error
+	for i, s := range t.CertSHA256 {
+		pin, err := tlspolicy.ParseFingerprint(s)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("cert_sha256[%d]: %w", i, err))
+			continue
+		}
+		pins = append(pins, pin)
+	}
+	return pins, errors.Join(errs...)
+}
+
+func boolPtr(b bool) *bool { return &b }
+
+// ListenerTLS is the certificate and TLS policy of the DoT and DoH
+// listeners.
+type ListenerTLS struct {
 	CertFile   string `toml:"cert_file"`
 	KeyFile    string `toml:"key_file"`
 	CertBase64 string `toml:"cert_base64"`
 	KeyBase64  string `toml:"key_base64"`
+	// The TLS policy of both listeners; downstream.dot.tls and
+	// downstream.doh.tls override it key by key.
+	tlspolicy.Settings
 }
 
 // HasCert reports whether any TLS certificate source is configured.
-func (t *TLSConfig) HasCert() bool {
+func (t *ListenerTLS) HasCert() bool {
 	return (t.CertFile != "" && t.KeyFile != "") || (t.CertBase64 != "" && t.KeyBase64 != "")
 }
 
@@ -95,6 +162,8 @@ type DownstreamDoT struct {
 	Enabled         bool     `toml:"enabled"`
 	ListenAddresses []string `toml:"listen_addresses"`
 	Port            int      `toml:"port"`
+	// TLS overrides downstream.tls for this listener, key by key.
+	TLS *tlspolicy.Settings `toml:"tls,omitempty"`
 }
 
 // DownstreamDoH configures the DNS-over-HTTPS listener.
@@ -103,10 +172,15 @@ type DownstreamDoH struct {
 	ListenAddresses  []string `toml:"listen_addresses"`
 	Port             int      `toml:"port"`
 	UsePlaintextHTTP bool     `toml:"use_plaintext_http"`
+	// TLS overrides downstream.tls for this listener, key by key.
+	TLS *tlspolicy.Settings `toml:"tls,omitempty"`
 }
 
 // Downstream groups all client-facing listener configurations.
 type Downstream struct {
+	// TLS is the certificate and TLS policy shared by the DoT and DoH
+	// listeners.
+	TLS   ListenerTLS     `toml:"tls"`
 	Plain DownstreamPlain `toml:"plain"`
 	DoT   DownstreamDoT   `toml:"dot"`
 	DoH   DownstreamDoH   `toml:"doh"`
@@ -116,8 +190,25 @@ type Downstream struct {
 type CacheConfig struct {
 	Enabled    bool `toml:"enabled"`
 	MaxEntries int  `toml:"max_entries"`
-	BlockedTTL int  `toml:"blocked_ttl"`
-	MinTTL     int  `toml:"min_ttl"`
+	// BlockedTTL is how long a blocked reply is kept in the cache, in seconds.
+	// 0 means blocked replies are not cached.
+	BlockedTTL int `toml:"blocked_ttl"`
+	// MinTTL is the minimum cache lifetime of an answer: it is kept for the
+	// lowest of its record TTLs, but at least this long. 0 means no floor (an
+	// answer whose lowest TTL is 0, or that has no records, is not cached).
+	MinTTL int `toml:"min_ttl"`
+	// ClientMinTTL is the minimum TTL of every record a client is given
+	// (blocked replies excepted): each record gets max(upstream TTL, this).
+	// 0 passes upstream TTLs through.
+	ClientMinTTL int `toml:"client_min_ttl"`
+	// ClientBlockedTTL is the TTL of a blocked reply's records and the TTL and
+	// MINIMUM of its synthesized SOA, as the client sees them.
+	ClientBlockedTTL int `toml:"client_blocked_ttl"`
+	// NegativeMinTTL is the minimum negative-caching time a client is given
+	// for NXDOMAIN and NODATA answers: the TTL of each authority-section SOA,
+	// and for clients that did not ask for DNSSEC its MINIMUM, are raised to
+	// it (RFC 2308). 0 leaves them as the domain owner set them.
+	NegativeMinTTL int `toml:"negative_min_ttl"`
 	// RenewPercent is the percentage of a cached entry's remaining TTL below
 	// which a background refresh is triggered on the next client request.
 	// It also controls when the upstream hostname resolver triggers a
@@ -151,6 +242,8 @@ type WhitelistConfig struct {
 	ListTTL          int      `toml:"list_ttl"`
 	ResolverAddress  string   `toml:"resolver_address"`
 	ResolverProtocol string   `toml:"resolver_protocol"`
+	// TLS overrides upstream_settings.tls for the resolver, key by key.
+	TLS *ClientTLS `toml:"tls,omitempty"`
 }
 
 // BlacklistConfig holds settings for the domain blacklist, which blocks
@@ -221,8 +314,7 @@ type NSIDConfig struct {
 
 // TCPKeepaliveConfig controls TCP keepalive EDNS0 (RFC 7828) timeouts.
 type TCPKeepaliveConfig struct {
-	ClientTimeoutSec   int `toml:"client_timeout_sec"`
-	UpstreamTimeoutSec int `toml:"upstream_timeout_sec"`
+	ClientTimeoutSec int `toml:"client_timeout_sec"`
 }
 
 // BlockingConfig controls how DNSieve responds to clients when an upstream
@@ -244,7 +336,6 @@ type DDRConfig struct {
 type Config struct {
 	Upstream         []UpstreamServer   `toml:"upstream"`
 	UpstreamSettings UpstreamSettings   `toml:"upstream_settings"`
-	TLS              TLSConfig          `toml:"tls"`
 	Downstream       Downstream         `toml:"downstream"`
 	Cache            CacheConfig        `toml:"cache"`
 	Blocking         BlockingConfig     `toml:"blocking"`
@@ -254,25 +345,43 @@ type Config struct {
 	Privacy          PrivacyConfig      `toml:"privacy"`
 	TCPKeepalive     TCPKeepaliveConfig `toml:"tcp_keepalive"`
 	DDR              DDRConfig          `toml:"ddr"`
+
+	// deprecated lists the deprecated settings the loaded file sets and
+	// unknown the settings it sets that DNSieve does not know; Validate warns
+	// about each.
+	deprecated []DeprecatedSetting
+	unknown    []string
 }
 
 // DefaultConfig returns a Config with sensible defaults.
 func DefaultConfig() *Config {
 	return &Config{
 		Upstream: []UpstreamServer{
-			{Address: "https://dns.quad9.net/dns-query", Protocol: "doh"},
-			{Address: "https://security.cloudflare-dns.com/dns-query", Protocol: "doh"},
+			{
+				Address:      "https://dns.quad9.net/dns-query",
+				Protocol:     "doh",
+				BlockSignals: []string{"ede:15", "ede:16", "ede:17", "nxdomain_no_soa"},
+			},
+			{
+				Address:      "https://security.cloudflare-dns.com/dns-query",
+				Protocol:     "doh",
+				BlockSignals: []string{"ede:15", "ede:16", "ede:17", "null_ip", "refused"},
+			},
 		},
 		UpstreamSettings: UpstreamSettings{
-			TimeoutMS:          2000,
-			MinWaitMS:          200,
-			VerifyCertificates: true,
-			BootstrapDNS:       "9.9.9.9:53,149.112.112.112:53",
-			BootstrapIPFamily:  "auto",
-			UpstreamTTL:        -1,
-			MaxIdleConns:       defaultMaxIdleConns,
+			TimeoutMS:         2000,
+			MinWaitMS:         200,
+			BootstrapDNS:      "9.9.9.9:53,149.112.112.112:53",
+			BootstrapIPFamily: "auto",
+			UpstreamTTL:       -1,
+			MaxIdleConns:      defaultMaxIdleConns,
+			TLS: ClientTLS{
+				Settings:           tlspolicy.Settings{Profile: tlspolicy.DefaultProfile},
+				VerifyCertificates: boolPtr(true),
+			},
 		},
 		Downstream: Downstream{
+			TLS: ListenerTLS{Settings: tlspolicy.Settings{Profile: tlspolicy.DefaultListenerProfile}},
 			Plain: DownstreamPlain{
 				Enabled:         true,
 				ListenAddresses: []string{"0.0.0.0", "::"},
@@ -290,11 +399,14 @@ func DefaultConfig() *Config {
 			},
 		},
 		Cache: CacheConfig{
-			Enabled:      true,
-			MaxEntries:   10000,
-			BlockedTTL:   86400,
-			MinTTL:       60,
-			RenewPercent: 10,
+			Enabled:          true,
+			MaxEntries:       10000,
+			BlockedTTL:       86400,
+			MinTTL:           1800,
+			ClientMinTTL:     0,
+			ClientBlockedTTL: 86400,
+			NegativeMinTTL:   600,
+			RenewPercent:     10,
 		},
 		Blocking: BlockingConfig{
 			Mode: dnsmsg.BlockingModeNull,
@@ -330,8 +442,7 @@ func DefaultConfig() *Config {
 			},
 		},
 		TCPKeepalive: TCPKeepaliveConfig{
-			ClientTimeoutSec:   120,
-			UpstreamTimeoutSec: 120,
+			ClientTimeoutSec: 120,
 		},
 		DDR: DDRConfig{
 			Enabled: false,
@@ -393,12 +504,40 @@ func Load(cfgFile string) (*Config, string, error) {
 		return nil, path, fmt.Errorf("read config %s: %w", path, err)
 	}
 
-	if err := toml.Unmarshal(data, cfg); err != nil {
+	md, err := toml.NewDecoder(bytes.NewReader(data)).Decode(cfg)
+	if err != nil {
 		return nil, path, fmt.Errorf("parse config %s: %w", path, err)
 	}
+	cfg.deprecated = deprecatedKeysSet(md.Undecoded())
+	cfg.unknown = unknownKeys(md.Undecoded())
 
 	applyDefaults(cfg)
 	return cfg, path, nil
+}
+
+// unknownKeys returns the settings in a config file that DNSieve does not
+// know (the keys the decoder left undecoded), each named once and at its
+// topmost unknown level: an unknown table, not every key inside it.
+// Deprecated settings are left out, since they have a warning of their own.
+func unknownKeys(undecoded []toml.Key) []string {
+	skip := map[string]bool{}
+	for _, s := range DeprecatedSettings {
+		skip[s.Key] = true
+	}
+	var out []string
+next:
+	for _, k := range undecoded {
+		// The decoder lists a table before the keys inside it.
+		for i := 1; i <= len(k); i++ {
+			if skip[k[:i].String()] {
+				continue next
+			}
+		}
+		name := k.String()
+		skip[name] = true
+		out = append(out, name)
+	}
+	return out
 }
 
 // GenerateDefaultConfig writes the default configuration file to the
@@ -475,6 +614,7 @@ func (c *Config) Validate() (warnings []string, errors []string) {
 	for _, validate := range []func() ([]string, []string){
 		c.validateUpstreams,
 		c.validateTLS,
+		c.validateTLSPolicies,
 		c.validateCache,
 		c.validateLogging,
 		c.validateDownstreamPorts,
@@ -482,6 +622,7 @@ func (c *Config) Validate() (warnings []string, errors []string) {
 		c.validateBlacklist,
 		c.validateBlocking,
 		c.validatePrivacy,
+		c.validateSettingNames,
 	} {
 		w, e := validate()
 		warnings = append(warnings, w...)
@@ -491,14 +632,62 @@ func (c *Config) Validate() (warnings []string, errors []string) {
 	return warnings, errors
 }
 
+// splitJoined returns the errors an errors.Join result holds, or err alone.
+func splitJoined(err error) []error {
+	if j, ok := err.(interface{ Unwrap() []error }); ok {
+		return j.Unwrap()
+	}
+	return []error{err}
+}
+
+// labelErrs returns each error err holds as "label: error".
+func labelErrs(label string, err error) []string {
+	if err == nil {
+		return nil
+	}
+	var out []string
+	for _, e := range splitJoined(err) {
+		out = append(out, fmt.Sprintf("%s: %v", label, e))
+	}
+	return out
+}
+
+// maxUpstreamNameLen bounds an upstream name, which is sent in the EDE text
+// of every blocked reply.
+const maxUpstreamNameLen = 64
+
+func validateUpstreamName(i int, u UpstreamServer) []string {
+	name := strings.TrimSpace(u.Name)
+	switch {
+	case u.Name != "" && name == "":
+		return []string{fmt.Sprintf("upstream[%d] %s: name is blank; remove it to use the host", i, u.Address)}
+	case len(name) > maxUpstreamNameLen:
+		return []string{fmt.Sprintf("upstream[%d] %s: name is %d bytes, must be at most %d", i, u.Address, len(name), maxUpstreamNameLen)}
+	case !utf8.ValidString(name) || strings.IndexFunc(name, unicode.IsControl) >= 0:
+		return []string{fmt.Sprintf("upstream[%d] %s: name %q must be valid UTF-8 without control characters", i, u.Address, name)}
+	}
+	return nil
+}
+
+// validateBlockSignals reports every invalid entry of upstream i's
+// block_signals as an error, and signals likely to block names the upstream
+// did not mean to block as warnings.
+func validateBlockSignals(i int, u UpstreamServer) (warnings []string, errs []string) {
+	signals, err := u.ParseBlockSignals()
+	if err != nil {
+		return nil, labelErrs(fmt.Sprintf("upstream[%d] %s", i, u.Address), err)
+	}
+	for _, w := range signals.Warnings() {
+		warnings = append(warnings, fmt.Sprintf("upstream[%d] %s: %s", i, u.Address, w))
+	}
+	return warnings, nil
+}
+
 func (c *Config) validateUpstreams() (warnings []string, errors []string) {
 	hasPlainDNS := false
 	for i, u := range c.Upstream {
 		if u.Address == "" {
 			errors = append(errors, fmt.Sprintf("upstream[%d]: address is empty", i))
-		}
-		if u.VerifyCertificates != nil && !*u.VerifyCertificates {
-			warnings = append(warnings, fmt.Sprintf("upstream[%d] %s: TLS certificate verification is disabled, this is insecure", i, u.Address))
 		}
 		if u.Protocol != "doh" && u.Protocol != "dot" && u.Protocol != "udp" {
 			errors = append(errors, fmt.Sprintf("upstream[%d] %s: unsupported protocol %q (use doh, dot, or udp)", i, u.Address, u.Protocol))
@@ -506,14 +695,14 @@ func (c *Config) validateUpstreams() (warnings []string, errors []string) {
 		if u.Protocol == "udp" {
 			hasPlainDNS = true
 		}
+		errors = append(errors, validateUpstreamName(i, u)...)
+		w, e := validateBlockSignals(i, u)
+		warnings = append(warnings, w...)
+		errors = append(errors, e...)
 	}
 
 	if hasPlainDNS {
 		warnings = append(warnings, "Plain DNS (udp) upstream is unencrypted, queries can be intercepted")
-	}
-
-	if !c.UpstreamSettings.VerifyCertificates {
-		warnings = append(warnings, "Global upstream verify_certificates is disabled, all DoH/DoT upstreams will skip certificate validation")
 	}
 
 	if c.UpstreamSettings.MaxIdleConns < 0 {
@@ -559,6 +748,9 @@ func (c *Config) validateUpstreams() (warnings []string, errors []string) {
 	return warnings, errors
 }
 
+// MaxRecordTTL is the largest TTL a record may carry (RFC 2181 section 8).
+const MaxRecordTTL = 1<<31 - 1
+
 // validateCache checks cache configuration for invalid values.
 func (c *Config) validateCache() (warnings []string, errors []string) {
 	if c.Cache.RenewPercent < 0 || c.Cache.RenewPercent > 99 {
@@ -567,11 +759,23 @@ func (c *Config) validateCache() (warnings []string, errors []string) {
 	if c.Cache.MaxEntries < 0 {
 		errors = append(errors, fmt.Sprintf("cache max_entries=%d is invalid, must be >= 0", c.Cache.MaxEntries))
 	}
-	if c.Cache.BlockedTTL < 0 {
-		errors = append(errors, fmt.Sprintf("cache blocked_ttl=%d is invalid, must be >= 0", c.Cache.BlockedTTL))
-	}
-	if c.Cache.MinTTL < 0 {
-		errors = append(errors, fmt.Sprintf("cache min_ttl=%d is invalid, must be >= 0", c.Cache.MinTTL))
+	// A record TTL is an unsigned 32-bit field, of which RFC 2181 section 8
+	// allows only the low 31 bits; a cache lifetime longer than any record
+	// could carry is no more useful (and the seconds-to-Duration conversion
+	// must not overflow).
+	for _, f := range []struct {
+		name string
+		v    int
+	}{
+		{"blocked_ttl", c.Cache.BlockedTTL},
+		{"min_ttl", c.Cache.MinTTL},
+		{"client_min_ttl", c.Cache.ClientMinTTL},
+		{"client_blocked_ttl", c.Cache.ClientBlockedTTL},
+		{"negative_min_ttl", c.Cache.NegativeMinTTL},
+	} {
+		if f.v < 0 || f.v > MaxRecordTTL {
+			errors = append(errors, fmt.Sprintf("cache %s=%d is invalid, must be 0 to %d", f.name, f.v, MaxRecordTTL))
+		}
 	}
 	return warnings, errors
 }
@@ -625,12 +829,12 @@ func validateListener(name string, enabled bool, port int, addrs []string) []str
 }
 
 func (c *Config) validateTLS() (warnings []string, errors []string) {
-	if c.Downstream.DoT.Enabled && !c.TLS.HasCert() {
-		errors = append(errors, "Downstream DoT is enabled but no TLS certificate is configured, set [tls] cert_file/key_file or cert_base64/key_base64")
+	if c.Downstream.DoT.Enabled && !c.Downstream.TLS.HasCert() {
+		errors = append(errors, "DoT listener needs a certificate in [downstream.tls]: cert_file and key_file, or cert_base64 and key_base64")
 	}
 
-	if c.Downstream.DoH.Enabled && !c.Downstream.DoH.UsePlaintextHTTP && !c.TLS.HasCert() {
-		errors = append(errors, "Downstream DoH (HTTPS) is enabled but no TLS certificate is configured, set [tls] section or enable use_plaintext_http for reverse proxy setups")
+	if c.Downstream.DoH.Enabled && !c.Downstream.DoH.UsePlaintextHTTP && !c.Downstream.TLS.HasCert() {
+		errors = append(errors, "DoH listener needs a certificate in [downstream.tls], or use_plaintext_http = true behind a reverse proxy")
 	}
 
 	if c.Downstream.DoH.Enabled && c.Downstream.DoH.UsePlaintextHTTP {
@@ -725,11 +929,19 @@ func (c *Config) validatePrivacy() (warnings []string, errors []string) {
 	if c.TCPKeepalive.ClientTimeoutSec < 0 {
 		errors = append(errors, fmt.Sprintf("tcp_keepalive.client_timeout_sec=%d is invalid, must be >= 0", c.TCPKeepalive.ClientTimeoutSec))
 	}
-	if c.TCPKeepalive.UpstreamTimeoutSec < 0 {
-		errors = append(errors, fmt.Sprintf("tcp_keepalive.upstream_timeout_sec=%d is invalid, must be >= 0", c.TCPKeepalive.UpstreamTimeoutSec))
-	}
-
 	return warnings, errors
+}
+
+// validateSettingNames warns about each deprecated or unknown setting the
+// loaded file sets.
+func (c *Config) validateSettingNames() (warnings []string, errors []string) {
+	for _, d := range c.deprecated {
+		warnings = append(warnings, d.warning())
+	}
+	for _, k := range c.unknown {
+		warnings = append(warnings, "Unknown setting: "+k)
+	}
+	return warnings, nil
 }
 
 // applyDefaults fills in zero-valued fields with sensible defaults.
@@ -757,12 +969,8 @@ func applyCacheDefaults(cfg *Config) {
 	if cfg.Cache.MaxEntries <= 0 {
 		cfg.Cache.MaxEntries = 10000
 	}
-	if cfg.Cache.BlockedTTL <= 0 {
-		cfg.Cache.BlockedTTL = 86400
-	}
-	if cfg.Cache.MinTTL <= 0 {
-		cfg.Cache.MinTTL = 60
-	}
+	// TTL settings are not filled in here: 0 is a valid value for each, and
+	// an omitted key keeps its DefaultConfig value.
 }
 
 func applyBlockingDefaults(cfg *Config) {
@@ -843,9 +1051,6 @@ func applyTCPKeepaliveDefaults(cfg *Config) {
 		cfg.UpstreamSettings.MaxIdleConns = defaultMaxIdleConns
 	}
 
-	if cfg.TCPKeepalive.UpstreamTimeoutSec <= 0 {
-		cfg.TCPKeepalive.UpstreamTimeoutSec = 120
-	}
 }
 
 // DefaultConfigContent returns the content of the default configuration file
@@ -875,34 +1080,64 @@ func DefaultConfigContent() string {
 #   "udp" - Plain DNS over UDP with TCP fallback, unencrypted
 #
 # Using more than 3 upstream servers may slow down DNS resolution.
-# Per-upstream verify_certificates overrides the global setting.
-# Set to false only if you trust the upstream and understand the risk.
+# An upstream's tls overrides [upstream_settings.tls] key by key, e.g.
+#   tls = { profile = "pqc" }
+#
+# block_signals (optional): which responses from this upstream mean
+# "blocked". Omitted = "default". Join with "+" to require all.
+#
+#   null_ip            0.0.0.0 or :: answer
+#   ip:<addr|cidr>     answer address, e.g. ip:127.0.0.1, ip:146.112.61.104/29
+#   cname:<domain>     CNAME to the domain or a subdomain
+#   nxdomain           any NXDOMAIN
+#   nxdomain_no_soa    NXDOMAIN without SOA (Quad9 style)
+#   nodata             empty NOERROR answer
+#   refused, servfail  that rcode; rcode:<name|num> for any other
+#   ede:<code>         Extended DNS Error code, e.g. ede:17
+#   default            ede:15, ede:16, ede:17, null_ip, nxdomain_no_soa, refused
+#   none               never block
+#
+# See docs/configuration.md. Check matches with: dnsieve --speed <domain>
 
 [[upstream]]
 address = "https://dns.quad9.net/dns-query"
 protocol = "doh"
+block_signals = ["ede:15", "ede:16", "ede:17", "nxdomain_no_soa"]
 
 [[upstream]]
 address = "https://security.cloudflare-dns.com/dns-query"
 protocol = "doh"
+block_signals = ["ede:15", "ede:16", "ede:17", "null_ip", "refused"]
 
 # Examples of additional upstreams:
 # [[upstream]]
 # address = "https://dns.adguard-dns.com/dns-query"
 # protocol = "doh"
+# block_signals = ["ede:15", "ede:16", "ede:17", "null_ip"]
+# tls = { profile = "pqc" }   # post-quantum key exchange or no connection
 #
 # [[upstream]]
 # address = "dns.quad9.net:853"
 # protocol = "dot"
+# block_signals = ["ede:15", "ede:16", "ede:17", "nxdomain_no_soa"]
+#
+# [[upstream]]
+# address = "abc123.dns.nextdns.io:853"
+# protocol = "dot"
+# block_signals = ["ede:15", "ede:16", "ede:17", "null_ip"]
+# name = "NextDNS"   # shown to clients instead of the address (which has your ID)
 #
 # [[upstream]]
 # address = "9.9.9.9:53"
 # protocol = "udp"
 #
+# A server with a self-signed certificate: skip the CA and host name checks
+# and match the certificate's SHA-256 instead. To get it:
+#   openssl x509 -in cert.pem -noout -fingerprint -sha256
 # [[upstream]]
-# address = "https://some-internal-dns.example.com/dns-query"
+# address = "https://192.168.1.10/dns-query"
 # protocol = "doh"
-# verify_certificates = false   # Use only for trusted internal servers
+# tls = { verify_certificates = false, cert_sha256 = ["EA:0F:F2:E6:F1:BF:1A:82:2D:2E:F2:06:85:E5:7C:7E:84:0E:FE:2A:4E:C8:C7:0B:55:18:71:8B:0A:73:D0:41"] }
 
 
 # =============================================================================
@@ -916,10 +1151,6 @@ timeout_ms = 2000
 # Minimum time to wait before accepting an early block response.
 # This prevents a single fast upstream from dominating before others respond.
 min_wait_ms = 200
-
-# Whether to verify TLS certificates for DoH and DoT upstream servers.
-# Default: true. Set to false only if you know what you are doing.
-verify_certificates = true
 
 # Bootstrap DNS servers used to resolve DoH/DoT hostnames.
 # Comma-separated list of IP:port addresses queried in parallel;
@@ -969,16 +1200,33 @@ upstream_ttl = -1
 # file-descriptor limit alongside values of 256 or more.
 max_idle_conns = 128
 
+# TLS for DoH and DoT upstreams and the whitelist resolver.
+#
+# profile:
+#   pqc     TLS 1.3, post-quantum key exchange only
+#   modern  TLS 1.3, post-quantum preferred (upstream default)
+#   legacy  TLS 1.2 and 1.3, strong ciphers only (listener default)
+#   all     everything Go supports, including weak options (insecure)
+#
+# verify_certificates: check the certificate chain and host name.
+# cert_sha256 (optional): SHA-256 fingerprints the server's certificate must
+# match. With verify_certificates = false, only the fingerprint is checked.
+#
+# Optional overrides: min_version, max_version, key_exchange, cipher_suites.
+# See docs/configuration.md#tls-profiles.
+[upstream_settings.tls]
+profile = "modern"
+verify_certificates = true
+
 
 # =============================================================================
-# TLS Certificate (shared by DoT and DoH downstream listeners)
+# Downstream Listeners
 # =============================================================================
-# Provide a certificate via file paths or base64-encoded PEM content.
-# This certificate is used by both DoT and DoH listeners when TLS is needed.
-# DoH can run without a certificate if use_plaintext_http = true (for
-# reverse proxy setups like nginx).
 
-[tls]
+# Certificate and TLS policy shared by the DoT and DoH listeners.
+# Provide the certificate as file paths or base64-encoded PEM. DoH needs none
+# with use_plaintext_http = true (behind a reverse proxy such as nginx).
+[downstream.tls]
 # cert_file = "/etc/dnsieve/cert.pem"
 # key_file = "/etc/dnsieve/key.pem"
 
@@ -986,10 +1234,9 @@ max_idle_conns = 128
 # cert_base64 = ""
 # key_base64 = ""
 
-
-# =============================================================================
-# Downstream Listeners
-# =============================================================================
+# pqc, modern, legacy (default) or all; see [upstream_settings.tls].
+# legacy also accepts TLS 1.2 clients, such as older phones.
+profile = "legacy"
 
 [downstream.plain]
 enabled = true
@@ -1004,6 +1251,10 @@ listen_addresses = ["0.0.0.0", "::"]
 # Default port is 8853 to avoid requiring elevated privileges. Standard DoT port is 853.
 port = 8853
 
+# Override [downstream.tls] for this listener only, e.g. TLS 1.3 clients only:
+# [downstream.dot.tls]
+# profile = "modern"
+
 [downstream.doh]
 enabled = false
 listen_addresses = ["0.0.0.0", "::"]
@@ -1014,6 +1265,10 @@ port = 4433
 # Useful when running behind a reverse proxy (e.g., nginx) that handles TLS.
 # No TLS certificate is required when this is enabled.
 use_plaintext_http = false
+
+# Override [downstream.tls] for this listener only:
+# [downstream.doh.tls]
+# profile = "pqc"
 
 
 # =============================================================================
@@ -1034,15 +1289,21 @@ enabled = true
 # Maximum number of cached entries (closest-to-expiry eviction when full).
 max_entries = 10000
 
-# TTL for blocked domain responses in seconds (default: 24 hours).
-# Blocked domains are cached aggressively since they rarely change.
+# How long a blocked reply is cached, in seconds. 0 = not cached.
 blocked_ttl = 86400
 
-# Minimum TTL floor in seconds. If an upstream DNS response has a TTL
-# shorter than this value, the minimum TTL is used instead.
-# Very short TTLs (under 60s) can cause frequent re-queries and slow
-# down DNS resolution. Recommended: 60-300.
-min_ttl = 60
+# Minimum time an answer is cached, in seconds. 0 = no minimum.
+min_ttl = 1800
+
+# Minimum record TTL sent to clients, in seconds. 0 = upstream TTLs as-is.
+client_min_ttl = 0
+
+# TTL clients get for a blocked reply, in seconds.
+client_blocked_ttl = 86400
+
+# Minimum time clients cache "does not exist" answers, in seconds.
+# 0 = as the domain owner set it.
+negative_min_ttl = 600
 
 # Background cache refresh threshold as a percentage of the entry's total
 # TTL. When a cached entry is served with less than this much TTL remaining,
@@ -1156,6 +1417,10 @@ list_ttl = 0
 resolver_address = "https://1.1.1.1/dns-query"
 resolver_protocol = "doh"
 
+# TLS for the resolver; overrides [upstream_settings.tls] key by key.
+# [whitelist.tls]
+# profile = "modern"
+
 
 # =============================================================================
 # Blacklist
@@ -1199,11 +1464,9 @@ list_ttl = 0
 # Default: "strip"
 mode = "strip"
 
-# Only used when mode = "substitute". Subnet in CIDR notation, normally the
-# /24 (IPv4) or /56 (IPv6) of your network's public address. It must be
-# publicly routable: some upstreams, such as Google Public DNS, answer REFUSED
-# to a private or documentation-range subnet, and DNSieve counts REFUSED as a
-# block signal. Replace the example below with your own prefix.
+# Only used when mode = "substitute": the /24 (IPv4) or /56 (IPv6) of your
+# network's public address. Some upstreams refuse private subnets.
+# Replace the example below with your own prefix.
 # subnet = "1.2.3.0/24"
 
 [privacy.cookies]
@@ -1244,16 +1507,9 @@ upstream_padding = true
 # =============================================================================
 # TCP Keepalive (RFC 7828)
 # =============================================================================
-# Controls idle timeout values for TCP/TLS connections.
-# The proxy negotiates keepalive independently with clients and upstreams.
-
 [tcp_keepalive]
-# Idle timeout advertised to downstream clients (in seconds).
-# Clients are told they can keep TCP/TLS connections open for this long.
+# Idle timeout of client TCP and DoT connections, in seconds.
 client_timeout_sec = 120
-
-# Idle timeout used when connecting to upstream servers (in seconds).
-upstream_timeout_sec = 120
 
 
 # =============================================================================
@@ -1277,7 +1533,7 @@ func checkSubstituteSubnet(subnet string) []string {
 		return []string{fmt.Sprintf("privacy.ecs.subnet=%q is not a valid CIDR prefix; no ECS option will be sent", subnet)}
 	}
 	if prefix.Bits() > 0 && !dnsmsg.IsPublicUnicast(prefix.Masked().Addr()) {
-		return []string{fmt.Sprintf("privacy.ecs.subnet=%q is not publicly routable; upstreams such as Google Public DNS answer REFUSED to it, which DNSieve counts as a block signal", subnet)}
+		return []string{fmt.Sprintf("privacy.ecs.subnet=%q is not publicly routable; some upstreams refuse it", subnet)}
 	}
 	return nil
 }

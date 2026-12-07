@@ -59,7 +59,7 @@ func FuzzBuildQueryFromJSONParamsNoPanic(f *testing.F) {
 		}
 
 		r := httptest.NewRequest(http.MethodGet, "/dns-query?"+vals.Encode(), nil)
-		wire, status, _ := buildQueryFromJSONParams(r)
+		wire, status, _ := buildQueryFromJSONParams(r.URL.Query())
 
 		switch status {
 		case http.StatusOK, http.StatusBadRequest, http.StatusInternalServerError:
@@ -147,7 +147,7 @@ func FuzzParseJSONQueryAdvanced(f *testing.F) {
 		}
 
 		r := httptest.NewRequest(http.MethodGet, "/dns-query?"+vals.Encode(), nil)
-		_, status, _ := buildQueryFromJSONParams(r)
+		_, status, _ := buildQueryFromJSONParams(r.URL.Query())
 
 		// Expected standard HTTP status codes
 		switch status {

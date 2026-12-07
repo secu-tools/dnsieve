@@ -26,7 +26,7 @@ type Entry struct {
 	Data        []byte // packed wire-format DNS message
 	Blocked     bool
 	Whitelisted bool // true if this entry was resolved via the whitelist resolver
-	DNSSEC      bool // true if this entry was cached from a DO=1 query
+	DNSSEC      bool // true if the stored response carries DNSSEC data (RRSIG or AD=1)
 	ExpiresAt   time.Time
 	InsertedAt  time.Time
 
@@ -97,15 +97,19 @@ type Cache struct {
 // renewPercent is the threshold (as percentage of total TTL remaining) that
 // triggers a background refresh when a client requests the entry. Set to 0
 // to disable proactive refresh. Valid range: 0-99.
+//
+// blockedTTLSec and minTTLSec are cache.blocked_ttl and cache.min_ttl; 0 means
+// no floor and no caching of blocked replies. A negative value falls back to
+// the default.
 func New(maxEntries int, blockedTTLSec, minTTLSec, renewPercent int) *Cache {
 	if maxEntries <= 0 {
 		maxEntries = 10000
 	}
-	if blockedTTLSec <= 0 {
+	if blockedTTLSec < 0 {
 		blockedTTLSec = 86400
 	}
-	if minTTLSec <= 0 {
-		minTTLSec = 60
+	if minTTLSec < 0 {
+		minTTLSec = 1800
 	}
 	return &Cache{
 		entries:      make(map[string]*Entry),
@@ -118,7 +122,7 @@ func New(maxEntries int, blockedTTLSec, minTTLSec, renewPercent int) *Cache {
 
 // SetKeyExtra sets a function whose non-empty result is appended to every
 // cache key, for query properties that change the upstream's answer beyond
-// the question, DO and CD (such as a forwarded ECS subnet). Call it before the
+// the question and CD (such as a forwarded ECS subnet). Call it before the
 // cache is used.
 func (c *Cache) SetKeyExtra(fn func(query *dns.Msg) string) {
 	c.keyExtra = fn
@@ -143,11 +147,14 @@ func (c *Cache) SetRefreshFunc(fn func(query *dns.Msg)) {
 }
 
 // cacheKey builds a canonical key from the DNS question section.
-// Format: "lowername/qtype/qclass", followed by "/DO" for DNSSEC-requesting
-// queries (RFC 3225 DO bit cache segregation) and "/CD" for queries with
+// Format: "lowername/qtype/qclass", followed by "/CD" for queries with
 // checking disabled. CD=1 asks the upstream to skip DNSSEC validation, so its
 // answer may be data a validating upstream would have refused with SERVFAIL;
 // RFC 4035 s4.7 forbids serving it to CD=0 queries.
+//
+// The DO bit is not part of the key: upstreams are always asked with DO=1, so
+// one entry serves both, and DNSSEC records are removed per client when the
+// reply is written (dnsmsg.StripDNSSEC; RFC 3225 s3).
 func cacheKey(msg *dns.Msg) string {
 	if len(msg.Question) == 0 {
 		return ""
@@ -160,12 +167,6 @@ func cacheKey(msg *dns.Msg) string {
 	b.WriteString(dnsutil.TypeToString(qtype))
 	b.WriteByte('/')
 	b.WriteString(dnsutil.ClassToString(q.Header().Class))
-	// Msg.Unpack hoists the OPT record's DO bit into the message-level
-	// Security field; Pseudo never holds a *dns.OPT for a query read off the
-	// wire, so the field is the only reliable source.
-	if msg.Security {
-		b.WriteString("/DO")
-	}
 	if msg.CheckingDisabled {
 		b.WriteString("/CD")
 	}
@@ -246,18 +247,27 @@ func (c *Cache) triggerRefresh(key string, query *dns.Msg) bool {
 // blocked marks entries that represent a block signal from upstream or local rules.
 // whitelisted marks entries that were resolved via the whitelist resolver.
 // The TTL is computed from the response records, clamped by config limits.
-func (c *Cache) Put(query *dns.Msg, resp *dns.Msg, blocked bool, whitelisted bool) {
+//
+// It reports whether the response was stored: a zero lifetime, an uncachable
+// query or a message that does not pack is not.
+func (c *Cache) Put(query *dns.Msg, resp *dns.Msg, blocked bool, whitelisted bool) bool {
 	key := c.key(query)
 	if key == "" || resp == nil {
-		return
+		return false
 	}
 
 	ttl := c.computeTTL(resp, blocked)
+	if ttl <= 0 {
+		// A zero lifetime (min_ttl 0 with a 0-TTL or record-less answer, or
+		// blocked_ttl 0) means do not cache. Storing an already-expired entry
+		// would only take a slot, possibly evicting a live one.
+		return false
+	}
 
 	// Pack the response into wire-format bytes for independent storage. This
 	// is done before taking the lock so readers are not blocked on it.
 	if err := resp.Pack(); err != nil {
-		return // silently skip uncacheable messages
+		return false // silently skip uncacheable messages
 	}
 	data := make([]byte, len(resp.Data))
 	copy(data, resp.Data)
@@ -267,7 +277,7 @@ func (c *Cache) Put(query *dns.Msg, resp *dns.Msg, blocked bool, whitelisted boo
 		Data:        data,
 		Blocked:     blocked,
 		Whitelisted: whitelisted,
-		DNSSEC:      query.Security,
+		DNSSEC:      dnsmsg.HasDNSSECData(resp),
 		ExpiresAt:   now.Add(ttl),
 		InsertedAt:  now,
 	}
@@ -288,6 +298,7 @@ func (c *Cache) Put(query *dns.Msg, resp *dns.Msg, blocked bool, whitelisted boo
 		heap.Push(&c.expiry, entry.slot)
 	}
 	c.entries[key] = entry
+	return true
 }
 
 // computeTTL determines the cache TTL for a response.
@@ -300,7 +311,7 @@ func (c *Cache) computeTTL(msg *dns.Msg, blocked bool) time.Duration {
 
 	// Respect the upstream TTL, floored at minTTL. ExtractMinTTL returns 0 when
 	// no answer/authority record carries a TTL, which falls through the same
-	// floor below (minTTL is always >= 1s; see New).
+	// floor below (with minTTL 0 the result is 0, and Put does not cache).
 	minRRTTL := time.Duration(dnsmsg.ExtractMinTTL(msg)) * time.Second
 	if minRRTTL < c.minTTL {
 		return c.minTTL
@@ -362,7 +373,7 @@ func (c *Cache) InvalidateIf(pred func(name string, entry *Entry) bool) int {
 }
 
 // keyDomain extracts the domain FQDN from a cache key.
-// Cache keys have the form "lowername/qtype/qclass[/DO][/CD][/extra]".
+// Cache keys have the form "lowername/qtype/qclass[/CD][/extra]".
 func keyDomain(key string) string {
 	idx := strings.IndexByte(key, '/')
 	if idx < 0 {
@@ -389,6 +400,16 @@ func cloneMsg(m *dns.Msg) *dns.Msg {
 	return clone
 }
 
+// TimeLeft returns the whole seconds entry has left, at least 1: the most a
+// record served from it is given (see MakeCachedResponse).
+func TimeLeft(entry *Entry) uint32 {
+	remaining := time.Until(entry.ExpiresAt)
+	if remaining < time.Second {
+		return 1
+	}
+	return uint32(remaining / time.Second)
+}
+
 // MakeCachedResponse creates a DNS response from a cached entry,
 // adjusting the reply header to match the original query and updating
 // TTLs to reflect time remaining. Each call returns an independent copy,
@@ -406,14 +427,7 @@ func MakeCachedResponse(query *dns.Msg, entry *Entry) *dns.Msg {
 	resp.Question = query.Question
 
 	// Adjust TTLs based on remaining cache time
-	remaining := time.Until(entry.ExpiresAt)
-	if remaining < 0 {
-		remaining = 0
-	}
-	remainingSec := uint32(remaining.Seconds())
-	if remainingSec == 0 {
-		remainingSec = 1
-	}
+	remainingSec := TimeLeft(entry)
 
 	for _, section := range [][]dns.RR{resp.Answer, resp.Ns, resp.Extra} {
 		for _, rr := range section {

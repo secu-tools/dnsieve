@@ -153,6 +153,10 @@ type UpstreamInfo struct {
 	RCode string `json:"rcode,omitempty"`
 	// Blocked is true when this upstream signalled that the domain is blocked.
 	Blocked bool `json:"blocked,omitempty"`
+	// BlockSignal is the configured block signal of this upstream that the
+	// response matched (block_signals), e.g. "nxdomain_no_soa" or
+	// "servfail+ede:18". Empty unless Blocked.
+	BlockSignal string `json:"block_signal,omitempty"`
 	// ServFail is true when this upstream returned SERVFAIL or an error.
 	ServFail bool `json:"servfail,omitempty"`
 	// HasDNSSEC is true when the response includes DNSSEC data (RRSIG
@@ -222,7 +226,8 @@ type CacheInfo struct {
 	// renew_percent threshold. The current (still valid) entry is returned
 	// while the refresh runs in the background.
 	BackgroundRefreshTriggered bool `json:"background_refresh_triggered,omitempty"`
-	// DNSSEC is true when the cached entry was stored from a DO=1 query.
+	// DNSSEC is true when the cached entry carries DNSSEC data (RRSIG
+	// records or AD=1). The client's own DO bit is ClientInfo.DOBit.
 	DNSSEC bool `json:"dnssec,omitempty"`
 }
 

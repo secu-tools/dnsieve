@@ -16,6 +16,7 @@ import (
 
 	"github.com/secu-tools/dnsieve/internal/config"
 	"github.com/secu-tools/dnsieve/internal/logging"
+	"github.com/secu-tools/dnsieve/internal/tlspolicy"
 )
 
 // ServeDoT starts DNS-over-TLS listeners on every configured address.
@@ -24,12 +25,7 @@ import (
 // Per RFC 7858: DNS messages are sent over TLS using standard TCP wire
 // format (2-byte length prefix). Default port is 853.
 func ServeDoT(ctx context.Context, handler *Handler, cfg *config.Config, logger *logging.Logger) error {
-	tlsCfg, err := loadTLSConfig(
-		cfg.TLS.CertFile,
-		cfg.TLS.KeyFile,
-		cfg.TLS.CertBase64,
-		cfg.TLS.KeyBase64,
-	)
+	tlsCfg, err := listenerTLSConfig(cfg, cfg.DoTTLS(), "DoT", false, logger)
 	if err != nil {
 		return fmt.Errorf("DoT: TLS config: %w", err)
 	}
@@ -66,6 +62,7 @@ func serveDoTAddresses(ctx context.Context, handler *Handler, addrs []string, po
 			Net:               tcpNet,
 			TLSConfig:         tlsCfg,
 			Handler:           ph,
+			MsgAcceptFunc:     acceptMsg,
 			IdleTimeout:       clientIdleTimeout(handler.cfg),
 			NotifyStartedFunc: func(_ context.Context) { close(ready) },
 		}
@@ -104,8 +101,9 @@ func serveDoTAddresses(ctx context.Context, handler *Handler, addrs []string, po
 	return nil
 }
 
-// loadTLSConfig creates a tls.Config from either file paths or base64-encoded
-// PEM data. File paths take precedence over base64 content.
+// loadTLSConfig creates a tls.Config holding the certificate from either
+// file paths or base64-encoded PEM data. File paths take precedence over
+// base64 content. listenerTLSConfig then applies the TLS policy.
 func loadTLSConfig(certFile, keyFile, certB64, keyB64 string) (*tls.Config, error) {
 	var certPEM, keyPEM []byte
 
@@ -139,20 +137,39 @@ func loadTLSConfig(certFile, keyFile, certB64, keyB64 string) (*tls.Config, erro
 		return nil, fmt.Errorf("load TLS key pair: %w", err)
 	}
 
-	return &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		MinVersion:   tls.VersionTLS12,
-		CipherSuites: []uint16{
-			// TLS 1.3 cipher suites are automatically included by Go.
-			// Below are strong TLS 1.2 cipher suites only.
-			tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-			tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-			tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-			tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-			tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
-			tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
-		},
-		// CurvePreferences is left unset so Go's defaults apply, which offer
-		// the X25519MLKEM768 post-quantum hybrid; see newUpstreamTLSConfig.
-	}, nil
+	return &tls.Config{Certificates: []tls.Certificate{cert}}, nil
+}
+
+// listenerTLSConfig loads the downstream.tls certificate and applies a listener's TLS
+// policy. It fails when TLS 1.2 is allowed but no allowed cipher suite suits
+// the certificate's key, and, for an HTTP/2 listener, when the suite HTTP/2
+// requires is missing. With debug logging, each client handshake is logged.
+func listenerTLSConfig(cfg *config.Config, s tlspolicy.Settings, name string, http2 bool, logger *logging.Logger) (*tls.Config, error) {
+	lt := &cfg.Downstream.TLS
+	tlsCfg, err := loadTLSConfig(lt.CertFile, lt.KeyFile, lt.CertBase64, lt.KeyBase64)
+	if err != nil {
+		return nil, err
+	}
+	p, _, err := tlspolicy.Compile(s)
+	if err != nil {
+		return nil, fmt.Errorf("tls policy: %w", err)
+	}
+	if err := p.CheckCertificate(tlsCfg.Certificates[0]); err != nil {
+		return nil, fmt.Errorf("tls policy: %w", err)
+	}
+	if http2 {
+		if err := p.CheckHTTP2(); err != nil {
+			return nil, fmt.Errorf("tls policy: %w", err)
+		}
+	}
+	p.Apply(tlsCfg)
+	if logger != nil {
+		tlsCfg.VerifyConnection = func(cs tls.ConnectionState) error {
+			if logger.DebugEnabled() {
+				logger.Debugf("%s client TLS: %s", name, tlspolicy.Describe(cs))
+			}
+			return nil
+		}
+	}
+	return tlsCfg, nil
 }

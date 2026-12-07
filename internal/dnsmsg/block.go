@@ -40,15 +40,9 @@ const (
 	BlockingModeRefused = "refused"
 )
 
-// blockedTTL is the TTL used for synthesized answer records in null mode.
-// Short TTL (10 seconds) since the cache layer handles long-term storage
-// with its own blocked_ttl setting.
-const blockedTTL uint32 = 10
-
-// blockedSOATTL is the TTL used for the synthesized SOA record added to
-// NXDOMAIN and NODATA blocked responses. Per RFC 2308, the SOA MINIMUM
-// field governs the negative caching TTL seen by downstream resolvers.
-const blockedSOATTL uint32 = blockedTTL
+// DefaultBlockedTTL is the default TTL of a blocked reply as the client sees
+// it (cache.client_blocked_ttl), for its records and synthesized SOA.
+const DefaultBlockedTTL uint32 = 86400
 
 // makeSynthesizedSOA builds a minimal SOA record for inclusion in the
 // Authority section of synthesized NXDOMAIN/NODATA blocked responses.
@@ -58,13 +52,13 @@ const blockedSOATTL uint32 = blockedTTL
 // The SOA uses a static synthetic zone identity because the proxy acts as
 // an authoritative blocking resolver and does not know the real upstream
 // zone. Downstream caches that honour the SOA MINIMUM will cache the
-// negative answer for blockedSOATTL seconds.
-func makeSynthesizedSOA(ownerName string) *dns.SOA {
+// negative answer for ttl seconds.
+func makeSynthesizedSOA(ownerName string, ttl uint32) *dns.SOA {
 	return &dns.SOA{
 		Hdr: dns.Header{
 			Name:  ownerName,
 			Class: dns.ClassINET,
-			TTL:   blockedSOATTL,
+			TTL:   ttl,
 		},
 		SOA: rdata.SOA{
 			Ns:      "ns.dnsieve.invalid.",
@@ -73,106 +67,72 @@ func makeSynthesizedSOA(ownerName string) *dns.SOA {
 			Refresh: 3600,
 			Retry:   600,
 			Expire:  86400,
-			Minttl:  blockedSOATTL,
+			Minttl:  ttl,
 		},
 	}
 }
 
 // InspectResult holds the outcome of inspecting a DNS response.
 type InspectResult struct {
-	Blocked bool // A blocking signal was detected
+	Blocked bool // A configured block signal matched
+	// BlockSignal is the canonical text of the signal that matched, e.g.
+	// "nxdomain_no_soa" or "servfail+ede:18". Empty unless Blocked.
+	BlockSignal string
 	// ServFail marks a server-side failure: the reply says nothing about the
 	// name, so it is never selected as an answer or cached. SERVFAIL is one;
-	// see InspectResponse for the full set.
+	// see BlockSignals.Inspect for the full set.
 	ServFail  bool
 	NXDomain  bool // NXDOMAIN rcode (may or may not be block)
 	HasDNSSEC bool // Response contains DNSSEC data (RRSIG in Answer/Authority, or AD=1)
 	Rcode     int  // Raw DNS rcode
 }
 
-// InspectResponse examines a parsed DNS message and returns whether it
-// represents a blocked domain, a server failure, or a normal response.
-//
-// Block signals recognised:
-//   - A / AAAA answer containing 0.0.0.0, ::, or ::0
-//   - NXDOMAIN (rcode 3) with no Authority section (Quad9-style block)
-//   - NODATA with REFUSED rcode (some providers)
-//
-// NOT treated as blocked:
-//   - NXDOMAIN with Authority section (contains SOA) = genuine NXDOMAIN
-//
-// Server failures (ServFail), never an answer and never cached:
-//   - any rcode other than NOERROR, NXDOMAIN and REFUSED: SERVFAIL, FORMERR
-//     and NOTIMP (the upstream could not process the query), the dynamic
-//     update and DSO rcodes (meaningless for a query, so a sign of a broken
-//     upstream), the EDNS/TSIG/TKEY rcodes from 16 up including BADCOOKIE
-//     (RFC 7873 s5.4: retry), and unassigned values
-//   - TC=1: an incomplete answer (the plain-DNS client has already retried
-//     over TCP, and DoT/DoH never truncate)
-//   - an opcode other than QUERY, which is all DNSieve sends
+// InspectResponse inspects msg with the default block signals
+// (DefaultBlockSignalNames). See BlockSignals.Inspect.
 func InspectResponse(msg *dns.Msg) InspectResult {
+	return DefaultBlockSignals().Inspect(msg)
+}
+
+// Inspect examines a parsed DNS message from the upstream these signals
+// belong to and classifies it as a block, an answer or a server failure.
+//
+// Checked in this order:
+//  1. Server failure: a nil message, TC=1, or an opcode other than QUERY.
+//  2. Block: the first configured signal that matches, whatever the rcode.
+//  3. Answer: NOERROR or NXDOMAIN.
+//  4. Server failure: any other rcode. It says nothing about the name, so it
+//     is never selected as an answer or cached.
+func (s *BlockSignals) Inspect(msg *dns.Msg) InspectResult {
 	if msg == nil {
 		return InspectResult{ServFail: true, Rcode: dns.RcodeServerFailure}
 	}
 
 	result := InspectResult{Rcode: int(msg.Rcode)}
-
-	switch msg.Rcode {
-	case dns.RcodeSuccess, dns.RcodeNameError, dns.RcodeRefused:
-	default:
+	if msg.Truncated || msg.Opcode != dns.OpcodeQuery {
 		result.ServFail = true
 		return result
 	}
-	if msg.Truncated || msg.Opcode != dns.OpcodeQuery {
+
+	result.BlockSignal = s.match(msg)
+	result.Blocked = result.BlockSignal != ""
+	if !result.Blocked && msg.Rcode != dns.RcodeSuccess && msg.Rcode != dns.RcodeNameError {
 		result.ServFail = true
 		return result
 	}
 
 	// Detect DNSSEC: AD=1 means upstream validated the chain;
 	// RRSIG records mean the upstream provided signed data.
-	result.HasDNSSEC = hasDNSSECData(msg)
-
-	// REFUSED -- some providers use this as a block signal
-	if msg.Rcode == dns.RcodeRefused {
-		result.Blocked = true
-		return result
-	}
-
-	// NXDOMAIN disambiguation (Quad9 convention):
-	//   NXDOMAIN + no Authority records (NSCOUNT=0) = resolver block
-	//   NXDOMAIN + Authority records (SOA)          = genuine NXDOMAIN
-	if msg.Rcode == dns.RcodeNameError {
-		result.NXDomain = true
-		if len(msg.Ns) == 0 {
-			result.Blocked = true
-		}
-		return result
-	}
-
-	// Check answer records for block indicators
-	for _, rr := range msg.Answer {
-		switch a := rr.(type) {
-		case *dns.A:
-			if isBlockedIPv4(a.Addr) {
-				result.Blocked = true
-				return result
-			}
-		case *dns.AAAA:
-			if isBlockedIPv6(a.Addr) {
-				result.Blocked = true
-				return result
-			}
-		}
-	}
-
+	result.HasDNSSEC = HasDNSSECData(msg)
+	result.NXDomain = msg.Rcode == dns.RcodeNameError
 	return result
 }
 
-// hasDNSSECData returns true if the response carries DNSSEC data: either the
+// HasDNSSECData returns true if the response carries DNSSEC data: either the
 // AD (Authenticated Data) bit is set (upstream has validated the chain), or
 // RRSIG records are present in the Answer or Authority section (upstream
-// returned signed data for a validating client to verify).
-func hasDNSSECData(msg *dns.Msg) bool {
+// returned signed data for a validating client to verify). The cache uses it
+// to mark entries that hold DNSSEC data.
+func HasDNSSECData(msg *dns.Msg) bool {
 	if msg.AuthenticatedData {
 		return true
 	}
@@ -189,18 +149,6 @@ func hasDNSSECData(msg *dns.Msg) bool {
 	return false
 }
 
-// isBlockedIPv4 checks whether an IPv4 address is a known block indicator.
-// Known block IPs: 0.0.0.0
-func isBlockedIPv4(addr netip.Addr) bool {
-	return addr.Is4() && addr == netip.AddrFrom4([4]byte{})
-}
-
-// isBlockedIPv6 checks whether an IPv6 address is a known block indicator.
-// Known block IPs: ::
-func isBlockedIPv6(addr netip.Addr) bool {
-	return addr.Is6() && addr == netip.IPv6Unspecified()
-}
-
 // MakeBlockedResponse creates a DNS response that signals a blocked domain
 // to the client using the specified blocking mode (see the BlockingMode*
 // constants). All modes include Extended DNS Error (EDE) code 15 (Blocked)
@@ -208,8 +156,13 @@ func isBlockedIPv6(addr netip.Addr) bool {
 // detected the block.
 //
 // The blockedBy parameter identifies the upstream that signalled the block
-// (e.g., "dns.quad9.net"). Pass empty string for cached blocked responses.
-func MakeBlockedResponse(query *dns.Msg, mode string, blockedBy string) *dns.Msg {
+// (e.g., "dns.quad9.net"). It is sent to the client: pass the upstream's
+// client-facing name (upstream.FanOutResult.BlockedByName). Pass empty string
+// for cached blocked responses.
+//
+// ttl is the TTL of the synthesized records and the TTL and MINIMUM of the
+// synthesized SOA (cache.client_blocked_ttl; see DefaultBlockedTTL).
+func MakeBlockedResponse(query *dns.Msg, mode string, blockedBy string, ttl uint32) *dns.Msg {
 	resp := NewReply(query)
 	resp.Authoritative = false
 	resp.RecursionAvailable = true
@@ -238,7 +191,7 @@ func MakeBlockedResponse(query *dns.Msg, mode string, blockedBy string) *dns.Msg
 		// that downstream resolvers cache the negative answer correctly and
 		// interpret the MINIMUM field as the negative TTL.
 		if len(query.Question) > 0 {
-			resp.Ns = append(resp.Ns, makeSynthesizedSOA(query.Question[0].Header().Name))
+			resp.Ns = append(resp.Ns, makeSynthesizedSOA(query.Question[0].Header().Name, ttl))
 		}
 
 	case BlockingModeNODATA:
@@ -246,7 +199,7 @@ func MakeBlockedResponse(query *dns.Msg, mode string, blockedBy string) *dns.Msg
 		// RFC 2308: include a synthesized SOA in the Authority section for
 		// NODATA responses so downstream caches observe the negative TTL.
 		if len(query.Question) > 0 {
-			resp.Ns = append(resp.Ns, makeSynthesizedSOA(query.Question[0].Header().Name))
+			resp.Ns = append(resp.Ns, makeSynthesizedSOA(query.Question[0].Header().Name, ttl))
 		}
 
 	case BlockingModeRefused:
@@ -264,7 +217,7 @@ func MakeBlockedResponse(query *dns.Msg, mode string, blockedBy string) *dns.Msg
 					Hdr: dns.Header{
 						Name:  qname,
 						Class: dns.ClassINET,
-						TTL:   blockedTTL,
+						TTL:   ttl,
 					},
 					A: rdata.A{Addr: netip.AddrFrom4([4]byte{0, 0, 0, 0})},
 				})
@@ -273,7 +226,7 @@ func MakeBlockedResponse(query *dns.Msg, mode string, blockedBy string) *dns.Msg
 					Hdr: dns.Header{
 						Name:  qname,
 						Class: dns.ClassINET,
-						TTL:   blockedTTL,
+						TTL:   ttl,
 					},
 					AAAA: rdata.AAAA{Addr: netip.IPv6Unspecified()},
 				})
@@ -289,27 +242,6 @@ func MakeBlockedResponse(query *dns.Msg, mode string, blockedBy string) *dns.Msg
 // ExtractMinTTL returns the minimum TTL from all answer and authority
 // records in a DNS message. Returns 0 if no records are found.
 func ExtractMinTTL(msg *dns.Msg) uint32 {
-	if msg == nil {
-		return 0
-	}
-	var minTTL uint32
-	first := true
-	for _, rr := range msg.Answer {
-		ttl := rr.Header().TTL
-		if first || ttl < minTTL {
-			minTTL = ttl
-			first = false
-		}
-	}
-	for _, rr := range msg.Ns {
-		ttl := rr.Header().TTL
-		if first || ttl < minTTL {
-			minTTL = ttl
-			first = false
-		}
-	}
-	if first {
-		return 0
-	}
-	return minTTL
+	ttl, _ := LowestTTL(msg)
+	return ttl
 }

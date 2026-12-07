@@ -7,11 +7,14 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
 	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -21,6 +24,7 @@ import (
 
 	"github.com/secu-tools/dnsieve/internal/config"
 	"github.com/secu-tools/dnsieve/internal/dnsmsg"
+	"github.com/secu-tools/dnsieve/internal/edns"
 	"github.com/secu-tools/dnsieve/internal/logging"
 )
 
@@ -130,15 +134,14 @@ func startDOHListenerGoroutine(srv *http.Server, addr, tcpNet string, cfg *confi
 		return nil
 	}
 
-	tlsCfg, err := loadTLSConfig(
-		cfg.TLS.CertFile,
-		cfg.TLS.KeyFile,
-		cfg.TLS.CertBase64,
-		cfg.TLS.KeyBase64,
-	)
+	tlsCfg, err := listenerTLSConfig(cfg, cfg.DoHTLS(), "DoH", true, logger)
 	if err != nil {
 		return fmt.Errorf("TLS config: %w", err)
 	}
+	// RFC 8484 Section 5.2: HTTP/2 is the minimum recommended version, and
+	// DDR advertises "h2". Serving through a pre-wrapped TLS listener, the
+	// server only speaks HTTP/2 when ALPN offers it.
+	tlsCfg.NextProtos = []string{"h2", "http/1.1"}
 	srv.TLSConfig = tlsCfg
 
 	ln, err := net.Listen(tcpNet, addr)
@@ -176,8 +179,9 @@ func readDOHWireQuery(r *http.Request) ([]byte, int, string) {
 		}
 		return body, http.StatusOK, ""
 	case http.MethodGet:
+		params := r.URL.Query()
 		// RFC 8484: ?dns=<base64url>
-		dnsParam := r.URL.Query().Get("dns")
+		dnsParam := params.Get("dns")
 		if dnsParam != "" {
 			wire, err := decodeBase64URL(dnsParam)
 			if err != nil {
@@ -186,9 +190,8 @@ func readDOHWireQuery(r *http.Request) ([]byte, int, string) {
 			return wire, http.StatusOK, ""
 		}
 		// JSON API: ?name=<domain>&type=<type>
-		nameParam := r.URL.Query().Get("name")
-		if nameParam != "" {
-			return buildQueryFromJSONParams(r)
+		if params.Get("name") != "" {
+			return buildQueryFromJSONParams(params)
 		}
 		return nil, http.StatusBadRequest, "Missing ?dns= or ?name= parameter. Use ?dns=<base64url> (RFC 8484) or ?name=<domain>&type=<type> (JSON API)."
 	default:
@@ -204,8 +207,8 @@ func isJSONAccept(r *http.Request) bool {
 
 // buildQueryFromJSONParams constructs a DNS wire query from ?name= and ?type=
 // query parameters (Google JSON DNS API format).
-func buildQueryFromJSONParams(r *http.Request) ([]byte, int, string) {
-	name := r.URL.Query().Get("name")
+func buildQueryFromJSONParams(params url.Values) ([]byte, int, string) {
+	name := params.Get("name")
 	if name == "" {
 		return nil, http.StatusBadRequest, "Missing ?name= parameter."
 	}
@@ -216,7 +219,7 @@ func buildQueryFromJSONParams(r *http.Request) ([]byte, int, string) {
 		return nil, http.StatusBadRequest, "Name parameter exceeds the maximum DNS name length of 253 characters."
 	}
 
-	typeStr := r.URL.Query().Get("type")
+	typeStr := params.Get("type")
 	if typeStr == "" {
 		typeStr = "A"
 	}
@@ -235,11 +238,23 @@ func buildQueryFromJSONParams(r *http.Request) ([]byte, int, string) {
 	}
 	query.ID = 0 // RFC 8484 s4.1
 
-	// Check for DO (DNSSEC) flag
-	if doParam := r.URL.Query().Get("do"); doParam == "1" || strings.EqualFold(doParam, "true") {
+	// ?do= and ?cd= stand in for the DO and CD bits.
+	query.CheckingDisabled = jsonFlag(params.Get("cd"))
+	// The JSON AD field always reports validation, so set AD in the query
+	// (RFC 6840 s5.7) to keep it through prepareClientResponse.
+	query.AuthenticatedData = true
+	// ?edns_client_subnet= rides in an ECS option, where a wire client's
+	// subnet is: the EDNS privacy mode then treats it exactly as it treats
+	// that one (dropped in strip mode, replaced in substitute mode, forwarded
+	// and cached per subnet in forward mode only when publicly routable).
+	ecs := jsonECS(params.Get("edns_client_subnet"))
+	if do := jsonFlag(params.Get("do")); do || ecs != nil {
 		// Pack builds the OPT record from these message-level fields.
 		query.UDPSize = 4096
-		query.Security = true
+		query.Security = do
+	}
+	if ecs != nil {
+		query.Pseudo = append(query.Pseudo, ecs)
 	}
 
 	// Pack failure here indicates an invalid DNS name (e.g. a label exceeding
@@ -248,6 +263,39 @@ func buildQueryFromJSONParams(r *http.Request) ([]byte, int, string) {
 		return nil, http.StatusBadRequest, "Invalid domain name."
 	}
 	return query.Data, http.StatusOK, ""
+}
+
+// jsonFlag reports whether a JSON API flag parameter (?do=, ?cd=) is set:
+// "1", "true", "t" or "yes" in any case.
+func jsonFlag(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "t", "yes":
+		return true
+	}
+	return false
+}
+
+// jsonECS returns the ECS option for a JSON ?edns_client_subnet= value: an
+// address/length prefix, or a bare address taken as a full-length prefix,
+// with the host bits cleared (RFC 7871 s6). It returns nil for an empty or
+// unparseable value, which is then ignored like a missing one.
+func jsonECS(v string) *dns.SUBNET {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return nil
+	}
+	p, err := netip.ParsePrefix(v)
+	if err != nil {
+		a, aerr := netip.ParseAddr(v)
+		if aerr != nil || a.Zone() != "" {
+			return nil
+		}
+		p = netip.PrefixFrom(a, a.BitLen())
+	}
+	if !p.IsValid() || p.Addr().Is4In6() {
+		return nil
+	}
+	return edns.SubnetFromPrefix(p)
 }
 
 // parseQueryType converts a type string (e.g., "A", "AAAA", "28") to a
@@ -276,6 +324,9 @@ func dohHandler(w http.ResponseWriter, r *http.Request, handler *Handler, logger
 
 	// CORS headers
 	w.Header().Set("Access-Control-Allow-Origin", "*")
+	// JSON and wire replies share a URL, so shared HTTP caches must key on
+	// Accept (RFC 9110 s12.5.5).
+	w.Header().Set("Vary", "Accept")
 
 	if r.Method == http.MethodOptions {
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
@@ -299,8 +350,17 @@ func dohHandler(w http.ResponseWriter, r *http.Request, handler *Handler, logger
 	query := new(dns.Msg)
 	query.Data = wireQuery
 	if err := query.Unpack(); err != nil {
-		w.Header().Set("Cache-Control", "no-store")
-		http.Error(w, "Invalid DNS message.", http.StatusBadRequest)
+		// Unparsable records after a readable question get a FORMERR in a
+		// 2xx reply (RFC 8484 s4.2.1); only an unreadable question or a
+		// response is an HTTP error.
+		resp := formErrReply(wireQuery)
+		if resp == nil {
+			w.Header().Set("Cache-Control", "no-store")
+			http.Error(w, "Invalid DNS message.", http.StatusBadRequest)
+			return
+		}
+		logger.Debugf("Answering %s to a DoH query that does not parse: %v", dns.RcodeToString[resp.Rcode], err)
+		writeDoHReply(w, resp, replyInfo{}, wantJSON, logger)
 		return
 	}
 
@@ -310,31 +370,25 @@ func dohHandler(w http.ResponseWriter, r *http.Request, handler *Handler, logger
 	ip, port := parseRemoteAddrString(r.RemoteAddr)
 	ctx := WithClientMeta(r.Context(), &ClientMeta{IP: ip, Port: port, Protocol: "doh"})
 
-	// Apply the same request checks the DNS library's server applies to the
-	// plain and DoT listeners before they reach HandleQuery.
-	var resp *dns.Msg
-	switch action := dns.DefaultMsgAcceptFunc(query); action {
-	case dns.MsgAccept:
-		resp = handler.HandleQuery(ctx, query)
-	case dns.MsgIgnore:
+	// The same request check the plain and DoT listeners make (acceptMsg);
+	// the rest are rejectQuery's, in handle, on every transport.
+	if acceptMsg(query) == dns.MsgIgnore {
 		// Not a query (QR=1). The DNS listeners send nothing back; over
 		// HTTP the request is malformed.
 		w.Header().Set("Cache-Control", "no-store")
 		http.Error(w, "Invalid DNS message.", http.StatusBadRequest)
 		return
-	default:
-		resp = dnsmsg.NewReply(query)
-		resp.Rcode = uint16(action)
-		if len(resp.Question) > 1 {
-			resp.Question = resp.Question[:1] // the library packs one question
-		}
 	}
+	resp, info := handler.handle(ctx, query)
 
-	// DoH always runs over a TCP-based transport.
-	handler.prepareClientResponse(query, resp, true)
+	handler.prepareClientResponse(query, resp, edns.TransportHTTPS)
+	writeDoHReply(w, resp, info, wantJSON, logger)
+}
 
+// writeDoHReply sends resp as a DNS JSON or RFC 8484 wire reply.
+func writeDoHReply(w http.ResponseWriter, resp *dns.Msg, info replyInfo, wantJSON bool, logger *logging.Logger) {
 	if wantJSON {
-		writeJSONResponse(w, resp, logger)
+		writeJSONResponse(w, resp, info, logger)
 		return
 	}
 
@@ -346,50 +400,54 @@ func dohHandler(w http.ResponseWriter, r *http.Request, handler *Handler, logger
 	}
 
 	w.Header().Set("Content-Type", "application/dns-message")
-	setCacheControl(w, resp)
+	setCacheControl(w, resp, info)
 	w.WriteHeader(http.StatusOK)
 	if _, err := w.Write(resp.Data); err != nil {
 		logger.Debugf("Failed to write DoH response: %v", err)
 	}
 }
 
-// decodeBase64URL decodes the RFC 8484 ?dns= parameter: base64url (RFC 4648
-// section 5). RFC 8484 s4.1 says clients omit the padding; trailing '='
-// characters are tolerated anyway, as some clients send them.
+// decodeBase64URL decodes the RFC 8484 ?dns= parameter (base64url, unpadded
+// per RFC 8484 s6). Complete "="/"==" padding is tolerated; partial or excess
+// padding, CR and LF are rejected.
 func decodeBase64URL(s string) ([]byte, error) {
-	return base64.RawURLEncoding.DecodeString(strings.TrimRight(s, "="))
+	if strings.ContainsAny(s, "\r\n") {
+		return nil, errors.New("base64url: line break in input")
+	}
+	if strings.HasSuffix(s, "=") {
+		return base64.URLEncoding.DecodeString(s)
+	}
+	return base64.RawURLEncoding.DecodeString(s)
 }
 
-// setCacheControl applies the RFC 8484 s5.1 Cache-Control policy. Only an
-// answer about the name -- NOERROR or NXDOMAIN, the replies DNSieve's own
-// cache stores -- gets the response TTL as max-age. Every other rcode
-// (SERVFAIL, REFUSED, FORMERR, NOTIMP, BADVERS, ...) is no-store, so an HTTP
-// cache in front of the listener cannot keep what DNSieve itself would not.
-func setCacheControl(w http.ResponseWriter, resp *dns.Msg) {
-	if resp.Rcode != dns.RcodeSuccess && resp.Rcode != dns.RcodeNameError {
+// setCacheControl applies the RFC 8484 s5.1 Cache-Control policy: answers
+// (NOERROR, NXDOMAIN) and blocked replies get the lowest TTL sent as max-age;
+// every other rcode is no-store, as DNSieve's own cache does not keep it.
+func setCacheControl(w http.ResponseWriter, resp *dns.Msg, info replyInfo) {
+	if !info.blocked && resp.Rcode != dns.RcodeSuccess && resp.Rcode != dns.RcodeNameError {
 		w.Header().Set("Cache-Control", "no-store")
 		return
 	}
-	w.Header().Set("Cache-Control", fmt.Sprintf("public, max-age=%d", computeMaxAge(resp)))
+	w.Header().Set("Cache-Control", fmt.Sprintf("public, max-age=%d", computeMaxAge(resp, info.emptyTTL)))
 }
 
-// computeMaxAge extracts the minimum TTL from a DNS response for the
-// Cache-Control header.
-func computeMaxAge(msg *dns.Msg) int {
-	// Seeded at 1800 rather than 0, so a response with no answer or authority
-	// records keeps the default half-hour max-age.
-	maxAge := 1800
-	for _, section := range [][]dns.RR{msg.Answer, msg.Ns} {
-		for _, rr := range section {
-			if ttl := int(rr.Header().TTL); ttl < maxAge {
-				maxAge = ttl
+// computeMaxAge is the Cache-Control max-age of a reply: its lowest answer or
+// authority TTL, or emptyTTL when it has no such record (see replyInfo). A
+// TTL of 0 gives max-age=0: the freshness lifetime must not exceed it. With
+// no answer records, an authority SOA's MINIMUM caps it too (RFC 8484 s5.1).
+func computeMaxAge(msg *dns.Msg, emptyTTL uint32) uint32 {
+	ttl, ok := dnsmsg.LowestTTL(msg)
+	if !ok {
+		return emptyTTL
+	}
+	if len(msg.Answer) == 0 {
+		for _, rr := range msg.Ns {
+			if soa, isSOA := rr.(*dns.SOA); isSOA {
+				ttl = min(ttl, soa.Minttl)
 			}
 		}
 	}
-	if maxAge < 1 {
-		maxAge = 1
-	}
-	return maxAge
+	return ttl
 }
 
 // --- JSON DNS API (application/dns-json) ---
@@ -417,7 +475,7 @@ type dnsJSONRR struct {
 	Data string `json:"data,omitempty"`
 }
 
-func writeJSONResponse(w http.ResponseWriter, resp *dns.Msg, logger *logging.Logger) {
+func writeJSONResponse(w http.ResponseWriter, resp *dns.Msg, info replyInfo, logger *logging.Logger) {
 	jr := dnsJSONResponse{
 		Status: int(resp.Rcode),
 		TC:     resp.Truncated,
@@ -438,7 +496,7 @@ func writeJSONResponse(w http.ResponseWriter, resp *dns.Msg, logger *logging.Log
 	jr.Additional = rrToJSON(resp.Extra)
 
 	w.Header().Set("Content-Type", "application/dns-json")
-	setCacheControl(w, resp)
+	setCacheControl(w, resp, info)
 	w.WriteHeader(http.StatusOK)
 
 	enc := json.NewEncoder(w)

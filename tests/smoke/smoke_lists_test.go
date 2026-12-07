@@ -40,7 +40,6 @@ protocol = "doh"
 [upstream_settings]
 timeout_ms = 5000
 min_wait_ms = 200
-verify_certificates = true
 %s
 [downstream.plain]
 enabled = true
@@ -80,7 +79,6 @@ protocol = "doh"
 [upstream_settings]
 timeout_ms = 5000
 min_wait_ms = 200
-verify_certificates = true
 %s
 [downstream.plain]
 enabled = true

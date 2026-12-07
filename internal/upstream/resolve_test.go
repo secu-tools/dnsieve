@@ -395,7 +395,7 @@ func TestDoTClient_WithHostResolver_UsesResolvedAddr(t *testing.T) {
 	_, port, _ := net.SplitHostPort(ln)
 	target := fmt.Sprintf("dns.example.test:%s", port)
 
-	client, err := NewDoTClient(target, false, "auto", resolveByTTL, 10, nil, bootstrapAddr)
+	client, err := NewDoTClient(target, TLSOptions{SkipVerify: true}, "auto", resolveByTTL, 10, nil, bootstrapAddr)
 	if err != nil {
 		t.Fatalf("NewDoTClient: %v", err)
 	}
@@ -413,7 +413,7 @@ func TestDoTClient_WithHostResolver_UsesResolvedAddr(t *testing.T) {
 func TestDoTClient_Disabled_NoResolver(t *testing.T) {
 	bootstrapAddr := startMockBootstrapServer(t, "127.0.0.1", false)
 
-	client, err := NewDoTClient("dns.example.test:853", false, "auto", resolveDisabled, 10, nil, bootstrapAddr)
+	client, err := NewDoTClient("dns.example.test:853", TLSOptions{SkipVerify: true}, "auto", resolveDisabled, 10, nil, bootstrapAddr)
 	if err != nil {
 		t.Fatalf("NewDoTClient: %v", err)
 	}
@@ -427,7 +427,7 @@ func TestDoTClient_Disabled_NoResolver(t *testing.T) {
 func TestDoHClient_WithHostResolver_HasResolver(t *testing.T) {
 	bootstrapAddr := startMockBootstrapServer(t, "10.0.0.1", false)
 
-	client, err := NewDoHClient("https://dns.example.com/dns-query", false, "auto", resolveByTTL, 10, nil, bootstrapAddr)
+	client, err := NewDoHClient("https://dns.example.com/dns-query", TLSOptions{SkipVerify: true}, "auto", resolveByTTL, 10, nil, bootstrapAddr)
 	if err != nil {
 		t.Fatalf("NewDoHClient: %v", err)
 	}
@@ -439,7 +439,7 @@ func TestDoHClient_WithHostResolver_HasResolver(t *testing.T) {
 func TestDoHClient_Disabled_NoResolver(t *testing.T) {
 	bootstrapAddr := startMockBootstrapServer(t, "10.0.0.1", false)
 
-	client, err := NewDoHClient("https://dns.example.com/dns-query", false, "auto", resolveDisabled, 10, nil, bootstrapAddr)
+	client, err := NewDoHClient("https://dns.example.com/dns-query", TLSOptions{SkipVerify: true}, "auto", resolveDisabled, 10, nil, bootstrapAddr)
 	if err != nil {
 		t.Fatalf("NewDoHClient: %v", err)
 	}
@@ -450,7 +450,7 @@ func TestDoHClient_Disabled_NoResolver(t *testing.T) {
 
 func TestDoHClient_NumericIPURL_NoResolver(t *testing.T) {
 	// URL with a numeric IP host: no hostResolver is needed.
-	client, err := NewDoHClient("https://9.9.9.9/dns-query", false, "auto", resolveByTTL, 10, nil)
+	client, err := NewDoHClient("https://9.9.9.9/dns-query", TLSOptions{SkipVerify: true}, "auto", resolveByTTL, 10, nil)
 	if err != nil {
 		t.Fatalf("NewDoHClient: %v", err)
 	}
@@ -615,7 +615,7 @@ func startBootstrapServerWithTTL(t *testing.T, replyIP string, ttl uint32) strin
 
 func TestNewWhitelistResolver_Disabled_ReturnsNil(t *testing.T) {
 	cfg := &config.WhitelistConfig{Enabled: false}
-	wl, err := NewWhitelistResolver(cfg, false, nil, "auto", resolveDisabled, 10, nil)
+	wl, err := NewWhitelistResolver(cfg, nil, TLSOptions{SkipVerify: true}, nil, "auto", resolveDisabled, 10, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -631,7 +631,7 @@ func TestNewWhitelistResolver_DisabledMode_NoResolver(t *testing.T) {
 		ResolverAddress:  "https://dns.example.com/dns-query",
 		ResolverProtocol: "doh",
 	}
-	wl, err := NewWhitelistResolver(cfg, false, []string{bootstrapAddr}, "auto", resolveDisabled, 10, nil)
+	wl, err := NewWhitelistResolver(cfg, nil, TLSOptions{SkipVerify: true}, []string{bootstrapAddr}, "auto", resolveDisabled, 10, nil)
 	if err != nil {
 		t.Fatalf("NewWhitelistResolver: %v", err)
 	}
@@ -654,7 +654,7 @@ func TestNewWhitelistResolver_TTLMode_HasResolver(t *testing.T) {
 		ResolverAddress:  "https://dns.example.com/dns-query",
 		ResolverProtocol: "doh",
 	}
-	wl, err := NewWhitelistResolver(cfg, false, []string{bootstrapAddr}, "auto", resolveByTTL, 10, nil)
+	wl, err := NewWhitelistResolver(cfg, nil, TLSOptions{SkipVerify: true}, []string{bootstrapAddr}, "auto", resolveByTTL, 10, nil)
 	if err != nil {
 		t.Fatalf("NewWhitelistResolver: %v", err)
 	}
@@ -677,7 +677,7 @@ func TestNewWhitelistResolver_IntervalMode_HasResolver(t *testing.T) {
 		ResolverAddress:  "https://dns.example.com/dns-query",
 		ResolverProtocol: "doh",
 	}
-	wl, err := NewWhitelistResolver(cfg, false, []string{bootstrapAddr}, "auto", 300, 10, nil)
+	wl, err := NewWhitelistResolver(cfg, nil, TLSOptions{SkipVerify: true}, []string{bootstrapAddr}, "auto", 300, 10, nil)
 	if err != nil {
 		t.Fatalf("NewWhitelistResolver: %v", err)
 	}
@@ -700,7 +700,7 @@ func TestNewWhitelistResolver_DoTProtocol_TTLMode_HasResolver(t *testing.T) {
 		ResolverAddress:  "dns.example.com:853",
 		ResolverProtocol: "dot",
 	}
-	wl, err := NewWhitelistResolver(cfg, false, []string{bootstrapAddr}, "auto", resolveByTTL, 10, nil)
+	wl, err := NewWhitelistResolver(cfg, nil, TLSOptions{SkipVerify: true}, []string{bootstrapAddr}, "auto", resolveByTTL, 10, nil)
 	if err != nil {
 		t.Fatalf("NewWhitelistResolver: %v", err)
 	}
@@ -722,7 +722,7 @@ func TestNewWhitelistResolver_NumericIPAddress_NoResolver(t *testing.T) {
 		ResolverAddress:  "https://1.1.1.1/dns-query",
 		ResolverProtocol: "doh",
 	}
-	wl, err := NewWhitelistResolver(cfg, false, nil, "auto", resolveByTTL, 10, nil)
+	wl, err := NewWhitelistResolver(cfg, nil, TLSOptions{SkipVerify: true}, nil, "auto", resolveByTTL, 10, nil)
 	if err != nil {
 		t.Fatalf("NewWhitelistResolver: %v", err)
 	}
@@ -741,7 +741,7 @@ func TestNewWhitelistResolver_NumericIPAddress_NoResolver(t *testing.T) {
 func TestNewWhitelistResolver_DefaultAddress_NoResolverForNumericIP(t *testing.T) {
 	// Default address is https://1.1.1.1/dns-query (numeric) so no hostResolver.
 	cfg := &config.WhitelistConfig{Enabled: true}
-	wl, err := NewWhitelistResolver(cfg, false, nil, "auto", resolveByTTL, 10, nil)
+	wl, err := NewWhitelistResolver(cfg, nil, TLSOptions{SkipVerify: true}, nil, "auto", resolveByTTL, 10, nil)
 	if err != nil {
 		t.Fatalf("NewWhitelistResolver: %v", err)
 	}

@@ -58,7 +58,7 @@ func TestParseQueryType_Bounds(t *testing.T) {
 // rejected with a client error.
 func TestBuildQueryFromJSONParams_InvalidType(t *testing.T) {
 	r := httptest.NewRequest(http.MethodGet, "/dns-query?name=example.com&type=not-a-valid-type", nil)
-	_, status, _ := buildQueryFromJSONParams(r)
+	_, status, _ := buildQueryFromJSONParams(r.URL.Query())
 	if status != http.StatusBadRequest {
 		t.Errorf("status=%d, want 400", status)
 	}
@@ -69,7 +69,7 @@ func TestBuildQueryFromJSONParams_InvalidType(t *testing.T) {
 func TestBuildQueryFromJSONParams_NameTooLong(t *testing.T) {
 	longName := strings.Repeat("a", 254)
 	r := httptest.NewRequest(http.MethodGet, "/dns-query?name="+longName+"&type=A", nil)
-	_, status, _ := buildQueryFromJSONParams(r)
+	_, status, _ := buildQueryFromJSONParams(r.URL.Query())
 	if status != http.StatusBadRequest {
 		t.Errorf("status=%d, want 400 for name longer than 253 chars", status)
 	}
@@ -82,7 +82,7 @@ func TestBuildQueryFromJSONParams_NameTooLong(t *testing.T) {
 func TestBuildQueryFromJSONParams_LongLabel(t *testing.T) {
 	longLabel := strings.Repeat("a", 64) + ".example.com"
 	r := httptest.NewRequest(http.MethodGet, "/dns-query?name="+longLabel+"&type=A", nil)
-	_, status, _ := buildQueryFromJSONParams(r)
+	_, status, _ := buildQueryFromJSONParams(r.URL.Query())
 	if status != http.StatusBadRequest {
 		t.Errorf("status=%d, want 400 for label exceeding 63 chars", status)
 	}
@@ -96,7 +96,7 @@ func TestBuildQueryFromJSONParams_CommandLikeInput(t *testing.T) {
 	v.Set("type", "A")
 	r := httptest.NewRequest(http.MethodGet, "/dns-query?"+v.Encode(), nil)
 
-	wire, status, msg := buildQueryFromJSONParams(r)
+	wire, status, msg := buildQueryFromJSONParams(r.URL.Query())
 	if status != http.StatusOK {
 		t.Fatalf("status=%d msg=%q, want 200", status, msg)
 	}
