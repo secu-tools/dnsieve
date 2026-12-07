@@ -201,8 +201,12 @@ func TestDeprecated_EntriesWellFormed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// version_base.txt holds the last release; the release workflow bumps it.
+	// A setting deprecated for the coming release is newer, so the bound is
+	// the next major release: past it is a typo.
 	base := strings.TrimSpace(string(raw))
 	current := parseVersion(t, base)
+	limit := [3]int{current[0] + 1, 0, 0}
 	seen := map[string]bool{}
 	for _, s := range DeprecatedSettings {
 		if seen[s.Key] {
@@ -212,8 +216,8 @@ func TestDeprecated_EntriesWellFormed(t *testing.T) {
 		if s.Key == "" || s.Reason == "" {
 			t.Errorf("%q: Key and Reason must be set", s.Key)
 		}
-		if versionLess(current, parseVersion(t, s.Version)) {
-			t.Errorf("%s: deprecated in v%s, after the current version v%s", s.Key, s.Version, base)
+		if versionLess(limit, parseVersion(t, s.Version)) {
+			t.Errorf("%s: deprecated in v%s, past the next release after v%s", s.Key, s.Version, base)
 		}
 	}
 }
