@@ -335,13 +335,31 @@ func (p *Policy) CheckCertificate(cert tls.Certificate) error {
 }
 
 // Describe summarises a negotiated connection, e.g.
-// "TLS 1.3, X25519MLKEM768, TLS_AES_128_GCM_SHA256".
+// "v1.3, X25519MLKEM768, TLS_AES_128_GCM_SHA256". Callers label it as TLS.
 func Describe(cs tls.ConnectionState) string {
-	parts := []string{tls.VersionName(cs.Version)}
+	version := tls.VersionName(cs.Version)
+	if v, ok := strings.CutPrefix(version, "TLS "); ok {
+		version = "v" + v
+	}
+	parts := []string{version}
 	if cs.CurveID != 0 {
 		parts = append(parts, GroupName(cs.CurveID))
 	}
 	return strings.Join(append(parts, tls.CipherSuiteName(cs.CipherSuite)), ", ")
+}
+
+// Weak describes a weak negotiated connection, or returns "" when it is not
+// weak: a version below TLS 1.2, or a TLS 1.2 suite outside the legacy
+// profile's, which lacks forward secrecy or an AEAD cipher. Only the "all"
+// profile allows either. TLS 1.3 suites are all strong.
+func Weak(cs tls.ConnectionState) string {
+	switch {
+	case cs.Version < tls.VersionTLS12:
+		return Describe(cs)
+	case cs.Version == tls.VersionTLS12 && !slices.Contains(legacySuites, cs.CipherSuite):
+		return Describe(cs) + " (no FS or AEAD)"
+	}
+	return ""
 }
 
 // GroupName returns the config name of a key exchange group.

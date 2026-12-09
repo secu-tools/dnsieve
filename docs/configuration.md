@@ -102,8 +102,9 @@ openssl s_client -connect 192.168.1.10:853 </dev/null 2>/dev/null | openssl x509
 
 ### Upstream Name (`name`)
 
-The label clients see in blocked replies ([Blocking Mode](#blocking-mode)).
-Defaults to the address; set it to hide an account ID in the address:
+The label clients see in the EDE of blocked replies, when
+[`blocking.ede_code`](#blocking-mode) is set. Defaults to the address; set it
+to hide an account ID in the address:
 
 ```toml
 [[upstream]]
@@ -342,6 +343,12 @@ Optional keys replace that part of the profile:
 
 Weak options (TLS 1.0 and 1.1, CBC, RSA key exchange, 3DES, RC4) need
 `profile = "all"`, and DNSieve logs `Insecure TLS profile: <where>` at startup.
+Each connection that then uses one is logged as a warning:
+
+```
+WARN  | 2026/12/07 12:23:09 [dnsieve] Upstream dns.example:853 uses weak TLS: v1.0, TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA
+WARN  | 2026/12/07 12:23:09 [dnsieve] DoT client uses weak TLS: v1.2, X25519, TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA (no FS or AEAD)
+```
 
 Things to know:
 
@@ -460,22 +467,37 @@ client. The `blocking.mode` setting controls the format of that response.
 
 ```toml
 [blocking]
-mode = "null"   # "null", "nxdomain", "nodata", or "refused"
+mode = "null"          # "null", "nxdomain", "nodata", or "refused"
+ipv4 = "0.0.0.0"       # null mode A answer, e.g. a block page
+ipv6 = "::"            # null mode AAAA answer
+ede_code = 0           # 0 = no EDE (default), 15, 16 or 17
+ede_text = "Blocked ({source})"
 ```
 
-All modes include an Extended DNS Error (EDE) option with info code 15
-("Blocked") per RFC 8914. The EDE extra text identifies which upstream
-service detected the block: its [`name`](#upstream-name-name), or else its
-address, for example `Blocked (https://dns.quad9.net/dns-query)`.
+| Key        | Default                | Values |
+|------------|------------------------|--------|
+| `ipv4`     | `"0.0.0.0"`            | An IPv4 address. Only `"null"` mode uses it |
+| `ipv6`     | `"::"`                 | An IPv6 address. Only `"null"` mode uses it |
+| `ede_code` | `0`                    | Extended DNS Error (RFC 8914) sent with every blocked reply: `15` Blocked, `16` Censored, `17` Filtered, or `0` for none |
+| `ede_text` | `"Blocked ({source})"` | EDE extra text, at most 128 bytes. `{source}` is the upstream's [`name`](#upstream-name-name) (or else its address) or `local-blacklist`. `""` sends the code alone |
+
+EDE is off by default: most clients ignore it, and it adds bytes to every
+blocked reply. Turn it on to let clients, or you with `dig`, see why a name
+is blocked. Clients that send no EDNS never get EDE: RFC 6891 allows no OPT
+record in the reply.
 
 ### Modes
 
 | Mode        | Rcode    | Answer                    | Notes                                              |
 |-------------|----------|---------------------------|----------------------------------------------------|
-| `"null"`    | NOERROR  | 0.0.0.0 (A) or :: (AAAA)  | **Default, recommended.** Immediate "connection refused"; other query types get NODATA. Answer TTL: `cache.client_blocked_ttl`. |
+| `"null"`    | NOERROR  | 0.0.0.0 (A) or :: (AAAA)  | **Default, recommended.** Immediate "connection refused"; other query types get NODATA. |
 | `"nxdomain"`| NXDOMAIN | Empty                     | Some clients retry NXDOMAIN more aggressively.     |
 | `"nodata"`  | NOERROR  | Empty                     | Domain exists, no records of the requested type.   |
 | `"refused"` | REFUSED  | Empty                     | See warning below.                                 |
+
+NXDOMAIN and NODATA answers, including `"null"` for types other than A and
+AAAA, carry a synthesized SOA, so clients cache them (RFC 2308). Record TTLs
+and the SOA MINIMUM are `cache.client_blocked_ttl`.
 
 `"null"` is the default recommended by both Pi-hole and Technitium: clients
 fail fast with no timeouts or retry storms. Use `"nxdomain"` or `"nodata"`

@@ -48,6 +48,9 @@ func startTestServer(t *testing.T, cfg *config.Config) (int, context.CancelFunc)
 // every upstream reachable or none.
 func startBlockTestServer(t *testing.T, cfg *config.Config) (int, context.CancelFunc) {
 	t.Helper()
+	// The test upstream answers 0.0.0.0 itself; EDE 15 marks DNSieve's own
+	// block reply, which isBlockedResponse looks for.
+	cfg.Blocking.EDECode = 15
 	return startTestServerFamilies(t, cfg, []string{"ipv4", "ipv6"})
 }
 

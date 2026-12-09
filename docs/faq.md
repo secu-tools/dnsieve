@@ -163,8 +163,9 @@ Quad9 blocks `malware.testcategory.com`:
 dig @127.0.0.1 -p 5353 malware.testcategory.com A
 ```
 
-In the default `"null"` mode, look for `status: NOERROR`, a `0.0.0.0` answer
-record, and an `EDE: 15 (Blocked)` line in the OPT pseudo-section.
+In the default `"null"` mode, look for `status: NOERROR` and a `0.0.0.0`
+answer record. With `blocking.ede_code = 15`, the OPT pseudo-section also has
+an `EDE: 15 (Blocked)` line.
 
 **Q: How do I check which upstreams are fastest for my location?**
 

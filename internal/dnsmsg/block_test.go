@@ -207,7 +207,7 @@ func TestInspectWireResponse_Invalid(t *testing.T) {
 
 func TestMakeBlockedResponse_NullMode_A(t *testing.T) {
 	query := makeQuery("blocked.example.com", dns.TypeA)
-	resp := MakeBlockedResponse(query, BlockingModeNull, "dns.quad9.net", DefaultBlockedTTL)
+	resp := MakeBlockedResponse(query, ede15(BlockingModeNull, DefaultBlockedTTL), "dns.quad9.net")
 
 	if resp.Rcode != dns.RcodeSuccess {
 		t.Errorf("null mode A: rcode=%s, want NOERROR", dns.RcodeToString[resp.Rcode])
@@ -229,7 +229,7 @@ func TestMakeBlockedResponse_NullMode_A(t *testing.T) {
 
 func TestMakeBlockedResponse_NullMode_AAAA(t *testing.T) {
 	query := makeQuery("blocked.example.com", dns.TypeAAAA)
-	resp := MakeBlockedResponse(query, BlockingModeNull, "dns.quad9.net", DefaultBlockedTTL)
+	resp := MakeBlockedResponse(query, ede15(BlockingModeNull, DefaultBlockedTTL), "dns.quad9.net")
 
 	if resp.Rcode != dns.RcodeSuccess {
 		t.Errorf("null mode AAAA: rcode=%s, want NOERROR", dns.RcodeToString[resp.Rcode])
@@ -249,36 +249,40 @@ func TestMakeBlockedResponse_NullMode_AAAA(t *testing.T) {
 	}
 }
 
-func TestMakeBlockedResponse_NullMode_MX_NODATA(t *testing.T) {
-	query := makeQuery("blocked.example.com", dns.TypeMX)
-	resp := MakeBlockedResponse(query, BlockingModeNull, "", DefaultBlockedTTL)
-
-	if resp.Rcode != dns.RcodeSuccess {
-		t.Errorf("null mode MX: rcode=%s, want NOERROR", dns.RcodeToString[resp.Rcode])
+// TestMakeBlockedResponse_NullMode_OtherTypes pins that null mode answers a
+// type other than A and AAAA with NODATA carrying a synthesized SOA, as
+// nodata mode does: RFC 2308 s5 says a negative answer without an SOA
+// should not be cached, so without it every lookup would come back.
+func TestMakeBlockedResponse_NullMode_OtherTypes(t *testing.T) {
+	const ttl = 3600
+	for _, qtype := range []uint16{dns.TypeMX, dns.TypeTXT, dns.TypeCNAME, dns.TypeSRV, dns.TypeSOA, dns.TypeHTTPS} {
+		name := dns.TypeToString[qtype]
+		resp := MakeBlockedResponse(makeQuery("blocked.example.com", qtype), ede15(BlockingModeNull, ttl), "")
+		if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 0 {
+			t.Errorf("%s: rcode=%s with %d answers, want NODATA", name, dns.RcodeToString[resp.Rcode], len(resp.Answer))
+		}
+		if len(resp.Ns) != 1 {
+			t.Fatalf("%s: %d authority records, want the synthesized SOA", name, len(resp.Ns))
+		}
+		soa, ok := resp.Ns[0].(*dns.SOA)
+		if !ok || soa.Hdr.Name != "blocked.example.com." || soa.Hdr.TTL != ttl || soa.Minttl != ttl {
+			t.Errorf("%s: authority %v, want an SOA for the name with TTL and MINIMUM %d", name, resp.Ns[0], ttl)
+		}
+		if !hasEDEBlocked(resp) {
+			t.Errorf("%s: expected EDE Blocked (code 15)", name)
+		}
 	}
-	if len(resp.Answer) != 0 {
-		t.Errorf("null mode MX: expected no answer records (NODATA), got %d", len(resp.Answer))
-	}
-	if !hasEDEBlocked(resp) {
-		t.Error("null mode MX: expected EDE Blocked (code 15)")
-	}
-}
-
-func TestMakeBlockedResponse_NullMode_TXT_NODATA(t *testing.T) {
-	query := makeQuery("blocked.example.com", dns.TypeTXT)
-	resp := MakeBlockedResponse(query, BlockingModeNull, "", DefaultBlockedTTL)
-
-	if resp.Rcode != dns.RcodeSuccess {
-		t.Errorf("null mode TXT: rcode=%s, want NOERROR", dns.RcodeToString[resp.Rcode])
-	}
-	if len(resp.Answer) != 0 {
-		t.Errorf("null mode TXT: expected NODATA, got %d answers", len(resp.Answer))
+	// A and AAAA get an answer, so no SOA.
+	for _, qtype := range []uint16{dns.TypeA, dns.TypeAAAA} {
+		if resp := MakeBlockedResponse(makeQuery("blocked.example.com", qtype), ede15(BlockingModeNull, ttl), ""); len(resp.Ns) != 0 {
+			t.Errorf("%s: %d authority records, want none beside the answer", dns.TypeToString[qtype], len(resp.Ns))
+		}
 	}
 }
 
 func TestMakeBlockedResponse_NXDomainMode_A(t *testing.T) {
 	query := makeQuery("blocked.example.com", dns.TypeA)
-	resp := MakeBlockedResponse(query, BlockingModeNXDomain, "security.cloudflare-dns.com", DefaultBlockedTTL)
+	resp := MakeBlockedResponse(query, ede15(BlockingModeNXDomain, DefaultBlockedTTL), "security.cloudflare-dns.com")
 
 	if resp.Rcode != dns.RcodeNameError {
 		t.Errorf("nxdomain mode A: rcode=%s, want NXDOMAIN", dns.RcodeToString[resp.Rcode])
@@ -293,7 +297,7 @@ func TestMakeBlockedResponse_NXDomainMode_A(t *testing.T) {
 
 func TestMakeBlockedResponse_NXDomainMode_AAAA(t *testing.T) {
 	query := makeQuery("blocked.example.com", dns.TypeAAAA)
-	resp := MakeBlockedResponse(query, BlockingModeNXDomain, "", DefaultBlockedTTL)
+	resp := MakeBlockedResponse(query, ede15(BlockingModeNXDomain, DefaultBlockedTTL), "")
 
 	if resp.Rcode != dns.RcodeNameError {
 		t.Errorf("nxdomain mode AAAA: rcode=%s, want NXDOMAIN", dns.RcodeToString[resp.Rcode])
@@ -305,7 +309,7 @@ func TestMakeBlockedResponse_NXDomainMode_AAAA(t *testing.T) {
 
 func TestMakeBlockedResponse_NODATAMode_A(t *testing.T) {
 	query := makeQuery("blocked.example.com", dns.TypeA)
-	resp := MakeBlockedResponse(query, BlockingModeNODATA, "dns.quad9.net", DefaultBlockedTTL)
+	resp := MakeBlockedResponse(query, ede15(BlockingModeNODATA, DefaultBlockedTTL), "dns.quad9.net")
 
 	if resp.Rcode != dns.RcodeSuccess {
 		t.Errorf("nodata mode A: rcode=%s, want NOERROR", dns.RcodeToString[resp.Rcode])
@@ -320,7 +324,7 @@ func TestMakeBlockedResponse_NODATAMode_A(t *testing.T) {
 
 func TestMakeBlockedResponse_NODATAMode_AAAA(t *testing.T) {
 	query := makeQuery("blocked.example.com", dns.TypeAAAA)
-	resp := MakeBlockedResponse(query, BlockingModeNODATA, "", DefaultBlockedTTL)
+	resp := MakeBlockedResponse(query, ede15(BlockingModeNODATA, DefaultBlockedTTL), "")
 
 	if resp.Rcode != dns.RcodeSuccess {
 		t.Errorf("nodata mode AAAA: rcode=%s, want NOERROR", dns.RcodeToString[resp.Rcode])
@@ -332,7 +336,7 @@ func TestMakeBlockedResponse_NODATAMode_AAAA(t *testing.T) {
 
 func TestMakeBlockedResponse_RefusedMode_A(t *testing.T) {
 	query := makeQuery("blocked.example.com", dns.TypeA)
-	resp := MakeBlockedResponse(query, BlockingModeRefused, "dns.quad9.net", DefaultBlockedTTL)
+	resp := MakeBlockedResponse(query, ede15(BlockingModeRefused, DefaultBlockedTTL), "dns.quad9.net")
 
 	if resp.Rcode != dns.RcodeRefused {
 		t.Errorf("refused mode A: rcode=%s, want REFUSED", dns.RcodeToString[resp.Rcode])
@@ -347,7 +351,7 @@ func TestMakeBlockedResponse_RefusedMode_A(t *testing.T) {
 
 func TestMakeBlockedResponse_RefusedMode_AAAA(t *testing.T) {
 	query := makeQuery("blocked.example.com", dns.TypeAAAA)
-	resp := MakeBlockedResponse(query, BlockingModeRefused, "", DefaultBlockedTTL)
+	resp := MakeBlockedResponse(query, ede15(BlockingModeRefused, DefaultBlockedTTL), "")
 
 	if resp.Rcode != dns.RcodeRefused {
 		t.Errorf("refused mode AAAA: rcode=%s, want REFUSED", dns.RcodeToString[resp.Rcode])
@@ -359,7 +363,7 @@ func TestMakeBlockedResponse_RefusedMode_AAAA(t *testing.T) {
 
 func TestMakeBlockedResponse_EDE_WithBlockedBy(t *testing.T) {
 	query := makeQuery("blocked.example.com", dns.TypeA)
-	resp := MakeBlockedResponse(query, BlockingModeNull, "dns.quad9.net", DefaultBlockedTTL)
+	resp := MakeBlockedResponse(query, ede15(BlockingModeNull, DefaultBlockedTTL), "dns.quad9.net")
 
 	var ede *dns.EDE
 	for _, rr := range resp.Pseudo {
@@ -382,7 +386,7 @@ func TestMakeBlockedResponse_EDE_WithBlockedBy(t *testing.T) {
 
 func TestMakeBlockedResponse_EDE_WithoutBlockedBy(t *testing.T) {
 	query := makeQuery("blocked.example.com", dns.TypeA)
-	resp := MakeBlockedResponse(query, BlockingModeNull, "", DefaultBlockedTTL)
+	resp := MakeBlockedResponse(query, ede15(BlockingModeNull, DefaultBlockedTTL), "")
 
 	var ede *dns.EDE
 	for _, rr := range resp.Pseudo {
@@ -394,8 +398,84 @@ func TestMakeBlockedResponse_EDE_WithoutBlockedBy(t *testing.T) {
 	if ede == nil {
 		t.Fatal("expected EDE option in Pseudo section")
 	}
-	if ede.ExtraText != "Blocked" {
-		t.Errorf("EDE ExtraText=%q, want \"Blocked\"", ede.ExtraText)
+	if ede.ExtraText != "Blocked (unknown)" {
+		t.Errorf("EDE ExtraText=%q, want \"Blocked (unknown)\"", ede.ExtraText)
+	}
+}
+
+// ede15 is a block reply with EDE 15 and the default text, which
+// blocking.ede_code = 15 gives.
+func ede15(mode string, ttl uint32) BlockReply {
+	return BlockReply{Mode: mode, TTL: ttl, EDECode: dns.ExtendedErrorBlocked, EDEText: DefaultBlockEDEText}
+}
+
+// TestMakeBlockedResponse_NoEDEByDefault pins that a block reply carries no
+// EDE unless a code is set: blocking.ede_code defaults to 0.
+func TestMakeBlockedResponse_NoEDEByDefault(t *testing.T) {
+	for _, mode := range []string{BlockingModeNull, BlockingModeNXDomain, BlockingModeNODATA, BlockingModeRefused} {
+		resp := MakeBlockedResponse(makeQuery("blocked.example.com", dns.TypeA), BlockReply{Mode: mode, TTL: 60}, "dns.quad9.net")
+		for _, rr := range resp.Pseudo {
+			if _, ok := rr.(*dns.EDE); ok {
+				t.Errorf("mode %s: EDE sent with ede_code 0", mode)
+			}
+		}
+	}
+}
+
+// TestMakeBlockedResponse_CustomEDE pins that the configured code is sent,
+// with {source} in the text replaced and an empty text left empty.
+func TestMakeBlockedResponse_CustomEDE(t *testing.T) {
+	for _, tc := range []struct {
+		code         uint16
+		text, source string
+		wantText     string
+	}{
+		{dns.ExtendedErrorCensored, "Censored by {source}", "Quad9", "Censored by Quad9"},
+		{dns.ExtendedErrorFiltered, "{source}: {source}", "NextDNS", "NextDNS: NextDNS"},
+		{dns.ExtendedErrorBlocked, "Blocked", "Quad9", "Blocked"},
+		{dns.ExtendedErrorFiltered, "", "Quad9", ""},
+	} {
+		r := BlockReply{Mode: BlockingModeNXDomain, TTL: 60, EDECode: tc.code, EDEText: tc.text}
+		resp := MakeBlockedResponse(makeQuery("blocked.example.com", dns.TypeA), r, tc.source)
+		var got []*dns.EDE
+		for _, rr := range resp.Pseudo {
+			if e, ok := rr.(*dns.EDE); ok {
+				got = append(got, e)
+			}
+		}
+		if len(got) != 1 || got[0].InfoCode != tc.code || got[0].ExtraText != tc.wantText {
+			t.Errorf("code %d text %q: got %v, want one EDE %d %q", tc.code, tc.text, got, tc.code, tc.wantText)
+		}
+	}
+}
+
+// TestMakeBlockedResponse_CustomAddresses pins that null mode answers with
+// the configured addresses, and with 0.0.0.0 and :: when none are set.
+func TestMakeBlockedResponse_CustomAddresses(t *testing.T) {
+	custom := BlockReply{Mode: BlockingModeNull, TTL: 60, IPv4: netip.MustParseAddr("192.0.2.10"), IPv6: netip.MustParseAddr("2001:db8::10")}
+	for _, tc := range []struct {
+		r     BlockReply
+		qtype uint16
+		want  string
+	}{
+		{custom, dns.TypeA, "192.0.2.10"},
+		{custom, dns.TypeAAAA, "2001:db8::10"},
+		{BlockReply{Mode: BlockingModeNull, TTL: 60}, dns.TypeA, "0.0.0.0"},
+		{BlockReply{Mode: BlockingModeNull, TTL: 60}, dns.TypeAAAA, "::"},
+	} {
+		resp := MakeBlockedResponse(makeQuery("blocked.example.com", tc.qtype), tc.r, "")
+		var got string
+		if len(resp.Answer) == 1 {
+			switch rr := resp.Answer[0].(type) {
+			case *dns.A:
+				got = rr.A.Addr.String()
+			case *dns.AAAA:
+				got = rr.AAAA.Addr.String()
+			}
+		}
+		if got != tc.want {
+			t.Errorf("%s with %v: answer %q, want %q", dns.TypeToString[tc.qtype], tc.r.IPv4, got, tc.want)
+		}
 	}
 }
 
@@ -404,7 +484,7 @@ func TestMakeBlockedResponse_EDE_AllModes(t *testing.T) {
 	for _, mode := range modes {
 		t.Run(mode, func(t *testing.T) {
 			query := makeQuery("blocked.example.com", dns.TypeA)
-			resp := MakeBlockedResponse(query, mode, "test-upstream", DefaultBlockedTTL)
+			resp := MakeBlockedResponse(query, ede15(mode, DefaultBlockedTTL), "test-upstream")
 
 			if !hasEDEBlocked(resp) {
 				t.Errorf("mode %s: expected EDE Blocked (code 15)", mode)
@@ -415,7 +495,7 @@ func TestMakeBlockedResponse_EDE_AllModes(t *testing.T) {
 
 func TestMakeBlockedResponse_UDPSizeSet(t *testing.T) {
 	query := makeQuery("blocked.example.com", dns.TypeA)
-	resp := MakeBlockedResponse(query, BlockingModeNull, "", DefaultBlockedTTL)
+	resp := MakeBlockedResponse(query, ede15(BlockingModeNull, DefaultBlockedTTL), "")
 
 	if resp.UDPSize == 0 {
 		t.Error("UDPSize should be non-zero so OPT record is always emitted")
@@ -425,7 +505,7 @@ func TestMakeBlockedResponse_UDPSizeSet(t *testing.T) {
 func TestMakeBlockedResponse_IDEchoed(t *testing.T) {
 	query := makeQuery("blocked.example.com", dns.TypeA)
 	query.ID = 0xABCD
-	resp := MakeBlockedResponse(query, BlockingModeNull, "", DefaultBlockedTTL)
+	resp := MakeBlockedResponse(query, ede15(BlockingModeNull, DefaultBlockedTTL), "")
 
 	if resp.ID != query.ID {
 		t.Errorf("ID=%04x, want %04x", resp.ID, query.ID)
@@ -434,42 +514,17 @@ func TestMakeBlockedResponse_IDEchoed(t *testing.T) {
 
 func TestMakeBlockedResponse_RecursionAvailable(t *testing.T) {
 	query := makeQuery("blocked.example.com", dns.TypeA)
-	resp := MakeBlockedResponse(query, BlockingModeNull, "", DefaultBlockedTTL)
+	resp := MakeBlockedResponse(query, ede15(BlockingModeNull, DefaultBlockedTTL), "")
 
 	if !resp.RecursionAvailable {
 		t.Error("RA bit should be set in blocked response")
 	}
 }
 
-func TestMakeBlockedResponse_NullMode_CNAME_NODATA(t *testing.T) {
-	// CNAME queries should get NODATA in null mode (no synthesized records).
-	query := makeQuery("blocked.example.com", dns.TypeCNAME)
-	resp := MakeBlockedResponse(query, BlockingModeNull, "", DefaultBlockedTTL)
-
-	if resp.Rcode != dns.RcodeSuccess {
-		t.Errorf("null mode CNAME: rcode=%s, want NOERROR", dns.RcodeToString[resp.Rcode])
-	}
-	if len(resp.Answer) != 0 {
-		t.Errorf("null mode CNAME: expected NODATA, got %d answers", len(resp.Answer))
-	}
-}
-
-func TestMakeBlockedResponse_NullMode_SRV_NODATA(t *testing.T) {
-	query := makeQuery("_sip._tcp.blocked.example.com", dns.TypeSRV)
-	resp := MakeBlockedResponse(query, BlockingModeNull, "", DefaultBlockedTTL)
-
-	if resp.Rcode != dns.RcodeSuccess {
-		t.Errorf("null mode SRV: rcode=%s, want NOERROR", dns.RcodeToString[resp.Rcode])
-	}
-	if len(resp.Answer) != 0 {
-		t.Errorf("null mode SRV: expected NODATA, got %d answers", len(resp.Answer))
-	}
-}
-
 func TestMakeBlockedResponse_DefaultMode_FallsBackToNull(t *testing.T) {
 	// An empty string mode should default to null behavior.
 	query := makeQuery("blocked.example.com", dns.TypeA)
-	resp := MakeBlockedResponse(query, "", "", DefaultBlockedTTL)
+	resp := MakeBlockedResponse(query, ede15("", DefaultBlockedTTL), "")
 
 	if resp.Rcode != dns.RcodeSuccess {
 		t.Errorf("default mode A: rcode=%s, want NOERROR", dns.RcodeToString[resp.Rcode])
@@ -499,7 +554,7 @@ func TestMakeBlockedResponse_WireRoundTrip_AllModes(t *testing.T) {
 	for _, tc := range modes {
 		t.Run(tc.mode, func(t *testing.T) {
 			query := makeQuery("blocked.example.com", dns.TypeA)
-			resp := MakeBlockedResponse(query, tc.mode, "test-upstream", DefaultBlockedTTL)
+			resp := MakeBlockedResponse(query, ede15(tc.mode, DefaultBlockedTTL), "test-upstream")
 
 			if err := resp.Pack(); err != nil {
 				t.Fatalf("Pack: %v", err)
@@ -526,7 +581,7 @@ func TestMakeBlockedResponse_WireRoundTrip_AllModes(t *testing.T) {
 func TestMakeBlockedResponse_NullMode_CorrectName(t *testing.T) {
 	// Verify the synthesized answer record uses the correct query name.
 	query := makeQuery("specific.blocked.example.com", dns.TypeA)
-	resp := MakeBlockedResponse(query, BlockingModeNull, "", DefaultBlockedTTL)
+	resp := MakeBlockedResponse(query, ede15(BlockingModeNull, DefaultBlockedTTL), "")
 
 	if len(resp.Answer) != 1 {
 		t.Fatalf("expected 1 answer, got %d", len(resp.Answer))
@@ -539,7 +594,7 @@ func TestMakeBlockedResponse_NullMode_CorrectName(t *testing.T) {
 
 func TestMakeBlockedResponse_NullMode_TTL(t *testing.T) {
 	query := makeQuery("blocked.example.com", dns.TypeA)
-	resp := MakeBlockedResponse(query, BlockingModeNull, "", DefaultBlockedTTL)
+	resp := MakeBlockedResponse(query, ede15(BlockingModeNull, DefaultBlockedTTL), "")
 
 	if len(resp.Answer) != 1 {
 		t.Fatalf("expected 1 answer, got %d", len(resp.Answer))
@@ -835,7 +890,7 @@ func TestMakeBlockedResponse_PreservesQueryID(t *testing.T) {
 	query := makeQuery("blocked.example.com", dns.TypeA)
 	query.ID = 12345
 
-	resp := MakeBlockedResponse(query, BlockingModeNull, "test-upstream", DefaultBlockedTTL)
+	resp := MakeBlockedResponse(query, ede15(BlockingModeNull, DefaultBlockedTTL), "test-upstream")
 	if resp.ID != 12345 {
 		t.Errorf("expected ID=12345, got %d", resp.ID)
 	}
@@ -845,7 +900,7 @@ func TestMakeBlockedResponse_PreservesQueryID(t *testing.T) {
 // an EDE pseudo-record (RFC 8914).
 func TestMakeBlockedResponse_HasEDERecord(t *testing.T) {
 	query := makeQuery("blocked.example.com", dns.TypeA)
-	resp := MakeBlockedResponse(query, BlockingModeNull, "", DefaultBlockedTTL)
+	resp := MakeBlockedResponse(query, ede15(BlockingModeNull, DefaultBlockedTTL), "")
 
 	hasEDE := false
 	for _, rr := range resp.Pseudo {
@@ -863,7 +918,7 @@ func TestMakeBlockedResponse_HasEDERecord(t *testing.T) {
 // defaults to null-route (RcodeSuccess with 0.0.0.0 answer).
 func TestMakeBlockedResponse_InvalidMode(t *testing.T) {
 	query := makeQuery("blocked.example.com", dns.TypeA)
-	resp := MakeBlockedResponse(query, "invalid_mode", "", DefaultBlockedTTL)
+	resp := MakeBlockedResponse(query, ede15("invalid_mode", DefaultBlockedTTL), "")
 
 	if resp.Rcode != dns.RcodeSuccess {
 		t.Errorf("unknown mode should default to null-route (NOERROR), got %s",
@@ -877,7 +932,7 @@ func TestMakeBlockedResponse_InvalidMode(t *testing.T) {
 // responses include a synthesized SOA in the Authority section per RFC 2308.
 func TestMakeBlockedResponse_NXDOMAIN_HasSOA(t *testing.T) {
 	query := makeQuery("blocked.example.com", dns.TypeA)
-	resp := MakeBlockedResponse(query, BlockingModeNXDomain, "upstream", DefaultBlockedTTL)
+	resp := MakeBlockedResponse(query, ede15(BlockingModeNXDomain, DefaultBlockedTTL), "upstream")
 
 	if resp.Rcode != dns.RcodeNameError {
 		t.Errorf("NXDOMAIN mode: rcode=%s, want NXDOMAIN", dns.RcodeToString[resp.Rcode])
@@ -907,7 +962,7 @@ func TestMakeBlockedResponse_NXDOMAIN_HasSOA(t *testing.T) {
 // responses include a synthesized SOA in the Authority section per RFC 2308.
 func TestMakeBlockedResponse_NODATA_HasSOA(t *testing.T) {
 	query := makeQuery("blocked.example.com", dns.TypeA)
-	resp := MakeBlockedResponse(query, BlockingModeNODATA, "upstream", DefaultBlockedTTL)
+	resp := MakeBlockedResponse(query, ede15(BlockingModeNODATA, DefaultBlockedTTL), "upstream")
 
 	if resp.Rcode != dns.RcodeSuccess {
 		t.Errorf("NODATA mode: rcode=%s, want NOERROR", dns.RcodeToString[resp.Rcode])
@@ -927,7 +982,7 @@ func TestMakeBlockedResponse_NODATA_HasSOA(t *testing.T) {
 // responses do NOT include a spurious SOA (they have a synthesized answer).
 func TestMakeBlockedResponse_Null_NoSOA(t *testing.T) {
 	query := makeQuery("blocked.example.com", dns.TypeA)
-	resp := MakeBlockedResponse(query, BlockingModeNull, "upstream", DefaultBlockedTTL)
+	resp := MakeBlockedResponse(query, ede15(BlockingModeNull, DefaultBlockedTTL), "upstream")
 
 	if len(resp.Ns) != 0 {
 		t.Error("null-mode blocked response should not include Authority section SOA")
@@ -938,7 +993,7 @@ func TestMakeBlockedResponse_Null_NoSOA(t *testing.T) {
 // responses do NOT include a spurious SOA.
 func TestMakeBlockedResponse_Refused_NoSOA(t *testing.T) {
 	query := makeQuery("blocked.example.com", dns.TypeA)
-	resp := MakeBlockedResponse(query, BlockingModeRefused, "upstream", DefaultBlockedTTL)
+	resp := MakeBlockedResponse(query, ede15(BlockingModeRefused, DefaultBlockedTTL), "upstream")
 
 	if len(resp.Ns) != 0 {
 		t.Error("refused-mode blocked response should not include Authority section SOA")
@@ -949,7 +1004,7 @@ func TestMakeBlockedResponse_Refused_NoSOA(t *testing.T) {
 // query has no question section, no SOA is added (safe fallback).
 func TestMakeBlockedResponse_NXDOMAIN_NoQuestion_NoSOA(t *testing.T) {
 	query := new(dns.Msg)
-	resp := MakeBlockedResponse(query, BlockingModeNXDomain, "upstream", DefaultBlockedTTL)
+	resp := MakeBlockedResponse(query, ede15(BlockingModeNXDomain, DefaultBlockedTTL), "upstream")
 
 	if resp.Rcode != dns.RcodeNameError {
 		t.Errorf("rcode=%s, want NXDOMAIN", dns.RcodeToString[resp.Rcode])
@@ -966,7 +1021,7 @@ func TestMakeBlockedResponse_NXDOMAIN_NoQuestion_NoSOA(t *testing.T) {
 // that rely on the MINIMUM field for negative caching TTL.
 func TestMakeBlockedResponse_NXDOMAIN_SOA_WireRoundTrip(t *testing.T) {
 	query := makeQuery("blocked.example.com", dns.TypeA)
-	resp := MakeBlockedResponse(query, BlockingModeNXDomain, "", DefaultBlockedTTL)
+	resp := MakeBlockedResponse(query, ede15(BlockingModeNXDomain, DefaultBlockedTTL), "")
 
 	if err := resp.Pack(); err != nil {
 		t.Fatalf("Pack: %v", err)
@@ -996,7 +1051,7 @@ func TestMakeBlockedResponse_NXDOMAIN_SOA_WireRoundTrip(t *testing.T) {
 // a NODATA (NOERROR empty) blocked response also survives Pack/Unpack.
 func TestMakeBlockedResponse_NODATA_SOA_WireRoundTrip(t *testing.T) {
 	query := makeQuery("blocked.example.com", dns.TypeA)
-	resp := MakeBlockedResponse(query, BlockingModeNODATA, "", DefaultBlockedTTL)
+	resp := MakeBlockedResponse(query, ede15(BlockingModeNODATA, DefaultBlockedTTL), "")
 
 	if err := resp.Pack(); err != nil {
 		t.Fatalf("Pack: %v", err)
@@ -1023,7 +1078,7 @@ func TestMakeBlockedResponse_NODATA_SOA_WireRoundTrip(t *testing.T) {
 // RFC 2308-compliant downstream caches negative-cache for the correct TTL.
 func TestMakeBlockedResponse_NXDOMAIN_SOA_MinimumTTL(t *testing.T) {
 	query := makeQuery("blocked.example.com", dns.TypeA)
-	resp := MakeBlockedResponse(query, BlockingModeNXDomain, "", DefaultBlockedTTL)
+	resp := MakeBlockedResponse(query, ede15(BlockingModeNXDomain, DefaultBlockedTTL), "")
 
 	if len(resp.Ns) == 0 {
 		t.Fatal("expected SOA in Authority section")
@@ -1044,7 +1099,7 @@ func TestMakeBlockedResponse_NXDOMAIN_SOA_MinimumTTL(t *testing.T) {
 // synthesized SOA owner name matches the queried domain name.
 func TestMakeBlockedResponse_NXDOMAIN_SOA_OwnerMatchesQuery(t *testing.T) {
 	query := makeQuery("evil.example.com", dns.TypeA)
-	resp := MakeBlockedResponse(query, BlockingModeNXDomain, "", DefaultBlockedTTL)
+	resp := MakeBlockedResponse(query, ede15(BlockingModeNXDomain, DefaultBlockedTTL), "")
 
 	if len(resp.Ns) == 0 {
 		t.Fatal("expected SOA in Authority section")
@@ -1062,7 +1117,7 @@ func TestMakeBlockedResponse_NXDOMAIN_SOA_OwnerMatchesQuery(t *testing.T) {
 // synthesized SOA uses the expected synthetic MNAME and MBOX values.
 func TestMakeBlockedResponse_NXDOMAIN_SOA_SyntheticNS(t *testing.T) {
 	query := makeQuery("blocked.example.com", dns.TypeA)
-	resp := MakeBlockedResponse(query, BlockingModeNXDomain, "", DefaultBlockedTTL)
+	resp := MakeBlockedResponse(query, ede15(BlockingModeNXDomain, DefaultBlockedTTL), "")
 
 	if len(resp.Ns) == 0 {
 		t.Fatal("expected SOA in Authority section")

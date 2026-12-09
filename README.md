@@ -41,7 +41,7 @@ The app communicates only with the IPs and domains you configure. If bootstrap s
    - If **any** upstream signals **blocked**
      ([block signals](docs/configuration.md#block-signals-block_signals)),
      cache the block and return
-     a blocked response with EDE Blocked (RFC 8914 code 15) to the client.
+     a blocked response to the client.
      Default mode: NOERROR + 0.0.0.0/:: (configurable: null, nxdomain,
      nodata, refused)
    - If **not blocked** and **all** upstreams responded, cache and return

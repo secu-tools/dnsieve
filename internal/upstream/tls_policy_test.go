@@ -97,12 +97,12 @@ func TestUpstreamTLSPolicy_ProfilesAgainstServers(t *testing.T) {
 		ok      bool
 		want    string // fragment of the negotiated summary
 	}{
-		{"default client, default server", defaultServer, "", true, "TLS 1.3, X25519MLKEM768"},
+		{"default client, default server", defaultServer, "", true, "v1.3, X25519MLKEM768"},
 		{"pqc, default server", defaultServer, "pqc", true, "X25519MLKEM768"},
 		{"pqc, classical-only server", classicalServer, "pqc", false, ""},
-		{"modern, classical-only server", classicalServer, "modern", true, "TLS 1.3, X25519"},
+		{"modern, classical-only server", classicalServer, "modern", true, "v1.3, X25519"},
 		{"modern, TLS 1.2-only server", tls12Server, "modern", false, ""},
-		{"legacy, TLS 1.2-only server", tls12Server, "legacy", true, "TLS 1.2"},
+		{"legacy, TLS 1.2-only server", tls12Server, "legacy", true, "v1.2"},
 	}
 	for _, proto := range []string{"dot", "doh"} {
 		for _, tt := range tests {
@@ -235,8 +235,53 @@ func TestUpstreamTLSPolicy_DebugLog(t *testing.T) {
 	if _, err := c.Query(context.Background(), dnsutil.SetQuestion(new(dns.Msg), "example.com.", dns.TypeA)); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(buf.String(), "Upstream "+addr+" TLS: TLS 1.3, X25519MLKEM768") {
+	if !strings.Contains(buf.String(), "Upstream "+addr+" TLS: v1.3, X25519MLKEM768") {
 		t.Errorf("log %q lacks the handshake line", buf.String())
+	}
+}
+
+// TestUpstreamTLSPolicy_WeakWarning pins that a handshake the "all" profile
+// lets fall back to weak options is logged as a warning, without debug
+// logging, and that a strong one is not.
+func TestUpstreamTLSPolicy_WeakWarning(t *testing.T) {
+	const weakSuite = tls.TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA
+	for _, tc := range []struct {
+		name       string
+		server     func(*tls.Config)
+		want, tail string // the warning starts with want and ends with tail
+	}{
+		{"TLS 1.0", func(c *tls.Config) {
+			c.MinVersion, c.MaxVersion = tls.VersionTLS10, tls.VersionTLS10
+		}, "uses weak TLS: v1.0, ", "_CBC_SHA\n"},
+		{"CBC suite", func(c *tls.Config) {
+			c.MaxVersion = tls.VersionTLS12
+			c.CipherSuites = []uint16{weakSuite}
+		}, "uses weak TLS: v1.2, ", "_CBC_SHA (no FS or AEAD)\n"},
+		{"TLS 1.3", defaultServer, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf testutil.SyncBuffer
+			logger := logging.NewWriterLogger(&buf, logging.Config{StdoutMode: "info", Synchronous: true}, "test")
+			addr := startPolicyDoTServer(t, tc.server)
+			c, err := NewDoTClient(addr, TLSOptions{SkipVerify: true, Policy: policy(t, tlspolicy.Settings{Profile: "all"})}, "auto", resolveDisabled, 0, logger)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			if _, err := c.Query(context.Background(), dnsutil.SetQuestion(new(dns.Msg), "example.com.", dns.TypeA)); err != nil {
+				t.Fatal(err)
+			}
+			got := buf.String()
+			if tc.want == "" {
+				if strings.Contains(got, "weak TLS") {
+					t.Errorf("strong handshake logged as weak: %q", got)
+				}
+				return
+			}
+			if !strings.Contains(got, "WARN") || !strings.Contains(got, "Upstream "+addr+" "+tc.want) || !strings.Contains(got, tc.tail) {
+				t.Errorf("log %q lacks the warning %q ... %q", got, tc.want, tc.tail)
+			}
+		})
 	}
 }
 

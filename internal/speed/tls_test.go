@@ -70,7 +70,7 @@ func TestRunTargets_UsesUpstreamTLSPolicy(t *testing.T) {
 
 	cfg.UpstreamSettings.TLS.Profile = "legacy"
 	r = runTargets(cfg, targets)[0]
-	if r.SuccessCount != 1 || !strings.HasPrefix(r.TLS, "TLS 1.2, ") {
+	if r.SuccessCount != 1 || !strings.HasPrefix(r.TLS, "v1.2, ") {
 		t.Errorf("legacy: success=%d TLS=%q errors=%v", r.SuccessCount, r.TLS, r.Errors)
 	}
 
@@ -99,9 +99,9 @@ func TestCreateClient_InvalidTLSPolicy(t *testing.T) {
 }
 
 func TestPrintServerResult_TLSLine(t *testing.T) {
-	r := ServerResult{Address: "dns.example:853", Protocol: "dot", TLS: "TLS 1.3, X25519MLKEM768, TLS_AES_128_GCM_SHA256"}
+	r := ServerResult{Address: "dns.example:853", Protocol: "dot", TLS: "v1.3, X25519MLKEM768, TLS_AES_128_GCM_SHA256"}
 	got := captureFile(t, func(f *os.File) { printServerResult(f, &r) })
-	if !strings.Contains(got, "  TLS:       TLS 1.3, X25519MLKEM768, TLS_AES_128_GCM_SHA256\n") {
+	if !strings.Contains(got, "  TLS:       v1.3, X25519MLKEM768, TLS_AES_128_GCM_SHA256\n") {
 		t.Errorf("output lacks the TLS line:\n%s", got)
 	}
 	r.TLS = ""

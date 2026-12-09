@@ -288,8 +288,8 @@ In text mode, the banner is printed to stderr before any log output.
 
 ### Blocked domain (upstream block)
 
-EDE code 15 (Blocked, RFC 8914) is included in both the upstream result and
-the response sent to the client.
+The upstream result shows the EDE the upstream sent. The response shows
+DNSieve's own EDE, sent only with `blocking.ede_code` set (15 here).
 
 ```json
 {
@@ -342,6 +342,8 @@ the response sent to the client.
 ```
 
 ### Blocked domain (local blacklist)
+
+With `blocking.ede_code = 15`, so the response shows an EDE:
 
 ```json
 {

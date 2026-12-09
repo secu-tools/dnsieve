@@ -28,6 +28,8 @@ func newSignalTestHandler(t *testing.T, logger *logging.Logger, responses []*dns
 	cfg := config.DefaultConfig()
 	cfg.Cache.Enabled = true
 	cfg.Cache.MaxEntries = 100
+	// EDE 15 on blocked replies, so tests can tell a block from an answer.
+	cfg.Blocking.EDECode = 15
 	c := cache.New(100, 3600, 5, 0)
 
 	opts := make([]upstream.UpstreamOptions, len(responses))
@@ -212,13 +214,80 @@ func TestHandleQuery_BlockEDEUsesUpstreamName(t *testing.T) {
 		{"abc123.dns.nextdns.io:853", "", "Blocked (abc123.dns.nextdns.io:853)"},
 		{"https://dns.nextdns.io/abc123", "", "Blocked (https://dns.nextdns.io/abc123)"},
 	}
+	cfg := config.DefaultConfig()
+	cfg.Blocking.EDECode = 15
 	for _, tt := range tests {
 		resolver := upstream.NewResolverFromClientsWithOptions([]upstream.Client{
 			&mockUpstreamClient{name: tt.client, response: refusedResp(q)},
 		}, []upstream.UpstreamOptions{{Name: tt.name}}, nil, 2*time.Second, 50*time.Millisecond, logger)
-		h := NewHandler(resolver, nil, nil, cache.New(100, 3600, 5, 0), logger, config.DefaultConfig())
+		h := NewHandler(resolver, nil, nil, cache.New(100, 3600, 5, 0), logger, cfg)
 		if got := blockEDEText(h.HandleQuery(context.Background(), q)); got != tt.want {
 			t.Errorf("client %q name %q: EDE text=%q, want %q", tt.client, tt.name, got, tt.want)
+		}
+	}
+}
+
+// blockedReply resolves q through a handler built from cfg whose upstream
+// blocks it, as a client receives the reply.
+func blockedReply(t *testing.T, cfg *config.Config, q *dns.Msg) *dns.Msg {
+	t.Helper()
+	h, _ := buildTestHandler(cfg, nil, nil, []upstream.Client{&mockUpstreamClient{name: "Quad9", response: refusedResp(q)}}, nil)
+	resp := h.HandleQuery(context.Background(), q)
+	if resp == nil {
+		t.Fatal("no response")
+	}
+	return resp
+}
+
+// TestHandleQuery_BlockedReplyHasNoEDEByDefault pins that the default config
+// sends no EDE with a blocked reply (blocking.ede_code = 0).
+func TestHandleQuery_BlockedReplyHasNoEDEByDefault(t *testing.T) {
+	q := makeQuery("ads.example.com", dns.TypeA)
+	q.UDPSize = 1232 // an EDNS client, which could receive one
+	resp := blockedReply(t, config.DefaultConfig(), q)
+	for _, rr := range resp.Pseudo {
+		if _, ok := rr.(*dns.EDE); ok {
+			t.Errorf("blocked reply carries EDE %v with the default config", rr)
+		}
+	}
+	if len(resp.Answer) != 1 || resp.Answer[0].(*dns.A).A.Addr.String() != "0.0.0.0" {
+		t.Errorf("answer %v, want 0.0.0.0", resp.Answer)
+	}
+}
+
+// TestHandleQuery_BlockReplySettings pins that the [blocking] answer
+// addresses and EDE reach the client.
+func TestHandleQuery_BlockReplySettings(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Blocking.IPv4 = "192.0.2.10"
+	cfg.Blocking.IPv6 = "2001:db8::10"
+	cfg.Blocking.EDECode = 16
+	cfg.Blocking.EDEText = "Censored by {source}"
+
+	for qtype, want := range map[uint16]string{dns.TypeA: "192.0.2.10", dns.TypeAAAA: "2001:db8::10"} {
+		q := makeQuery("ads.example.com", qtype)
+		q.UDPSize = 1232
+		resp := blockedReply(t, cfg, q)
+		var got string
+		if len(resp.Answer) == 1 {
+			switch rr := resp.Answer[0].(type) {
+			case *dns.A:
+				got = rr.A.Addr.String()
+			case *dns.AAAA:
+				got = rr.AAAA.Addr.String()
+			}
+		}
+		if got != want {
+			t.Errorf("%s: answer %q, want %q", dns.TypeToString[qtype], got, want)
+		}
+		var ede *dns.EDE
+		for _, rr := range resp.Pseudo {
+			if e, ok := rr.(*dns.EDE); ok {
+				ede = e
+			}
+		}
+		if ede == nil || ede.InfoCode != dns.ExtendedErrorCensored || ede.ExtraText != "Censored by Quad9" {
+			t.Errorf("%s: EDE %v, want 16 \"Censored by Quad9\"", dns.TypeToString[qtype], ede)
 		}
 	}
 }

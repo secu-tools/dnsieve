@@ -153,6 +153,9 @@ func waitForPort(t *testing.T, network, addr string) {
 // SERVFAIL responses when IPv6 connectivity is absent.
 func plainConfig(port int) *config.Config {
 	cfg := config.DefaultConfig()
+	// The test upstream answers 0.0.0.0 itself; EDE 15 marks DNSieve's own
+	// block reply, which isBlockedResponse looks for.
+	cfg.Blocking.EDECode = 15
 	cfg.Downstream.Plain.Enabled = true
 	cfg.Downstream.Plain.ListenAddresses = []string{"127.0.0.1"}
 	cfg.Downstream.Plain.Port = port
@@ -805,8 +808,8 @@ func isBlockedIPv6(resp *dns.Msg) bool {
 	return isBlockedResponse(resp)
 }
 
-// isBlockedResponse checks for any blocking mode by looking for EDE Blocked.
-// All blocking modes (null, nxdomain, nodata, refused) include EDE code 15.
+// isBlockedResponse checks for any blocking mode by looking for EDE Blocked,
+// which plainConfig and dotOnlyConfig turn on (blocking.ede_code = 15).
 func isBlockedResponse(resp *dns.Msg) bool {
 	if resp == nil {
 		return false
@@ -849,6 +852,7 @@ func parsePrefix(subnet string) (prefixInfo, error) {
 // IPv4-only CI runners.
 func dotOnlyConfig(port int, cert *testutil.Cert) *config.Config {
 	cfg := config.DefaultConfig()
+	cfg.Blocking.EDECode = 15 // see plainConfig
 	cfg.Downstream.Plain.Enabled = false
 	cfg.Downstream.DoH.Enabled = false
 	cfg.Downstream.DoT.Enabled = true

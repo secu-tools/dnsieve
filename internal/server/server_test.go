@@ -2125,6 +2125,7 @@ func TestHandleQuery_LocalBlacklistBlocks(t *testing.T) {
 
 	cfg := config.DefaultConfig()
 	cfg.Cache.Enabled = false
+	cfg.Blocking.EDECode = 15
 
 	bl := testDomainList(t, []string{"||evil.blacklisted.example.com^"})
 
@@ -2667,6 +2668,7 @@ func TestHandleQuery_BlacklistNoCacheLookupNoWrite(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.Cache.Enabled = true
 	cfg.Cache.MaxEntries = 100
+	cfg.Blocking.EDECode = 15
 
 	c := cache.New(100, 3600, 5, 0)
 

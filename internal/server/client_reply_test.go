@@ -296,7 +296,7 @@ func TestClientReply_BlockedEntrySharedAcrossDO(t *testing.T) {
 	}
 	for _, doFirst := range []bool{false, true} {
 		up := &recordingUpstream{answer: refused}
-		h := newRecordingHandler(t, nil, up)
+		h := newRecordingHandler(t, func(c *config.Config) { c.Blocking.EDECode = 15 }, up)
 		order := []bool{false, true, false}
 		if doFirst {
 			order = []bool{true, false, true}

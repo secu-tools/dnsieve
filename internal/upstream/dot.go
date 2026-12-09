@@ -172,7 +172,7 @@ func shortNetError(err error) error {
 }
 
 // NegotiatedTLS summarises the most recent TLS handshake, e.g.
-// "TLS 1.3, X25519MLKEM768, TLS_AES_128_GCM_SHA256"; "" before the first.
+// "v1.3, X25519MLKEM768, TLS_AES_128_GCM_SHA256"; "" before the first.
 func (c *DoTClient) NegotiatedTLS() string { return c.tls.negotiated() }
 
 // String returns the configured address for this DoT client (hostname:port as

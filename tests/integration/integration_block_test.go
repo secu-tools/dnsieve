@@ -21,15 +21,14 @@ var (
 	hasEDEBlocked = testutil.HasEDEBlocked
 )
 
-// isBlockedResponse reports whether a DNS response represents a blocked domain.
-// In default "null" mode: NOERROR with 0.0.0.0 (A) or :: (AAAA) and EDE Blocked.
-// In other modes: checks for EDE Blocked regardless of rcode.
 // blockedTestDomain is Cloudflare's malware test name, which the default
 // upstreams block (security.cloudflare-dns.com answers 0.0.0.0 and :: with
 // EDE 16). A test fails when it is not blocked, so a passing run means
 // blocking was exercised.
 const blockedTestDomain = "malware.testcategory.com"
 
+// isBlockedResponse reports whether a DNS response represents a blocked
+// domain. startBlockTestServer turns EDE 15 on, so every mode carries it.
 func isBlockedResponse(resp *dns.Msg) bool {
 	return hasEDEBlocked(resp)
 }

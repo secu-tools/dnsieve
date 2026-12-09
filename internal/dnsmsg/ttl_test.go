@@ -153,19 +153,19 @@ func TestLowestTTL(t *testing.T) {
 
 func TestMakeBlockedResponse_CustomTTL(t *testing.T) {
 	for _, qtype := range []uint16{dns.TypeA, dns.TypeAAAA} {
-		resp := MakeBlockedResponse(makeQuery("ads.example.com", qtype), BlockingModeNull, "", 300)
+		resp := MakeBlockedResponse(makeQuery("ads.example.com", qtype), BlockReply{Mode: BlockingModeNull, TTL: 300}, "")
 		if len(resp.Answer) != 1 || resp.Answer[0].Header().TTL != 300 {
 			t.Errorf("%s: answer = %v, want one record with TTL 300", dns.TypeToString[qtype], resp.Answer)
 		}
 	}
 	for _, mode := range []string{BlockingModeNXDomain, BlockingModeNODATA} {
-		resp := MakeBlockedResponse(makeQuery("ads.example.com", dns.TypeA), mode, "", 300)
+		resp := MakeBlockedResponse(makeQuery("ads.example.com", dns.TypeA), BlockReply{Mode: mode, TTL: 300}, "")
 		soa, ok := resp.Ns[0].(*dns.SOA)
 		if !ok || soa.Hdr.TTL != 300 || soa.Minttl != 300 {
 			t.Errorf("%s: SOA = %v, want TTL and MINIMUM 300", mode, resp.Ns)
 		}
 	}
-	if resp := MakeBlockedResponse(makeQuery("ads.example.com", dns.TypeA), BlockingModeNull, "", 0); resp.Answer[0].Header().TTL != 0 {
+	if resp := MakeBlockedResponse(makeQuery("ads.example.com", dns.TypeA), BlockReply{Mode: BlockingModeNull, TTL: 0}, ""); resp.Answer[0].Header().TTL != 0 {
 		t.Errorf("TTL 0 became %d", resp.Answer[0].Header().TTL)
 	}
 }

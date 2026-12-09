@@ -74,7 +74,12 @@ func (s *tlsState) verify(cs tls.ConnectionState) error {
 		}
 	}
 	s.last.Store(packHandshake(cs))
-	if s.logger != nil && s.logger.DebugEnabled() {
+	if s.logger == nil {
+		return nil
+	}
+	if weak := tlspolicy.Weak(cs); weak != "" {
+		s.logger.Warnf("Upstream %s uses weak TLS: %s", s.name, weak)
+	} else if s.logger.DebugEnabled() {
 		s.logger.Debugf("Upstream %s TLS: %s", s.name, tlspolicy.Describe(cs))
 	}
 	return nil

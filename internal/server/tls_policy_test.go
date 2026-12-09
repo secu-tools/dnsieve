@@ -208,11 +208,50 @@ func TestListenerTLSPolicy_DebugLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(2 * time.Second)
-	for !strings.Contains(buf.String(), "DoT client TLS: TLS 1.3, X25519MLKEM768") {
+	for !strings.Contains(buf.String(), "DoT client TLS: v1.3, X25519MLKEM768") {
 		if time.Now().After(deadline) {
 			t.Fatalf("log lacks the handshake line: %q", buf.String())
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestListenerTLSPolicy_WeakWarning pins that a client handshake on weak
+// options, which only the "all" profile accepts, is logged as a warning on
+// both listeners, and that a strong one is not.
+func TestListenerTLSPolicy_WeakWarning(t *testing.T) {
+	cd := testutil.SelfSignedCert(t) // ECDSA
+	weakClient := func(c *tls.Config) {
+		c.MaxVersion = tls.VersionTLS12
+		c.CipherSuites = []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA}
+	}
+	for proto, label := range map[string]string{"dot": "DoT", "doh": "DoH"} {
+		t.Run(proto, func(t *testing.T) {
+			var buf testutil.SyncBuffer
+			logger := logging.NewWriterLogger(&buf, logging.Config{StdoutMode: "info", Synchronous: true}, "test")
+			addr := startPolicyListener(t, proto, tlsListenerCfg(cd, tlspolicy.Settings{Profile: "all"}, nil, nil), logger)
+
+			if _, err := clientHandshake(cd, addr, defaultClient); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := clientHandshake(cd, addr, weakClient); err != nil {
+				t.Fatal(err)
+			}
+			want := label + " client uses weak TLS: v1.2, "
+			deadline := time.Now().Add(2 * time.Second)
+			for !strings.Contains(buf.String(), want) {
+				if time.Now().After(deadline) {
+					t.Fatalf("log lacks %q: %q", want, buf.String())
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if !strings.Contains(buf.String(), "_CBC_SHA (no FS or AEAD)\n") {
+				t.Errorf("warning lacks the (no FS or AEAD) note: %q", buf.String())
+			}
+			if n := strings.Count(buf.String(), "weak TLS"); n != 1 {
+				t.Errorf("%d weak TLS warnings, want 1 (the TLS 1.3 handshake is not weak): %q", n, buf.String())
+			}
+		})
 	}
 }
 

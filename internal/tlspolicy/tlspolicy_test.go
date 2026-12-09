@@ -339,15 +339,37 @@ func TestCheckCertificate(t *testing.T) {
 
 func TestDescribe(t *testing.T) {
 	got := Describe(tls.ConnectionState{Version: tls.VersionTLS13, CurveID: tls.X25519MLKEM768, CipherSuite: tls.TLS_AES_128_GCM_SHA256})
-	if got != "TLS 1.3, X25519MLKEM768, TLS_AES_128_GCM_SHA256" {
+	if got != "v1.3, X25519MLKEM768, TLS_AES_128_GCM_SHA256" {
 		t.Errorf("Describe=%q", got)
 	}
 	got = Describe(tls.ConnectionState{Version: tls.VersionTLS12, CipherSuite: tls.TLS_RSA_WITH_AES_128_GCM_SHA256})
-	if got != "TLS 1.2, TLS_RSA_WITH_AES_128_GCM_SHA256" {
+	if got != "v1.2, TLS_RSA_WITH_AES_128_GCM_SHA256" {
 		t.Errorf("Describe=%q", got)
 	}
 	if GroupName(tls.CurveP256) != "P-256" {
 		t.Errorf("GroupName(P256)=%q", GroupName(tls.CurveP256))
+	}
+}
+
+// Weak flags what only the "all" profile allows: a version below TLS 1.2, or
+// a TLS 1.2 suite outside the legacy profile's list. TLS 1.3 never is.
+func TestWeak(t *testing.T) {
+	for _, tc := range []struct {
+		version, suite uint16
+		want           string
+	}{
+		{tls.VersionTLS13, tls.TLS_AES_128_GCM_SHA256, ""},
+		{tls.VersionTLS12, tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, ""},
+		{tls.VersionTLS12, tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256, ""},
+		{tls.VersionTLS12, tls.TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA, "v1.2, TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA (no FS or AEAD)"},
+		{tls.VersionTLS12, tls.TLS_RSA_WITH_AES_128_GCM_SHA256, "v1.2, TLS_RSA_WITH_AES_128_GCM_SHA256 (no FS or AEAD)"},
+		{tls.VersionTLS11, tls.TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA, "v1.1, TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA"},
+		{tls.VersionTLS10, tls.TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA, "v1.0, TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA"},
+	} {
+		cs := tls.ConnectionState{Version: tc.version, CipherSuite: tc.suite}
+		if got := Weak(cs); got != tc.want {
+			t.Errorf("Weak(%s)=%q, want %q", Describe(cs), got, tc.want)
+		}
 	}
 }
 

@@ -36,8 +36,9 @@ type UpstreamServer struct {
 	// rcode as an upstream failure.
 	BlockSignals []string `toml:"block_signals,omitempty"`
 	// Name identifies the upstream in the EDE text of blocked replies sent
-	// to clients, e.g. "Blocked (NextDNS)". Empty uses Address, which for
-	// some providers carries an account ID (a DoH path or a DoT hostname).
+	// to clients (blocking.ede_code), e.g. "Blocked (NextDNS)". Empty uses
+	// Address, which for some providers carries an account ID (a DoH path
+	// or a DoT hostname).
 	Name string `toml:"name,omitempty"`
 	// TLS overrides upstream_settings.tls for this upstream, key by key.
 	TLS *ClientTLS `toml:"tls,omitempty"`
@@ -325,6 +326,30 @@ type BlockingConfig struct {
 	// See the dnsmsg package BlockingMode* constants and
 	// docs/configuration.md for the semantics of each mode.
 	Mode string `toml:"mode"`
+	// IPv4 and IPv6 are null mode's A and AAAA answers, e.g. a block page.
+	IPv4 string `toml:"ipv4"`
+	IPv6 string `toml:"ipv6"`
+	// EDECode is the RFC 8914 Extended DNS Error code sent with each blocked
+	// reply: 15 Blocked, 16 Censored, 17 Filtered, or 0 (default) for none.
+	EDECode int `toml:"ede_code"`
+	// EDEText is the EDE extra text; {source} names what made the block.
+	// Empty sends the code without text.
+	EDEText string `toml:"ede_text"`
+}
+
+// Reply returns the block reply b describes, for records with ttl. The
+// addresses are validated; one that does not parse gives the default.
+func (b BlockingConfig) Reply(ttl uint32) dnsmsg.BlockReply {
+	v4, _ := netip.ParseAddr(b.IPv4)
+	v6, _ := netip.ParseAddr(b.IPv6)
+	return dnsmsg.BlockReply{
+		Mode:    b.Mode,
+		IPv4:    v4,
+		IPv6:    v6,
+		EDECode: uint16(b.EDECode), //nolint:gosec // validated: 0, 15, 16 or 17
+		EDEText: b.EDEText,
+		TTL:     ttl,
+	}
 }
 
 // DDRConfig controls Discovery of Designated Resolvers (RFC 9461/9462).
@@ -409,7 +434,10 @@ func DefaultConfig() *Config {
 			RenewPercent:     10,
 		},
 		Blocking: BlockingConfig{
-			Mode: dnsmsg.BlockingModeNull,
+			Mode:    dnsmsg.BlockingModeNull,
+			IPv4:    defaultBlockIPv4,
+			IPv6:    defaultBlockIPv6,
+			EDEText: dnsmsg.DefaultBlockEDEText,
 		},
 		Logging: LoggingConfig{
 			LogLevelStdout: "info",
@@ -891,7 +919,67 @@ func (c *Config) validateBlocking() (warnings []string, errors []string) {
 	if c.Blocking.Mode == dnsmsg.BlockingModeRefused {
 		warnings = append(warnings, "blocking.mode=\"refused\" may cause clients to fall back to another DNS resolver, bypassing the proxy")
 	}
+	w, e := c.Blocking.validateReply()
+	return append(warnings, w...), append(errors, e...)
+}
+
+// Defaults of the null mode answers.
+const (
+	defaultBlockIPv4 = "0.0.0.0"
+	defaultBlockIPv6 = "::"
+)
+
+// maxEDETextLen bounds blocking.ede_text, which goes into every blocked reply.
+const maxEDETextLen = 128
+
+// validateReply checks the answer addresses and the EDE settings. An empty
+// address is corrected by applyDefaults.
+func (b BlockingConfig) validateReply() (warnings []string, errors []string) {
+	nullMode := b.Mode == "" || b.Mode == dnsmsg.BlockingModeNull
+	for _, a := range []struct {
+		key, val, def string
+		ok            func(netip.Addr) bool
+	}{
+		{"ipv4", b.IPv4, defaultBlockIPv4, netip.Addr.Is4},
+		{"ipv6", b.IPv6, defaultBlockIPv6, func(a netip.Addr) bool { return a.Is6() && !a.Is4In6() && a.Zone() == "" }},
+	} {
+		if a.val == "" {
+			continue
+		}
+		if addr, err := netip.ParseAddr(a.val); err != nil || !a.ok(addr) {
+			errors = append(errors, fmt.Sprintf("blocking.%s=%q is not an %s address", a.key, a.val, strings.ToUpper(a.key[:2])+a.key[2:]))
+		} else if !nullMode && a.val != a.def {
+			warnings = append(warnings, fmt.Sprintf("blocking.%s has no effect with mode=%q; it is the answer of null mode", a.key, b.Mode))
+		}
+	}
+
+	switch b.EDECode {
+	case 0:
+		if b.EDEText != dnsmsg.DefaultBlockEDEText && b.EDEText != "" {
+			warnings = append(warnings, "blocking.ede_text has no effect with ede_code = 0 (no EDE)")
+		}
+		return warnings, errors
+	case 15, 16, 17: // RFC 8914 s4.16-4.18: Blocked, Censored, Filtered
+	default:
+		errors = append(errors, fmt.Sprintf("blocking.ede_code=%d is invalid, must be 0 (none), 15 (Blocked), 16 (Censored) or 17 (Filtered)", b.EDECode))
+	}
+	if msg := checkEDEText(b.EDEText); msg != "" {
+		errors = append(errors, "blocking.ede_text "+msg)
+	}
 	return warnings, errors
+}
+
+// checkEDEText reports what is wrong with an ede_text, or "".
+func checkEDEText(s string) string {
+	switch {
+	case len(s) > maxEDETextLen:
+		return fmt.Sprintf("is %d bytes, must be at most %d", len(s), maxEDETextLen)
+	case !utf8.ValidString(s) || strings.IndexFunc(s, unicode.IsControl) >= 0:
+		return "must be valid UTF-8 without control characters"
+	case strings.ContainsAny(strings.ReplaceAll(s, "{source}", ""), "{}"):
+		return "may contain no braces except the {source} placeholder"
+	}
+	return ""
 }
 
 // validatePrivacy checks privacy and EDNS0 option configuration.
@@ -976,6 +1064,12 @@ func applyCacheDefaults(cfg *Config) {
 func applyBlockingDefaults(cfg *Config) {
 	if cfg.Blocking.Mode == "" {
 		cfg.Blocking.Mode = dnsmsg.BlockingModeNull
+	}
+	if cfg.Blocking.IPv4 == "" {
+		cfg.Blocking.IPv4 = defaultBlockIPv4
+	}
+	if cfg.Blocking.IPv6 == "" {
+		cfg.Blocking.IPv6 = defaultBlockIPv6
 	}
 }
 
@@ -1316,9 +1410,7 @@ renew_percent = 10
 # =============================================================================
 # Blocking Mode
 # =============================================================================
-# Controls how DNSieve responds when an upstream signals that a domain is
-# blocked. All modes include Extended DNS Error (EDE) code 15 "Blocked"
-# (RFC 8914) identifying which upstream detected the block.
+# Controls how DNSieve answers a blocked domain.
 # See docs/configuration.md for a detailed comparison.
 
 [blocking]
@@ -1330,7 +1422,20 @@ renew_percent = 10
 #   "nodata"    - NOERROR with empty answer.
 #   "refused"   - REFUSED. WARNING: some clients fall back to another DNS
 #                 resolver, bypassing this proxy entirely.
+# NXDOMAIN and NODATA answers carry a SOA, so clients cache them (RFC 2308).
 mode = "null"
+
+# The answers of "null" mode, e.g. the address of a block page.
+ipv4 = "0.0.0.0"
+ipv6 = "::"
+
+# Extended DNS Error (RFC 8914) sent with every blocked reply:
+#   0 (default) none: most clients ignore it, and it costs bytes per reply
+#   15 Blocked, 16 Censored, 17 Filtered
+ede_code = 0
+# {source} is the upstream's name (or address) or "local-blacklist".
+# "" sends the code without text.
+ede_text = "Blocked ({source})"
 
 
 # =============================================================================

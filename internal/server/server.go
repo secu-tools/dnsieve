@@ -165,7 +165,7 @@ func (h *Handler) handleBlacklistedQuery(ctx context.Context, query *dns.Msg, qn
 	if h.blacklist == nil || !h.blacklist.Contains(qname) {
 		return nil
 	}
-	resp := dnsmsg.MakeBlockedResponse(query, h.cfg.Blocking.Mode, "local-blacklist", clientBlockedTTL(h.cfg))
+	resp := dnsmsg.MakeBlockedResponse(query, h.cfg.Blocking.Reply(clientBlockedTTL(h.cfg)), "local-blacklist")
 	h.logger.Debugf("Query %s %s -> final: rcode=%s blocked=true (blacklist)",
 		qname, qtype, dns.RcodeToString[resp.Rcode])
 	if h.logger.IsJSONEnabled() {
@@ -378,7 +378,7 @@ func (h *Handler) handle(ctx context.Context, query *dns.Msg) (*dns.Msg, replyIn
 
 	// Step 5: If blocked, return blocked response to client.
 	if result.Blocked {
-		blockedResp := dnsmsg.MakeBlockedResponse(query, h.cfg.Blocking.Mode, result.BlockedByName, clientBlockedTTL(h.cfg))
+		blockedResp := dnsmsg.MakeBlockedResponse(query, h.cfg.Blocking.Reply(clientBlockedTTL(h.cfg)), result.BlockedByName)
 		rcode := dns.RcodeToString[blockedResp.Rcode]
 		// For an early block (upstreams still pending), one upstream signalling
 		// a block is sufficient to cache. For the normal path, respect
@@ -738,7 +738,7 @@ func (r *refresher) refreshFanOut(ctx context.Context, query *dns.Msg, qname, qt
 	var rcode string
 	if result.Blocked {
 		r.logger.Debugf("Cache background-refresh: %s %s is now blocked, updating cache", qname, qtype)
-		blockedResp := dnsmsg.MakeBlockedResponse(query, r.cfg.Blocking.Mode, result.BlockedByName, clientBlockedTTL(r.cfg))
+		blockedResp := dnsmsg.MakeBlockedResponse(query, r.cfg.Blocking.Reply(clientBlockedTTL(r.cfg)), result.BlockedByName)
 		r.cache.Put(query, blockedResp, true, false)
 		rcode = dns.RcodeToString[blockedResp.Rcode]
 	} else {

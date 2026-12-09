@@ -6,6 +6,7 @@ package dnsmsg
 
 import (
 	"net/netip"
+	"strings"
 
 	"codeberg.org/miekg/dns"
 	"codeberg.org/miekg/dns/rdata"
@@ -21,7 +22,8 @@ const blockedUDPSize uint16 = 1232
 const (
 	// BlockingModeNull returns NOERROR with 0.0.0.0 for A queries and ::
 	// for AAAA queries. Other query types receive NODATA (NOERROR with
-	// empty answer). Both Pi-hole and Technitium recommend this mode.
+	// empty answer and a synthesized SOA). Both Pi-hole and Technitium
+	// recommend this mode.
 	// Connections to blocked domains fail immediately without timeout.
 	BlockingModeNull = "null"
 
@@ -149,20 +151,35 @@ func HasDNSSECData(msg *dns.Msg) bool {
 	return false
 }
 
+// DefaultBlockEDEText is the default blocking.ede_text. {source} stands for
+// what made the block: the upstream's client-facing name, or
+// "local-blacklist".
+const DefaultBlockEDEText = "Blocked ({source})"
+
+// BlockReply is how a blocked query is answered (the [blocking] settings).
+type BlockReply struct {
+	// Mode is one of the BlockingMode* constants; "" means null.
+	Mode string
+	// IPv4 and IPv6 are null mode's A and AAAA answers. The zero Addr
+	// means 0.0.0.0 and ::.
+	IPv4, IPv6 netip.Addr
+	// EDECode is the RFC 8914 info code sent with the reply; 0 sends none.
+	EDECode uint16
+	// EDEText is the EDE extra text, with {source} replaced.
+	EDEText string
+	// TTL is the TTL of the synthesized records and the TTL and MINIMUM of
+	// the synthesized SOA (cache.client_blocked_ttl; see DefaultBlockedTTL).
+	TTL uint32
+}
+
 // MakeBlockedResponse creates a DNS response that signals a blocked domain
-// to the client using the specified blocking mode (see the BlockingMode*
-// constants). All modes include Extended DNS Error (EDE) code 15 (Blocked)
-// per RFC 8914 section 4.16, with extra text naming the upstream that
-// detected the block.
+// to the client, as r describes.
 //
-// The blockedBy parameter identifies the upstream that signalled the block
-// (e.g., "dns.quad9.net"). It is sent to the client: pass the upstream's
-// client-facing name (upstream.FanOutResult.BlockedByName). Pass empty string
-// for cached blocked responses.
-//
-// ttl is the TTL of the synthesized records and the TTL and MINIMUM of the
-// synthesized SOA (cache.client_blocked_ttl; see DefaultBlockedTTL).
-func MakeBlockedResponse(query *dns.Msg, mode string, blockedBy string, ttl uint32) *dns.Msg {
+// source names what made the block and replaces {source} in the EDE text.
+// It is sent to the client: pass the upstream's client-facing name
+// (upstream.FanOutResult.BlockedByName) or "local-blacklist". An empty
+// source is written as "unknown".
+func MakeBlockedResponse(query *dns.Msg, r BlockReply, source string) *dns.Msg {
 	resp := NewReply(query)
 	resp.Authoritative = false
 	resp.RecursionAvailable = true
@@ -171,19 +188,18 @@ func MakeBlockedResponse(query *dns.Msg, mode string, blockedBy string, ttl uint
 	// has not yet run. The EDE option is carried inside the OPT record.
 	resp.UDPSize = blockedUDPSize
 
-	// Build EDE extra text with upstream identification.
-	edeText := "Blocked"
-	if blockedBy != "" {
-		edeText = "Blocked (" + blockedBy + ")"
+	if r.EDECode != 0 {
+		if source == "" {
+			source = "unknown"
+		}
+		resp.Pseudo = append(resp.Pseudo, &dns.EDE{
+			InfoCode:  r.EDECode,
+			ExtraText: strings.ReplaceAll(r.EDEText, "{source}", source),
+		})
 	}
 
-	// RFC 8914 EDE code 15 (Blocked): informs the client that the upstream
-	// filter deliberately blocked this domain.
-	resp.Pseudo = append(resp.Pseudo, &dns.EDE{
-		InfoCode:  dns.ExtendedErrorBlocked,
-		ExtraText: edeText,
-	})
-
+	ttl := r.TTL
+	mode := r.Mode
 	switch mode {
 	case BlockingModeNXDomain:
 		resp.Rcode = dns.RcodeNameError
@@ -219,7 +235,7 @@ func MakeBlockedResponse(query *dns.Msg, mode string, blockedBy string, ttl uint
 						Class: dns.ClassINET,
 						TTL:   ttl,
 					},
-					A: rdata.A{Addr: netip.AddrFrom4([4]byte{0, 0, 0, 0})},
+					A: rdata.A{Addr: orDefault(r.IPv4, netip.IPv4Unspecified())},
 				})
 			case dns.TypeAAAA:
 				resp.Answer = append(resp.Answer, &dns.AAAA{
@@ -228,15 +244,26 @@ func MakeBlockedResponse(query *dns.Msg, mode string, blockedBy string, ttl uint
 						Class: dns.ClassINET,
 						TTL:   ttl,
 					},
-					AAAA: rdata.AAAA{Addr: netip.IPv6Unspecified()},
+					AAAA: rdata.AAAA{Addr: orDefault(r.IPv6, netip.IPv6Unspecified())},
 				})
 			default:
-				// NODATA for all other types -- domain exists, no records
+				// NODATA for every other type, with the SOA nodata mode
+				// sends: RFC 2308 s5, a negative answer without one is not
+				// cached.
+				resp.Ns = append(resp.Ns, makeSynthesizedSOA(qname, ttl))
 			}
 		}
 	}
 
 	return resp
+}
+
+// orDefault returns a, or def when a is the zero Addr.
+func orDefault(a, def netip.Addr) netip.Addr {
+	if a.IsValid() {
+		return a
+	}
+	return def
 }
 
 // ExtractMinTTL returns the minimum TTL from all answer and authority

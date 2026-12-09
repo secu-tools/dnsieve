@@ -143,7 +143,8 @@ func loadTLSConfig(certFile, keyFile, certB64, keyB64 string) (*tls.Config, erro
 // listenerTLSConfig loads the downstream.tls certificate and applies a listener's TLS
 // policy. It fails when TLS 1.2 is allowed but no allowed cipher suite suits
 // the certificate's key, and, for an HTTP/2 listener, when the suite HTTP/2
-// requires is missing. With debug logging, each client handshake is logged.
+// requires is missing. A client handshake on weak options is logged as a
+// warning, and with debug logging, every other one too.
 func listenerTLSConfig(cfg *config.Config, s tlspolicy.Settings, name string, http2 bool, logger *logging.Logger) (*tls.Config, error) {
 	lt := &cfg.Downstream.TLS
 	tlsCfg, err := loadTLSConfig(lt.CertFile, lt.KeyFile, lt.CertBase64, lt.KeyBase64)
@@ -165,7 +166,9 @@ func listenerTLSConfig(cfg *config.Config, s tlspolicy.Settings, name string, ht
 	p.Apply(tlsCfg)
 	if logger != nil {
 		tlsCfg.VerifyConnection = func(cs tls.ConnectionState) error {
-			if logger.DebugEnabled() {
+			if weak := tlspolicy.Weak(cs); weak != "" {
+				logger.Warnf("%s client uses weak TLS: %s", name, weak)
+			} else if logger.DebugEnabled() {
 				logger.Debugf("%s client TLS: %s", name, tlspolicy.Describe(cs))
 			}
 			return nil

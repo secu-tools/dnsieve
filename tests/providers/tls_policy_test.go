@@ -89,7 +89,7 @@ func TestProviders_TLSPolicy_Quad9Classical(t *testing.T) {
 			if err := liveQuery(c); err != nil {
 				t.Fatalf("modern query: %v", err)
 			}
-			if got := c.NegotiatedTLS(); !strings.HasPrefix(got, "TLS 1.3, ") || strings.Contains(got, "MLKEM") {
+			if got := c.NegotiatedTLS(); !strings.HasPrefix(got, "v1.3, ") || strings.Contains(got, "MLKEM") {
 				t.Errorf("modern negotiated %q, want classical TLS 1.3", got)
 			}
 		})
