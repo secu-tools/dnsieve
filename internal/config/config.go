@@ -1366,6 +1366,37 @@ use_plaintext_http = false
 
 
 # =============================================================================
+# Blocking Mode
+# =============================================================================
+# Controls how DNSieve answers a blocked domain.
+# See docs/configuration.md for a detailed comparison.
+
+[blocking]
+# Blocking response mode:
+#   "null"      - (Default, recommended by Pi-hole and Technitium) NOERROR
+#                 with 0.0.0.0 (A) or :: (AAAA); other types get NODATA.
+#                 Clients fail instantly with no timeout or retry storm.
+#   "nxdomain"  - NXDOMAIN with empty answer. Some clients retry aggressively.
+#   "nodata"    - NOERROR with empty answer.
+#   "refused"   - REFUSED. WARNING: some clients fall back to another DNS
+#                 resolver, bypassing this proxy entirely.
+# NXDOMAIN and NODATA answers carry a SOA, so clients cache them (RFC 2308).
+mode = "null"
+
+# The answers of "null" mode, e.g. the address of a block page.
+ipv4 = "0.0.0.0"
+ipv6 = "::"
+
+# Extended DNS Error (RFC 8914) sent with every blocked reply:
+#   0 (default) none: most clients ignore it, and it costs bytes per reply
+#   15 Blocked, 16 Censored, 17 Filtered
+ede_code = 0
+# {source} is the upstream's name (or address) or "local-blacklist".
+# "" sends the code without text.
+ede_text = "Blocked ({source})"
+
+
+# =============================================================================
 # Cache Settings
 # =============================================================================
 # DNSieve caches DNS responses in memory. When full, the entry closest to
@@ -1405,79 +1436,6 @@ negative_min_ttl = 600
 # upstream hostnames are re-resolved (see upstream_settings.upstream_ttl).
 # 0 disables background refresh. Range: 0-99. Default: 10.
 renew_percent = 10
-
-
-# =============================================================================
-# Blocking Mode
-# =============================================================================
-# Controls how DNSieve answers a blocked domain.
-# See docs/configuration.md for a detailed comparison.
-
-[blocking]
-# Blocking response mode:
-#   "null"      - (Default, recommended by Pi-hole and Technitium) NOERROR
-#                 with 0.0.0.0 (A) or :: (AAAA); other types get NODATA.
-#                 Clients fail instantly with no timeout or retry storm.
-#   "nxdomain"  - NXDOMAIN with empty answer. Some clients retry aggressively.
-#   "nodata"    - NOERROR with empty answer.
-#   "refused"   - REFUSED. WARNING: some clients fall back to another DNS
-#                 resolver, bypassing this proxy entirely.
-# NXDOMAIN and NODATA answers carry a SOA, so clients cache them (RFC 2308).
-mode = "null"
-
-# The answers of "null" mode, e.g. the address of a block page.
-ipv4 = "0.0.0.0"
-ipv6 = "::"
-
-# Extended DNS Error (RFC 8914) sent with every blocked reply:
-#   0 (default) none: most clients ignore it, and it costs bytes per reply
-#   15 Blocked, 16 Censored, 17 Filtered
-ede_code = 0
-# {source} is the upstream's name (or address) or "local-blacklist".
-# "" sends the code without text.
-ede_text = "Blocked ({source})"
-
-
-# =============================================================================
-# Logging
-# =============================================================================
-# Log output goes to both stdout and a log file.
-# Default log file location:
-#   Linux/macOS: /var/log/dnsieve/dnsieve.log
-#   Windows:     <exe_dir>/log/dnsieve.log
-#   Docker:      /app/log/dnsieve.log
-#
-# Override with: dnsieve --logdir /path/to/logs/
-
-[logging]
-# Format and minimum level for stdout output.
-# Valid values: json, debug, info, warn, error, off
-#   json   - structured JSON output at info level (see docs/logging.md)
-#   debug  - plain text, all messages
-#   info   - plain text, info and above (default)
-#   warn   - plain text, warnings and errors only
-#   error  - plain text, errors only
-#   off    - no stdout output
-log_level_stdout = "info"
-
-# Format and minimum level for the log file.
-# Same values as log_level_stdout.
-log_level_file = "info"
-
-# Maximum log file size in MB before rotation.
-log_max_size_mb = 10
-
-# Number of rotated log files to keep.
-log_max_backups = 5
-
-# Maximum age of rotated log files in days.
-log_max_age_days = 30
-
-# Threshold in milliseconds for logging slow upstream responses.
-# Upstream queries exceeding this duration are logged as WARN in all output modes.
-# In JSON mode the upstream[].slow field is also set to true in the dns_query event.
-# Set to 0 to disable.
-slow_upstream_ms = 200
 
 
 # =============================================================================
@@ -1626,6 +1584,48 @@ client_timeout_sec = 120
 
 [ddr]
 enabled = false
+
+
+# =============================================================================
+# Logging
+# =============================================================================
+# Log output goes to both stdout and a log file.
+# Default log file location:
+#   Linux/macOS: /var/log/dnsieve/dnsieve.log
+#   Windows:     <exe_dir>/log/dnsieve.log
+#   Docker:      /app/log/dnsieve.log
+#
+# Override with: dnsieve --logdir /path/to/logs/
+
+[logging]
+# Format and minimum level for stdout output.
+# Valid values: json, debug, info, warn, error, off
+#   json   - structured JSON output at info level (see docs/logging.md)
+#   debug  - plain text, all messages
+#   info   - plain text, info and above (default)
+#   warn   - plain text, warnings and errors only
+#   error  - plain text, errors only
+#   off    - no stdout output
+log_level_stdout = "info"
+
+# Format and minimum level for the log file.
+# Same values as log_level_stdout.
+log_level_file = "info"
+
+# Maximum log file size in MB before rotation.
+log_max_size_mb = 10
+
+# Number of rotated log files to keep.
+log_max_backups = 5
+
+# Maximum age of rotated log files in days.
+log_max_age_days = 30
+
+# Threshold in milliseconds for logging slow upstream responses.
+# Upstream queries exceeding this duration are logged as WARN in all output modes.
+# In JSON mode the upstream[].slow field is also set to true in the dns_query event.
+# Set to 0 to disable.
+slow_upstream_ms = 200
 `
 }
 
