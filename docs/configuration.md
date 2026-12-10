@@ -437,7 +437,7 @@ in this mode. A warning is logged at startup as a reminder.
 enabled = true
 max_entries = 10000  # evict closest-to-expiry entry when full
 blocked_ttl = 86400        # how long a blocked reply is cached (seconds)
-min_ttl = 1800             # minimum cache lifetime of an answer (seconds)
+min_ttl = 60               # minimum cache lifetime of an answer (seconds)
 client_min_ttl = 0         # minimum record TTL sent to clients (0 = upstream TTL)
 client_blocked_ttl = 86400 # TTL of a blocked reply as clients see it
 negative_min_ttl = 600     # minimum negative-caching time for NXDOMAIN/NODATA
@@ -449,7 +449,7 @@ renew_percent = 10         # background refresh when this % of TTL remains (0 = 
 | `enabled` | Enable or disable the in-memory response cache. Default: `true`. |
 | `max_entries` | Maximum number of cached entries. When full, the entry closest to expiry is removed first (TTL-priority, not LRU). |
 | `blocked_ttl` | How long a blocked reply is cached. `0` = not cached. Default: 86400. |
-| `min_ttl` | Minimum time an answer is cached, so short CDN TTLs do not cause constant upstream queries. `0` = no minimum. Default: 1800. |
+| `min_ttl` | Minimum time an answer is cached, so short CDN TTLs do not cause constant upstream queries. `0` = no minimum. Default: 60. |
 | `client_min_ttl` | Minimum record TTL sent to clients. Raise it to cut client re-queries. `0` = upstream TTLs as-is. Default: 0. |
 | `client_blocked_ttl` | TTL clients get for a blocked reply. Default: 86400. |
 | `negative_min_ttl` | Minimum time clients cache "does not exist" answers. `0` = as the domain owner set it. Default: 600. |

@@ -109,7 +109,7 @@ func New(maxEntries int, blockedTTLSec, minTTLSec, renewPercent int) *Cache {
 		blockedTTLSec = 86400
 	}
 	if minTTLSec < 0 {
-		minTTLSec = 1800
+		minTTLSec = 60
 	}
 	return &Cache{
 		entries:      make(map[string]*Entry),

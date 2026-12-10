@@ -427,7 +427,7 @@ func DefaultConfig() *Config {
 			Enabled:          true,
 			MaxEntries:       10000,
 			BlockedTTL:       86400,
-			MinTTL:           1800,
+			MinTTL:           60,
 			ClientMinTTL:     0,
 			ClientBlockedTTL: 86400,
 			NegativeMinTTL:   600,
@@ -1418,7 +1418,7 @@ max_entries = 10000
 blocked_ttl = 86400
 
 # Minimum time an answer is cached, in seconds. 0 = no minimum.
-min_ttl = 1800
+min_ttl = 60
 
 # Minimum record TTL sent to clients, in seconds. 0 = upstream TTLs as-is.
 client_min_ttl = 0

@@ -127,8 +127,8 @@ func TestClientTTL_CacheKeepsUpstreamTTL(t *testing.T) {
 	if got := stored.Answer[0].Header().TTL; got != 20 {
 		t.Errorf("cached TTL = %d, want the upstream 20", got)
 	}
-	if lifetime := time.Until(entry.ExpiresAt); lifetime < 1790*time.Second || lifetime > 1800*time.Second {
-		t.Errorf("cache lifetime = %v, want about the 1800s min_ttl floor", lifetime)
+	if lifetime := time.Until(entry.ExpiresAt); lifetime < 50*time.Second || lifetime > 60*time.Second {
+		t.Errorf("cache lifetime = %v, want about the 60s min_ttl floor", lifetime)
 	}
 }
 

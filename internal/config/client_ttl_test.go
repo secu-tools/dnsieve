@@ -11,7 +11,7 @@ import (
 func TestDefaultConfig_TTLSettings(t *testing.T) {
 	c := DefaultConfig().Cache
 	for name, got := range map[string][2]int{
-		"min_ttl":            {c.MinTTL, 1800},
+		"min_ttl":            {c.MinTTL, 60},
 		"blocked_ttl":        {c.BlockedTTL, 86400},
 		"client_min_ttl":     {c.ClientMinTTL, 0},
 		"client_blocked_ttl": {c.ClientBlockedTTL, 86400},
@@ -38,7 +38,7 @@ func TestLoad_TTLSettingsOmittedKeepDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	if cfg.Cache.ClientMinTTL != 0 || cfg.Cache.ClientBlockedTTL != 86400 || cfg.Cache.NegativeMinTTL != 600 || cfg.Cache.MinTTL != 1800 {
+	if cfg.Cache.ClientMinTTL != 0 || cfg.Cache.ClientBlockedTTL != 86400 || cfg.Cache.NegativeMinTTL != 600 || cfg.Cache.MinTTL != 60 {
 		t.Errorf("cache = %+v, want the defaults", cfg.Cache)
 	}
 }

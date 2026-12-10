@@ -1461,14 +1461,14 @@ func TestSetKeyExtra(t *testing.T) {
 	}
 }
 
-// TestNew_DefaultMinTTLIs1800 verifies the server-side floor default: a 60s
-// answer is kept 1800s.
+// TestNew_DefaultMinTTLIs60 verifies the server-side floor default: a 30s
+// answer is kept 60s.
 // Only a negative value (rejected by Validate) falls back to the defaults.
-func TestNew_DefaultMinTTLIs1800(t *testing.T) {
+func TestNew_DefaultMinTTLIs60(t *testing.T) {
 	c := New(100, -1, -1, 0)
 	query := makeQuery("short.example.com", dns.TypeA)
-	if ttl := c.computeTTL(makeResp(query, 60), false); ttl != 1800*time.Second {
-		t.Errorf("computeTTL(60s answer) = %v, want 1800s", ttl)
+	if ttl := c.computeTTL(makeResp(query, 30), false); ttl != 60*time.Second {
+		t.Errorf("computeTTL(30s answer) = %v, want 60s", ttl)
 	}
 	if ttl := c.computeTTL(makeResp(query, 86400), false); ttl != 86400*time.Second {
 		t.Errorf("computeTTL(86400s answer) = %v, want 86400s", ttl)

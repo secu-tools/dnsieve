@@ -113,7 +113,7 @@ elevated privileges automatically).
 
 3. **Check the cache.** If you recently queried the domain before DNSieve was
    configured correctly, a non-blocked response may be cached. The cache respects
-   the upstream TTL (minimum `min_ttl`, default 1800 s). Wait for the entry to
+   the upstream TTL (minimum `min_ttl`, default 60 s). Wait for the entry to
    expire, or restart DNSieve to clear the in-memory cache.
 
 4. **Check the whitelist.** If the domain or a parent domain matches a
@@ -178,7 +178,7 @@ intelligence.
    served from cache with sub-millisecond latency. Confirm `cache.enabled = true`
    in config and check the debug logs for `-> cached` entries.
 
-5. **Increase `min_ttl`** (default 1800) to reduce upstream re-queries for
+5. **Increase `min_ttl`** (default 60) to reduce upstream re-queries for
    domains with very short TTLs, and `client_min_ttl` (default 0) to reduce
    client re-queries:
    ```toml
@@ -413,10 +413,10 @@ directory is writable by the container's `dnsieve` user (UID 1000; run
 1. Make sure `cache.enabled = true` in the config (it is enabled by default).
 2. Enable debug logging and look for `-> cached` vs cache miss in the logs.
    If you see repeated cache misses for the same domain, the TTL may be very
-   short and `min_ttl` set below its 1800 s default. Raise it:
+   short. Raise `min_ttl` (default 60 s):
    ```toml
    [cache]
-   min_ttl = 1800
+   min_ttl = 300
    ```
 3. DNSieve caches per query type (A and AAAA are separate entries). A cache hit
    for an A query does not satisfy an AAAA query.
