@@ -1,0 +1,476 @@
+# DNSieve - DNS Filtering Proxy Configuration
+# See docs/configuration.md for detailed documentation.
+#
+# Default config location:
+#   Linux/macOS: /etc/dnsieve/config.toml
+#   Windows:     <exe_dir>/config/config.toml
+#   Docker:      /app/config/config.toml
+#
+# Override with: dnsieve --cfgfile /path/to/config.toml
+
+
+# =============================================================================
+# Upstream DNS Servers
+# =============================================================================
+# DNSieve queries all configured upstream servers concurrently.
+# If ANY upstream signals a domain is blocked, the blocked response is
+# returned to the client. Priority order is top-to-bottom (first = highest).
+#
+# Supported protocols:
+#   "doh" - DNS-over-HTTPS (RFC 8484), encrypted
+#   "dot" - DNS-over-TLS (RFC 7858), encrypted
+#   "udp" - Plain DNS over UDP with TCP fallback, unencrypted
+#
+# Using more than 3 upstream servers may slow down DNS resolution.
+# An upstream's tls overrides [upstream_settings.tls] key by key, e.g.
+#   tls = { profile = "pqc" }
+#
+# block_signals (optional): which responses from this upstream mean
+# "blocked". Omitted = "default". Join with "+" to require all.
+#
+#   null_ip            0.0.0.0 or :: answer
+#   ip:<addr|cidr>     answer address, e.g. ip:127.0.0.1, ip:146.112.61.104/29
+#   cname:<domain>     CNAME to the domain or a subdomain
+#   nxdomain           any NXDOMAIN
+#   nxdomain_no_soa    NXDOMAIN without SOA (Quad9 style)
+#   nodata             empty NOERROR answer
+#   refused, servfail  that rcode; rcode:<name|num> for any other
+#   ede:<code>         Extended DNS Error code, e.g. ede:17
+#   default            ede:15, ede:16, ede:17, null_ip, nxdomain_no_soa, refused
+#   none               never block
+#
+# See docs/configuration.md. Check matches with: dnsieve --speed <domain>
+
+[[upstream]]
+address = "https://dns.quad9.net/dns-query"
+protocol = "doh"
+block_signals = ["ede:15", "ede:16", "ede:17", "nxdomain_no_soa"]
+
+[[upstream]]
+address = "https://security.cloudflare-dns.com/dns-query"
+protocol = "doh"
+block_signals = ["ede:15", "ede:16", "ede:17", "null_ip", "refused"]
+
+# Examples of additional upstreams:
+# [[upstream]]
+# address = "https://dns.adguard-dns.com/dns-query"
+# protocol = "doh"
+# block_signals = ["ede:15", "ede:16", "ede:17", "null_ip"]
+# tls = { profile = "pqc" }   # post-quantum key exchange or no connection
+#
+# [[upstream]]
+# address = "dns.quad9.net:853"
+# protocol = "dot"
+# block_signals = ["ede:15", "ede:16", "ede:17", "nxdomain_no_soa"]
+#
+# [[upstream]]
+# address = "abc123.dns.nextdns.io:853"
+# protocol = "dot"
+# block_signals = ["ede:15", "ede:16", "ede:17", "null_ip"]
+# name = "NextDNS"   # shown to clients instead of the address (which has your ID)
+#
+# [[upstream]]
+# address = "9.9.9.9:53"
+# protocol = "udp"
+#
+# A server with a self-signed certificate: skip the CA and host name checks
+# and match the certificate's SHA-256 instead. To get it:
+#   openssl x509 -in cert.pem -noout -fingerprint -sha256
+# [[upstream]]
+# address = "https://192.168.1.10/dns-query"
+# protocol = "doh"
+# tls = { verify_certificates = false, cert_sha256 = ["EA:0F:F2:E6:F1:BF:1A:82:2D:2E:F2:06:85:E5:7C:7E:84:0E:FE:2A:4E:C8:C7:0B:55:18:71:8B:0A:73:D0:41"] }
+
+
+# =============================================================================
+# Upstream Settings
+# =============================================================================
+
+[upstream_settings]
+# Timeout for each upstream query in milliseconds.
+timeout_ms = 2000
+
+# Minimum time to wait before accepting an early block response.
+# This prevents a single fast upstream from dominating before others respond.
+min_wait_ms = 200
+
+# Bootstrap DNS servers used to resolve DoH/DoT hostnames.
+# Comma-separated list of IP:port addresses queried in parallel;
+# the fastest response wins. Defaults to both Quad9 anycast IPs.
+# Set to empty string to use the system resolver instead.
+bootstrap_dns = "9.9.9.9:53,149.112.112.112:53"
+
+# Address family used when the bootstrap DNS resolves DoH/DoT hostnames.
+#
+#   "auto" -- race A and AAAA, fastest wins. On hosts where one family has
+#             no outbound connectivity the wrong address type can win,
+#             causing every upstream connection to fail.
+#   "ipv4" -- query only A records (safe everywhere; generated default)
+#   "ipv6" -- query only AAAA records (IPv6-only hosts)
+#
+# Only affects how upstream hostnames are resolved, not the DNS traffic
+# itself. Switch to "auto" on dual-stack hosts if preferred.
+bootstrap_ip_family = "ipv4"
+
+# Controls whether and how often upstream hostnames are re-resolved after
+# the initial startup resolution.
+#
+#   -1   -- Disabled (default). Resolve once at startup, never again.
+#    0   -- TTL-based. The IP is valid for the DNS record TTL (30 s floor);
+#            re-resolved on the next new connection after expiry.
+#   N>0  -- Fixed interval in seconds (minimum sensible value: 60).
+#
+# In modes 0 and N>0 a background refresh starts when cache.renew_percent
+# of the TTL/interval remains, so the new address is usually ready before
+# the old one expires. Open connections are never closed forcibly. All
+# modes reuse bootstrap_dns and bootstrap_ip_family.
+upstream_ttl = -1
+
+# Connections kept per upstream, for DoT and DoH.
+#
+# DoT pipelines up to 32 lookups on each connection (RFC 7766), so one upstream
+# serves 32 x max_idle_conns simultaneous lookups before connections are shared
+# further. Every new connection pays a TLS handshake, which costs upstream
+# bandwidth rather than saving memory.
+#
+#   32   -- a handful of devices
+#   128  -- household or small office, up to roughly 100 clients (default)
+#   256+ -- hundreds of clients
+#
+# This is a ceiling, not a reservation. Idle connections are dropped after 30 s,
+# so the pool drains to nothing when traffic stops. Raise the process
+# file-descriptor limit alongside values of 256 or more.
+max_idle_conns = 128
+
+# TLS for DoH and DoT upstreams and the whitelist resolver.
+#
+# profile:
+#   pqc     TLS 1.3, post-quantum key exchange only
+#   modern  TLS 1.3, post-quantum preferred (upstream default)
+#   legacy  TLS 1.2 and 1.3, strong ciphers only (listener default)
+#   all     everything Go supports, including weak options (insecure)
+#
+# verify_certificates: check the certificate chain and host name.
+# cert_sha256 (optional): SHA-256 fingerprints the server's certificate must
+# match. With verify_certificates = false, only the fingerprint is checked.
+#
+# Optional overrides: min_version, max_version, key_exchange, cipher_suites.
+# See docs/configuration.md#tls-profiles.
+[upstream_settings.tls]
+profile = "modern"
+verify_certificates = true
+
+
+# =============================================================================
+# Downstream Listeners
+# =============================================================================
+
+# Certificate and TLS policy shared by the DoT and DoH listeners.
+# Provide the certificate as file paths or base64-encoded PEM. DoH needs none
+# with use_plaintext_http = true (behind a reverse proxy such as nginx).
+[downstream.tls]
+# cert_file = "/etc/dnsieve/cert.pem"
+# key_file = "/etc/dnsieve/key.pem"
+
+# Alternatively, embed certificates directly (base64-encoded PEM):
+# cert_base64 = ""
+# key_base64 = ""
+
+# pqc, modern, legacy (default) or all; see [upstream_settings.tls].
+# legacy also accepts TLS 1.2 clients, such as older phones.
+profile = "legacy"
+
+[downstream.plain]
+enabled = true
+listen_addresses = ["0.0.0.0", "::"]
+# Default port is 5353 to avoid requiring elevated privileges.
+# Change to 53 for production use (requires root/admin or CAP_NET_BIND_SERVICE).
+port = 5353
+
+[downstream.dot]
+enabled = false
+listen_addresses = ["0.0.0.0", "::"]
+# Default port is 8853 to avoid requiring elevated privileges. Standard DoT port is 853.
+port = 8853
+
+# Override [downstream.tls] for this listener only, e.g. TLS 1.3 clients only:
+# [downstream.dot.tls]
+# profile = "modern"
+
+[downstream.doh]
+enabled = false
+listen_addresses = ["0.0.0.0", "::"]
+# Default port is 4433 to avoid requiring elevated privileges. Standard DoH port is 443.
+port = 4433
+
+# Set to true to serve DoH over plain HTTP instead of HTTPS.
+# Useful when running behind a reverse proxy (e.g., nginx) that handles TLS.
+# No TLS certificate is required when this is enabled.
+use_plaintext_http = false
+
+# Override [downstream.tls] for this listener only:
+# [downstream.doh.tls]
+# profile = "pqc"
+
+
+# =============================================================================
+# Blocking Mode
+# =============================================================================
+# Controls how DNSieve answers a blocked domain.
+# See docs/configuration.md for a detailed comparison.
+
+[blocking]
+# Blocking response mode:
+#   "null"      - (Default, recommended by Pi-hole and Technitium) NOERROR
+#                 with 0.0.0.0 (A) or :: (AAAA); other types get NODATA.
+#                 Clients fail instantly with no timeout or retry storm.
+#   "nxdomain"  - NXDOMAIN with empty answer. Some clients retry aggressively.
+#   "nodata"    - NOERROR with empty answer.
+#   "refused"   - REFUSED. WARNING: some clients fall back to another DNS
+#                 resolver, bypassing this proxy entirely.
+# NXDOMAIN and NODATA answers carry a SOA, so clients cache them (RFC 2308).
+mode = "null"
+
+# The answers of "null" mode, e.g. the address of a block page.
+ipv4 = "0.0.0.0"
+ipv6 = "::"
+
+# Extended DNS Error (RFC 8914) sent with every blocked reply:
+#   0 (default) none: most clients ignore it, and it costs bytes per reply
+#   15 Blocked, 16 Censored, 17 Filtered
+ede_code = 0
+# {source} is the upstream's name (or address) or "local-blacklist".
+# "" sends the code without text.
+ede_text = "Blocked ({source})"
+
+
+# =============================================================================
+# Cache Settings
+# =============================================================================
+# DNSieve caches DNS responses in memory. When full, the entry closest to
+# expiry is evicted first (TTL-priority, not LRU). Cache TTLs are based on
+# upstream DNS response TTLs. See docs/caching.md for details.
+#
+# Memory usage: each cached entry uses approximately 500-1500 bytes.
+#   10,000 entries ~ 5-15 MB    (suitable for ~20 users, 30 devices)
+#   50,000 entries ~ 25-75 MB   (suitable for ~100 users, 200 devices)
+#  100,000 entries ~ 50-150 MB  (suitable for ~500 users, 1000 devices)
+
+[cache]
+enabled = true
+
+# Maximum number of cached entries (closest-to-expiry eviction when full).
+max_entries = 10000
+
+# How long a blocked reply is cached, in seconds. 0 = not cached.
+blocked_ttl = 86400
+
+# Minimum time an answer is cached, in seconds. 0 = no minimum.
+min_ttl = 1800
+
+# Minimum record TTL sent to clients, in seconds. 0 = upstream TTLs as-is.
+client_min_ttl = 0
+
+# TTL clients get for a blocked reply, in seconds.
+client_blocked_ttl = 86400
+
+# Minimum time clients cache "does not exist" answers, in seconds.
+# 0 = as the domain owner set it.
+negative_min_ttl = 600
+
+# Background cache refresh threshold as a percentage of the entry's total
+# TTL. When a cached entry is served with less than this much TTL remaining,
+# upstreams are quietly re-queried in the background. Also controls when
+# upstream hostnames are re-resolved (see upstream_settings.upstream_ttl).
+# 0 disables background refresh. Range: 0-99. Default: 10.
+renew_percent = 10
+
+
+# =============================================================================
+# Whitelist
+# =============================================================================
+# Domains listed in whitelist files are resolved using a dedicated non-blocking
+# resolver (default: Cloudflare 1.1.1.1 DoH) and bypass all blocking upstreams.
+# The whitelist is disabled by default.
+#
+# List file format (one domain per line):
+#   "example.com"      - exact match only (subdomains NOT matched)
+#   "*.example.com"    - matches example.com AND all subdomains
+#   Lines starting with # or ! are comments
+#   Hosts-file format auto-detected: "0.0.0.0 domain" or "127.0.0.1 domain"
+#
+# list_files supports glob patterns (like nginx/ssh conf.d):
+#   list_files = ["/etc/dnsieve/whitelist/*.list"]
+#   list_files = ["/etc/dnsieve/whitelist/custom.list"]
+#
+# Windows paths -- use forward slashes or double backslashes inside strings:
+#   list_files = ["C:/dnsieve/lists/whitelist.txt"]
+#   list_files = ["C:\\dnsieve\\lists\\whitelist.txt"]
+#   list_files = ["C:/dnsieve/lists/wl-*.txt"]
+#
+# list_ttl controls automatic reload (in seconds):
+#   0 = disabled (default), no automatic reload
+#   >0 = check for file changes every N seconds, reload if modified
+
+[whitelist]
+enabled = false
+
+# Glob patterns for whitelist files.
+# list_files = ["/etc/dnsieve/whitelist/*.list"]
+# list_files = ["C:/dnsieve/lists/whitelist.txt"]   # Windows example
+list_files = []
+
+# Automatic reload interval in seconds (0 = disabled).
+list_ttl = 0
+
+# The resolver used for whitelisted lookups.
+# Default: Cloudflare 1.1.1.1 DoH (does not filter or block).
+resolver_address = "https://1.1.1.1/dns-query"
+resolver_protocol = "doh"
+
+# TLS for the resolver; overrides [upstream_settings.tls] key by key.
+# [whitelist.tls]
+# profile = "modern"
+
+
+# =============================================================================
+# Blacklist
+# =============================================================================
+# Domains listed in blacklist files are blocked locally without querying
+# upstream servers. The blocked response uses the same mode as [blocking].
+# The blacklist is disabled by default.
+#
+# List file format is identical to whitelist (see above).
+#
+# Note: blacklisting/whitelisting is not the primary purpose of this program.
+# It is provided for cases where you need to block specific domains that your
+# upstream filtering does not cover. Large blocklists are not officially
+# supported; consider a dedicated tool like Pi-hole for comprehensive
+# DNS-level ad blocking.
+
+[blacklist]
+enabled = false
+
+# Glob patterns for blacklist files.
+# list_files = ["/etc/dnsieve/blacklist/*.list"]
+# list_files = ["C:/dnsieve/lists/blacklist.txt"]   # Windows example
+list_files = []
+
+# Automatic reload interval in seconds (0 = disabled).
+list_ttl = 0
+
+
+# =============================================================================
+# Privacy Settings
+# =============================================================================
+# Controls privacy-sensitive EDNS0 options when proxying queries between
+# clients and upstream DNS servers.
+
+[privacy.ecs]
+# EDNS Client Subnet (RFC 7871) handling:
+#   "strip"      - Remove ECS from forwarded queries (best for privacy).
+#   "forward"    - Forward client ECS verbatim (may improve CDN routing).
+#   "substitute" - Replace client ECS with the subnet configured below.
+#
+# Default: "strip"
+mode = "strip"
+
+# Only used when mode = "substitute": the /24 (IPv4) or /56 (IPv6) of your
+# network's public address. Some upstreams refuse private subnets.
+# Replace the example below with your own prefix.
+# subnet = "1.2.3.0/24"
+
+[privacy.cookies]
+# DNS Cookies (RFC 7873) handling:
+#   "reoriginate"  - The proxy keeps its own cookie state per upstream and
+#                    strips cookies from responses to clients.
+#   "strip"        - Remove all cookies from forwarded queries and responses.
+#
+# Default: "reoriginate"
+mode = "reoriginate"
+
+[privacy.nsid]
+# Name Server Identifier (RFC 5001) handling:
+#   "strip"      - Remove NSID from forwarded queries (default).
+#   "forward"    - Forward NSID requests and responses verbatim.
+#   "substitute" - Answer NSID requests with the identifier configured below.
+#
+# Default: "strip"
+mode = "strip"
+
+# Only used when mode = "substitute". The identifier string to return.
+# value = "dnsieve-proxy-01"
+
+[privacy.padding]
+# EDNS(0) Padding (RFC 7830 / RFC 8467) for upstream queries.
+#
+# When enabled, queries to encrypted upstreams (DoT, DoH) are padded to a
+# multiple of 128 bytes with random jitter, defeating cross-query size
+# fingerprinting. Plain UDP upstreams are never padded.
+#
+# Client-requested response padding over TCP/DoT/DoH is always honoured,
+# regardless of this setting.
+#
+# Default: true
+upstream_padding = true
+
+
+# =============================================================================
+# TCP Keepalive (RFC 7828)
+# =============================================================================
+[tcp_keepalive]
+# Idle timeout of client TCP and DoT connections, in seconds.
+client_timeout_sec = 120
+
+
+# =============================================================================
+# Discovery of Designated Resolvers (RFC 9461 / RFC 9462)
+# =============================================================================
+# When enabled, the proxy responds to _dns.resolver.arpa SVCB queries
+# with its own DoT/DoH endpoints, allowing clients to discover and
+# upgrade to encrypted DNS automatically.
+
+[ddr]
+enabled = false
+
+
+# =============================================================================
+# Logging
+# =============================================================================
+# Log output goes to both stdout and a log file.
+# Default log file location:
+#   Linux/macOS: /var/log/dnsieve/dnsieve.log
+#   Windows:     <exe_dir>/log/dnsieve.log
+#   Docker:      /app/log/dnsieve.log
+#
+# Override with: dnsieve --logdir /path/to/logs/
+
+[logging]
+# Format and minimum level for stdout output.
+# Valid values: json, debug, info, warn, error, off
+#   json   - structured JSON output at info level (see docs/logging.md)
+#   debug  - plain text, all messages
+#   info   - plain text, info and above (default)
+#   warn   - plain text, warnings and errors only
+#   error  - plain text, errors only
+#   off    - no stdout output
+log_level_stdout = "info"
+
+# Format and minimum level for the log file.
+# Same values as log_level_stdout.
+log_level_file = "info"
+
+# Maximum log file size in MB before rotation.
+log_max_size_mb = 10
+
+# Number of rotated log files to keep.
+log_max_backups = 5
+
+# Maximum age of rotated log files in days.
+log_max_age_days = 30
+
+# Threshold in milliseconds for logging slow upstream responses.
+# Upstream queries exceeding this duration are logged as WARN in all output modes.
+# In JSON mode the upstream[].slow field is also set to true in the dns_query event.
+# Set to 0 to disable.
+slow_upstream_ms = 200
