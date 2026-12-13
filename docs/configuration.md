@@ -21,6 +21,9 @@ dnsieve
 #   Would you like to generate a default config file? [Y/n]
 ```
 
+The generated file is also available without running DNSieve:
+[default-config.toml](default-config.toml).
+
 ## Upstream DNS Servers
 
 DNSieve queries all configured upstream servers concurrently. If **any**
