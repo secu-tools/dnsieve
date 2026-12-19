@@ -36,32 +36,71 @@ func tlsListenerCfg(cd *testutil.Cert, shared tlspolicy.Settings, dot, doh *tlsp
 }
 
 // startPolicyListener runs ServeDoT or ServeDoH on a free port with cfg and
-// returns its address.
+// returns its address. Another process can take the port between FreePort
+// and the bind (go test runs packages in parallel), and its server must not
+// pass for the one under test, so it then tries another port.
 func startPolicyListener(t *testing.T, proto string, cfg *config.Config, logger *logging.Logger) string {
 	t.Helper()
-	port := downstreamFreePort(t)
 	q := makeQuery("example.com", dns.TypeA)
-	handler := newTestHandler(t, []*dns.Msg{makeNormalResp(q)})
 	if logger == nil {
 		logger = logging.NewStdoutOnly(logging.DefaultConfig(), "test-tls")
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	switch proto {
-	case "dot":
-		cfg.Downstream.DoT.Enabled = true
-		cfg.Downstream.DoT.ListenAddresses = []string{"127.0.0.1"}
-		cfg.Downstream.DoT.Port = port
-		go func() { _ = ServeDoT(ctx, handler, cfg, logger) }()
-	case "doh":
-		cfg.Downstream.DoH.Enabled = true
-		cfg.Downstream.DoH.ListenAddresses = []string{"127.0.0.1"}
-		cfg.Downstream.DoH.Port = port
-		go func() { _ = ServeDoH(ctx, handler, cfg, logger) }()
+	serve, enabled, addrs, port := ServeDoT, &cfg.Downstream.DoT.Enabled, &cfg.Downstream.DoT.ListenAddresses, &cfg.Downstream.DoT.Port
+	if proto == "doh" {
+		serve, enabled, addrs, port = ServeDoH, &cfg.Downstream.DoH.Enabled, &cfg.Downstream.DoH.ListenAddresses, &cfg.Downstream.DoH.Port
 	}
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
-	waitForTCPPort(t, addr)
-	return addr
+	*enabled, *addrs = true, []string{"127.0.0.1"}
+	var err error
+	for range 5 {
+		*port = downstreamFreePort(t)
+		handler := newTestHandler(t, []*dns.Msg{makeNormalResp(q)})
+		ctx, cancel := context.WithCancel(context.Background())
+		served := make(chan error, 1)
+		go func() { served <- serve(ctx, handler, cfg, logger) }()
+		addr := fmt.Sprintf("127.0.0.1:%d", *port)
+		if err = waitForListener(addr, handler, served); err == nil {
+			t.Cleanup(func() {
+				cancel()
+				if err := <-served; err != nil {
+					t.Errorf("%s listener: %v", proto, err)
+				}
+			})
+			return addr
+		}
+		cancel()
+	}
+	t.Fatalf("%s listener did not start: %v", proto, err)
+	return ""
+}
+
+// waitForListener waits until handler's own listener has accepted a
+// connection to addr. It returns the listener's error when it stopped.
+func waitForListener(addr string, handler *Handler, served <-chan error) error {
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		c, err := net.DialTimeout("tcp", addr, 200*time.Millisecond)
+		// The connection counts against the handler's limits while open.
+		for range 20 {
+			if err == nil && handler.conns.total.Load() > 0 {
+				return c.Close()
+			}
+			select {
+			case stopped := <-served:
+				if err == nil {
+					c.Close()
+				}
+				return fmt.Errorf("stopped: %w", stopped)
+			case <-time.After(5 * time.Millisecond):
+			}
+			if err != nil {
+				break
+			}
+		}
+		if err == nil {
+			c.Close()
+		}
+	}
+	return fmt.Errorf("%s did not accept a connection within 3s", addr)
 }
 
 // clientHandshake connects with a client limited by tweak.
