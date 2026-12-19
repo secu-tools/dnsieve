@@ -1,7 +1,6 @@
 # Copyright (c) 2020-2026 Jack L. (Cpt-JackL) (https://jack-l.com)
 # SPDX-License-Identifier: MIT
 name: Build
-run-name: ${{ github.workflow }} - ${{ github.event.head_commit.message }}
 
 on:
   push:
@@ -12,11 +11,14 @@ permissions:
   contents: read
 
 env:
-  # Set to "false" to skip uploading build artifacts after each run (default).
-  # Set to "true" to keep artifacts.
+  # Set to "true" to keep build artifacts after each run.
   KEEP_ARTIFACTS: "false"
 
 jobs:
+  # ---------------------------------------------------------------
+  # Direct cross-compile matrix: a fast per-target compile check,
+  # independent of the build scripts exercised in the jobs below.
+  # ---------------------------------------------------------------
   build:
     name: Build (${{ matrix.goos }}/${{ matrix.goarch }})
     runs-on: ubuntu-latest
@@ -36,8 +38,8 @@ jobs:
           - goos: darwin
             goarch: arm64
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -63,7 +65,7 @@ jobs:
           EXT=""
           if [ "${{ matrix.goos }}" = "windows" ]; then EXT=".exe"; fi
           OUTPUT="build/dnsieve_${{ steps.version.outputs.full }}-${{ matrix.goos }}-${{ matrix.goarch }}${EXT}"
-          go build \
+          go build -buildvcs=false \
             -ldflags "-s -w -X ${MODULE}.version=${{ steps.version.outputs.version }} -X ${MODULE}.commit=${{ steps.version.outputs.commit }} -X ${MODULE}.buildNumber=${{ steps.version.outputs.build }}" \
             -trimpath \
             -o "$OUTPUT" \
@@ -71,22 +73,24 @@ jobs:
 
       - name: Upload artifact
         if: env.KEEP_ARTIFACTS == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: dnsieve-${{ matrix.goos }}-${{ matrix.goarch }}
           path: build/dnsieve_*
 
   # ---------------------------------------------------------------
-  # Build script verification -- Linux (ubuntu-latest)
-  # The matrix above builds with go directly, but release.yml ships
-  # what build.sh and build.ps1 produce, so the scripts are exercised
-  # the way the binary is: by running them.
+  # Build script verification -- Linux.
+  # The release builds through build.sh, so the script itself is
+  # exercised here on every host it supports, packaging included.
+  # This is the only job that can inspect the packages it produced,
+  # so it checks the payload rather than only the file names.
   # ---------------------------------------------------------------
   build-scripts-linux:
+    name: Build Scripts (Linux)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -99,41 +103,118 @@ jobs:
       - name: Build every target and package linux as deb and rpm
         # One pass: the script starts by clearing build/, so a second call
         # would discard what the first produced.
-        run: chmod +x build.sh && ./build.sh -all -deb -rpm
+        run: bash ./build.sh -all -deb -rpm
 
       - name: Build script tests
         run: go test -tags scripts -count=1 -timeout 900s ./tests/scripts/
 
+      - name: Verify packages
+        run: |
+          fail=0
+          for arch in amd64 arm64; do
+            for ext in deb rpm; do
+              pkg=$(find build/linux -name "*-linux-${arch}.${ext}" -type f)
+              if [ -z "$pkg" ]; then
+                echo "::error::FAIL: ${ext} package not found for linux/${arch}"
+                fail=1
+              else
+                echo "OK: $pkg ($(stat -c%s "$pkg") bytes)"
+              fi
+            done
+          done
+          if [ $fail -ne 0 ]; then exit 1; fi
+
+          for arch in amd64 arm64; do
+            deb=$(find build/linux -name "*-linux-${arch}.deb" -type f)
+            dpkg-deb -c "$deb" | grep -q '\./usr/bin/dnsieve$' || {
+              echo "::error::$deb does not install /usr/bin/dnsieve"; exit 1; }
+            echo "OK payload: $deb installs /usr/bin/dnsieve"
+
+            if ! command -v rpm >/dev/null 2>&1; then
+              echo "rpm(1) is not on this runner -- skipping the .rpm payload check"
+              continue
+            fi
+            pkg=$(find build/linux -name "*-linux-${arch}.rpm" -type f)
+            rpm -qlp "$pkg" | grep -qx '/usr/bin/dnsieve' || {
+              echo "::error::$pkg does not install /usr/bin/dnsieve"; exit 1; }
+            if [ "$arch" = "amd64" ]; then want="x86_64"; else want="aarch64"; fi
+            got=$(rpm -qp --qf '%{ARCH}' "$pkg")
+            if [ "$got" != "$want" ]; then
+              echo "::error::$pkg is built for $got, expected $want"
+              exit 1
+            fi
+            echo "OK payload: $pkg installs /usr/bin/dnsieve ($got)"
+          done
+
+      - name: Upload build artifacts
+        if: env.KEEP_ARTIFACTS == 'true'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: build-scripts-linux
+          path: build/
+
   # ---------------------------------------------------------------
-  # Build script verification -- Windows (windows-latest)
+  # Build script verification -- Windows (build.ps1).
   # ---------------------------------------------------------------
   build-scripts-windows:
+    name: Build Scripts (Windows)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
           cache: true
 
       - name: Install nfpm
-        run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest
+        shell: pwsh
+        run: |
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest
+          Write-Host "nfpm version: $(nfpm --version)"
 
       - name: Build every target and package linux as deb and rpm
+        # One pass: the script starts by clearing build/, so a second call
+        # would discard what the first produced.
         shell: pwsh
         run: .\build.ps1 -all -deb -rpm
 
       - name: Build script tests
+        shell: pwsh
         run: go test -tags scripts -count=1 -timeout 900s ./tests/scripts/
 
+      - name: Verify packages
+        shell: bash
+        run: |
+          fail=0
+          for arch in amd64 arm64; do
+            for ext in deb rpm; do
+              pkg=$(find build/linux -name "*-linux-${arch}.${ext}" -type f)
+              if [ -z "$pkg" ]; then
+                echo "::error::FAIL: ${ext} package not found for linux/${arch}"
+                fail=1
+              else
+                echo "OK: $pkg ($(stat -c%s "$pkg") bytes)"
+              fi
+            done
+          done
+          exit $fail
+
+      - name: Upload build artifacts
+        if: env.KEEP_ARTIFACTS == 'true'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: build-scripts-windows
+          path: build/
+
   # ---------------------------------------------------------------
-  # Build script verification -- macOS (macos-latest)
+  # Build script verification -- macOS.
   # ---------------------------------------------------------------
   build-scripts-macos:
+    name: Build Scripts (macOS)
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -144,7 +225,32 @@ jobs:
           echo "nfpm version: $(nfpm --version)"
 
       - name: Build every target and package linux as deb and rpm
-        run: chmod +x build.sh && ./build.sh -all -deb -rpm
+        # One pass: the script starts by clearing build/, so a second call
+        # would discard what the first produced.
+        run: bash ./build.sh -all -deb -rpm
 
       - name: Build script tests
         run: go test -tags scripts -count=1 -timeout 900s ./tests/scripts/
+
+      - name: Verify packages
+        run: |
+          fail=0
+          for arch in amd64 arm64; do
+            for ext in deb rpm; do
+              pkg=$(find build/linux -name "*-linux-${arch}.${ext}" -type f)
+              if [ -z "$pkg" ]; then
+                echo "::error::FAIL: ${ext} package not found for linux/${arch}"
+                fail=1
+              else
+                echo "OK: $pkg ($(stat -f%z "$pkg") bytes)"
+              fi
+            done
+          done
+          exit $fail
+
+      - name: Upload build artifacts
+        if: env.KEEP_ARTIFACTS == 'true'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: build-scripts-macos
+          path: build/

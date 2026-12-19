@@ -46,8 +46,9 @@ For a quick local build, `./build.sh -native` produces just this machine's
 binary under `build/<os>/`.
 
 > [!NOTE]
-> With no flags, all three scripts build windows/amd64 + linux/amd64. Darwin
-> is always opt-in (`-darwin`, `-native` on a Mac, or `-all`). All builds use
+> With no flags, all three scripts build windows/amd64 + linux/amd64. A platform
+> flag alone builds both architectures, and an architecture flag alone builds all
+> three platforms, darwin included. All builds use
 > `CGO_ENABLED=0` (pure Go).
 
 `-testproviders` and `-testrfc` are excluded from `-testall` because both query
@@ -65,8 +66,12 @@ Build scripts inject version info via ldflags:
 -X github.com/secu-tools/dnsieve/internal/app.buildNumber=42
 ```
 
-Version sources are in `version/version_base.txt` and `version/build_number.txt`.
-The build number auto-increments with each build.
+- `version/version_base.txt` holds the base semantic version (e.g. `1.0.0`).
+- `version/build_number.txt` holds the number the next build or release takes.
+  With 1006 in the file, the build is `1.0.0.1006` and the file becomes 1007.
+  Test and clean actions take no number.
+- Set `VERSION=1.2.3` or `BUILD_NUMBER=42` to override either for one build. A set
+  build number leaves the file unchanged.
 
 ## go install
 

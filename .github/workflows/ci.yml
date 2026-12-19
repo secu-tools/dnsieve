@@ -1,13 +1,12 @@
 # Copyright (c) 2020-2026 Jack L. (Cpt-JackL) (https://jack-l.com)
 # SPDX-License-Identifier: MIT
 name: CI
-run-name: ${{ github.workflow }} - ${{ github.event.head_commit.message }}
 
 on:
   push:
     branches: [main, master, dev]
   pull_request:
-    branches: [main, master]
+    branches: [main, master, dev]
   workflow_dispatch:
 
 permissions:
@@ -21,11 +20,12 @@ jobs:
     name: Smoke Tests
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -40,11 +40,12 @@ jobs:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -59,11 +60,12 @@ jobs:
     name: Integration Tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -78,8 +80,8 @@ jobs:
     name: E2E Tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -94,8 +96,8 @@ jobs:
     name: Fuzz Seed Corpus
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -113,8 +115,8 @@ jobs:
     name: Fuzz Mutation
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -157,14 +159,34 @@ jobs:
           if $FAILED; then exit 1; fi
 
   # ---------------------------------------------------------------
-  # Lint: format, ineffectual assignments, spelling, cognitive complexity
+  # Cross-compile every release target
+  # ---------------------------------------------------------------
+  cross-compile:
+    name: Cross-compile
+    # build.yml already does this on a push; it does not run on pull requests.
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build every target
+        # Invoked through bash so the job does not depend on the executable bit
+        # surviving however the tree reached the runner.
+        run: bash ./build.sh -all
+
+  # ---------------------------------------------------------------
+  # Lint: vet, format, ineffectual assignments, spelling, complexity
   # ---------------------------------------------------------------
   lint:
     name: Lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -172,12 +194,22 @@ jobs:
       - name: Vet
         run: |
           go vet ./...
+          go vet -tags integration ./tests/integration/
+          go vet -tags e2e ./tests/e2e/
+          go vet -tags smoke ./tests/smoke/
           go vet -tags scripts ./tests/scripts/
+          go vet -tags providers ./tests/providers/
+          go vet -tags rfc ./tests/rfc/
 
       - name: Format check
+        shell: bash
         run: |
-          gofmt -l .
-          test -z "$(gofmt -l .)"
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "::error::These files need gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
 
       - name: Install linters
         run: |
@@ -192,10 +224,16 @@ jobs:
         run: misspell -error .
 
       - name: Cognitive complexity
+        shell: bash
         run: |
-          # Check production code only (exclude _test.go files) at threshold 25.
-          # Test helpers and table-driven tests are exempt from this limit.
-          gocognit -over 25 -ignore '_test\.go' ./internal/
+          # Production code only (test helpers and table-driven tests are exempt)
+          # at threshold 25. gocognit exits zero either way, so its output decides.
+          report=$(gocognit -over 25 -ignore '_test\.go' ./internal/)
+          if [ -n "$report" ]; then
+            echo "::error::These functions exceed a cognitive complexity of 25:"
+            echo "$report"
+            exit 1
+          fi
 
   # ---------------------------------------------------------------
   # Vulnerability check (informational -- does not block CI)
@@ -204,8 +242,8 @@ jobs:
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
           cache: true
