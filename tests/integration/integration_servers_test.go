@@ -223,8 +223,8 @@ min_ttl = 0
 		t.Errorf("x.ads.example must be blocked by the second upstream: %v", r)
 	}
 
-	// 3. The silent server has now timed out twice: it is skipped.
-	time.Sleep(timeout)
+	// 3. Once the silent server has timed out twice, it is skipped.
+	time.Sleep(timeout + 500*time.Millisecond)
 	before := silentCalls.Load()
 	r, took = ask(t, port, "b.example.")
 	if firstA(r) != "192.0.2.1" || silentCalls.Load() != before || took > 300*time.Millisecond {
@@ -276,9 +276,12 @@ enabled = false
 			t.Fatalf("query %d: %v", i, r)
 		}
 	}
-	// The losing server's query may still be in flight when the answer is
-	// used; give it a moment before counting.
-	time.Sleep(200 * time.Millisecond)
+	// The losing server's queries may still be in flight when the answer is
+	// used; they arrive within the query timeout.
+	deadline := time.Now().Add(2 * time.Second)
+	for dohCalls.Load()+dotCalls.Load() < 6 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
 	if dohCalls.Load() != 3 || dotCalls.Load() != 3 {
 		t.Errorf("fastest asks every server: doh=%d dot=%d, want 3 each", dohCalls.Load(), dotCalls.Load())
 	}

@@ -168,7 +168,7 @@ func startStaleProxy(t *testing.T, up *fakeUpstream, edit func(*config.Config)) 
 		}
 	})
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
-	if !testutil.WaitForPort("tcp", addr, 5*time.Second) {
+	if !testutil.WaitForDNS(addr, 5*time.Second) {
 		t.Fatalf("proxy did not start on %s", addr)
 	}
 	return addr

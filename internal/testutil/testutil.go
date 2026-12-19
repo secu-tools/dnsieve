@@ -7,6 +7,7 @@ package testutil
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -120,6 +121,29 @@ func WaitForPort(network, addr string, timeout time.Duration) bool {
 	for time.Now().Before(deadline) {
 		if conn, err := net.DialTimeout(network, addr, 100*time.Millisecond); err == nil {
 			conn.Close()
+			return true
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return false
+}
+
+// WaitForDNS polls until the plain DNS server on addr accepts TCP connections
+// and answers over UDP, or timeout passes, and reports whether it did. The two
+// listeners start separately, so an open TCP port does not mean UDP is up. The
+// probe is a DDR query, which DNSieve answers without asking an upstream.
+func WaitForDNS(addr string, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	if !WaitForPort("tcp", addr, timeout) {
+		return false
+	}
+	c := dns.NewClient()
+	c.Transport.ReadTimeout = 200 * time.Millisecond
+	for time.Now().Before(deadline) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		_, _, err := c.Exchange(ctx, Query("_dns.resolver.arpa", dns.TypeSVCB), "udp", addr)
+		cancel()
+		if err == nil {
 			return true
 		}
 		time.Sleep(10 * time.Millisecond)

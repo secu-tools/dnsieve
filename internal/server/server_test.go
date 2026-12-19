@@ -636,7 +636,7 @@ func TestServePlain_UDPQuery(t *testing.T) {
 	}()
 
 	// Wait for server to start
-	time.Sleep(100 * time.Millisecond)
+	waitForDNS(t, fmt.Sprintf("127.0.0.1:%d", port))
 
 	q := makeQuery("example.com", dns.TypeA)
 	q.RecursionDesired = true
@@ -1018,7 +1018,7 @@ func TestServePlain_TCPQuery(t *testing.T) {
 		}
 	}()
 
-	time.Sleep(100 * time.Millisecond)
+	waitForDNS(t, fmt.Sprintf("127.0.0.1:%d", port))
 
 	q := makeQuery("example.com", dns.TypeA)
 	q.RecursionDesired = true
@@ -1068,7 +1068,7 @@ func TestServePlain_IPv6_UDPQuery(t *testing.T) {
 		}
 	}()
 
-	time.Sleep(100 * time.Millisecond)
+	waitForDNS(t, fmt.Sprintf("[::1]:%d", port))
 
 	q := makeQuery("example.com", dns.TypeA)
 	q.RecursionDesired = true
@@ -1387,7 +1387,9 @@ func TestServePlainAddresses_MultiAddress(t *testing.T) {
 		}
 	}()
 
-	time.Sleep(150 * time.Millisecond)
+	for _, addr := range []string{"127.0.0.1", "127.0.0.2"} {
+		waitForDNS(t, fmt.Sprintf("%s:%d", addr, port))
+	}
 
 	for _, addr := range []string{"127.0.0.1", "127.0.0.2"} {
 		target := fmt.Sprintf("%s:%d", addr, port)
@@ -2346,7 +2348,7 @@ func TestServePlain_NonEDNS_NoOPTInResponse(t *testing.T) {
 			t.Logf("ServePlain: %v", err)
 		}
 	}()
-	time.Sleep(50 * time.Millisecond)
+	waitForDNS(t, fmt.Sprintf("127.0.0.1:%d", port))
 
 	// Send a query WITHOUT an OPT record (non-EDNS client).
 	nonEDNSQuery := makeQuery("example.com", dns.TypeA)
@@ -2403,7 +2405,7 @@ func TestServePlain_EDNS_HasOPTInResponse(t *testing.T) {
 			t.Logf("ServePlain: %v", err)
 		}
 	}()
-	time.Sleep(50 * time.Millisecond)
+	waitForDNS(t, fmt.Sprintf("127.0.0.1:%d", port))
 
 	// Send a query WITH an OPT record (EDNS-capable client).
 	ednsQuery := makeQuery("example.com", dns.TypeA)

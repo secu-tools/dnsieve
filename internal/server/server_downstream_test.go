@@ -78,6 +78,14 @@ func waitForTCPPort(t *testing.T, addr string) {
 	t.Fatalf("server at %s did not start within 3s", addr)
 }
 
+// waitForDNS waits until the plain DNS server on addr answers over TCP and UDP.
+func waitForDNS(t *testing.T, addr string) {
+	t.Helper()
+	if !testutil.WaitForDNS(addr, 5*time.Second) {
+		t.Fatalf("server at %s did not answer within 5s", addr)
+	}
+}
+
 // ---- DNS query helpers -------------------------------------------------------
 
 // sendUDPDNSQuery sends a packed DNS message over UDP and returns the response.
@@ -238,10 +246,17 @@ func makeQueryWithOPT(name string, qtype uint16) *dns.Msg {
 	return q
 }
 
-// startPlainListenerOnPort starts ServePlain on 127.0.0.1:<port> in a
-// background goroutine, waits until the TCP socket accepts connections, and
-// registers a cleanup function that cancels the server context.
+// startPlainListenerOnPort runs servePlainOnPort and waits until the server
+// answers over TCP and UDP.
 func startPlainListenerOnPort(t *testing.T, handler *Handler, port int) {
+	t.Helper()
+	servePlainOnPort(t, handler, port)
+	waitForDNS(t, fmt.Sprintf("127.0.0.1:%d", port))
+}
+
+// servePlainOnPort starts ServePlain on 127.0.0.1:<port> in a background
+// goroutine and registers a cleanup function that cancels the server context.
+func servePlainOnPort(t *testing.T, handler *Handler, port int) {
 	t.Helper()
 
 	cfg := config.DefaultConfig()
@@ -258,7 +273,6 @@ func startPlainListenerOnPort(t *testing.T, handler *Handler, port int) {
 			t.Logf("ServePlain stopped: %v", err)
 		}
 	}()
-	waitForTCPPort(t, fmt.Sprintf("127.0.0.1:%d", port))
 }
 
 // startDoTListenerOnPort starts ServeDoT on 127.0.0.1:<port> using the

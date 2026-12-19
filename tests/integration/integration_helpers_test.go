@@ -134,12 +134,12 @@ func startTestServerFamilies(t *testing.T, cfg *config.Config, families []string
 	return 0, nil
 }
 
-// waitForServer probes the given TCP port until it accepts connections or
-// the 3-second deadline is reached.
+// waitForServer waits until the server on port answers over TCP and UDP, for
+// up to 5 seconds.
 func waitForServer(t *testing.T, port int) {
 	t.Helper()
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
-	if !testutil.WaitForPort("tcp", addr, 3*time.Second) {
+	if !testutil.WaitForDNS(addr, 5*time.Second) {
 		t.Logf("warning: server at %s may not be ready", addr)
 	}
 }

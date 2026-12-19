@@ -142,6 +142,9 @@ func TestWaitForSameName_EndToEnd(t *testing.T) {
 		}
 	}
 	wg.Wait()
+	if t.Failed() {
+		return // a query got no reply, so there is nothing to check
+	}
 	if total.Load() != 1 {
 		t.Errorf("upstream queries = %d, want 1", total.Load())
 	}

@@ -107,7 +107,10 @@ func startServer(t *testing.T, cfg *config.Config) context.CancelFunc {
 				logger.Debugf("plain server stopped: %v", serveErr)
 			}
 		}()
-		waitForPort(t, "tcp", fmt.Sprintf("127.0.0.1:%d", cfg.Downstream.Plain.Port))
+		addr := fmt.Sprintf("127.0.0.1:%d", cfg.Downstream.Plain.Port)
+		if !testutil.WaitForDNS(addr, 5*time.Second) {
+			t.Logf("warning: server at %s may not be fully ready", addr)
+		}
 	}
 
 	if cfg.Downstream.DoT.Enabled {

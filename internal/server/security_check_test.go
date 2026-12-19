@@ -84,8 +84,9 @@ func TestSecurity_RefusedClientGetsNoReply(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.AccessControl.Allow = []string{"10.0.0.0/8"} // loopback not allowed
 	port := testutil.FreePort(t)
-	startPlainListenerOnPort(t, securityHandler(cfg), port)
+	servePlainOnPort(t, securityHandler(cfg), port)
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	waitForTCPPort(t, addr) // it never answers this client, so waitForDNS cannot be used
 
 	q := makeQueryWithOPT("localhost.", dns.TypeA)
 	if err := q.Pack(); err != nil {
