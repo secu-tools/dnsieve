@@ -82,6 +82,14 @@ func FuzzResolveWithMockResponses(f *testing.F) {
 		f.Add(sf.Data)
 	}
 
+	// Seed with SERVFAIL carrying EDE 15 (Blocked), which is a block
+	sfBlocked := dnsmsg.NewReply(q)
+	sfBlocked.Rcode = dns.RcodeServerFailure
+	sfBlocked.Pseudo = append(sfBlocked.Pseudo, &dns.EDE{InfoCode: dns.ExtendedErrorBlocked})
+	if err := sfBlocked.Pack(); err == nil {
+		f.Add(sfBlocked.Data)
+	}
+
 	// Seed with normal response
 	normal := dnsmsg.NewReply(q)
 	normal.Answer = append(normal.Answer, &dns.A{
@@ -128,10 +136,12 @@ func FuzzResolveWithMockResponses(f *testing.F) {
 		if result.Blocked && result.BestResponse == nil {
 			t.Error("a blocked result must carry a response")
 		}
-		// Blocked and ServFail cannot both be true simultaneously
+		// With the default signals, only a blocking EDE code makes a
+		// SERVFAIL a block.
 		if result.Blocked && result.BestResponse != nil &&
-			result.BestResponse.Rcode == dns.RcodeServerFailure {
-			t.Error("result cannot be both blocked and SERVFAIL")
+			result.BestResponse.Rcode == dns.RcodeServerFailure &&
+			!strings.HasPrefix(result.BlockSignal, dnsmsg.SignalPrefixEDE) {
+			t.Errorf("SERVFAIL blocked by signal %q, want an EDE code", result.BlockSignal)
 		}
 		// Nothing usable must never be marked cacheable.
 		if result.BestResponse == nil && result.Cacheable {
