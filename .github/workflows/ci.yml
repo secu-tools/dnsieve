@@ -1,6 +1,8 @@
 # Copyright (c) 2020-2026 Jack L. (Cpt-JackL) (https://jack-l.com)
 # SPDX-License-Identifier: MIT
 name: CI
+# A one-line commit message shows in full, a longer one as the branch name.
+run-name: ${{ github.workflow }} - ${{ contains(github.event.head_commit.message, fromJSON('"\n"')) && github.ref_name || github.event.head_commit.message || github.event.pull_request.title || github.ref_name }}
 
 on:
   push:
@@ -212,6 +214,9 @@ jobs:
           fi
 
       - name: Install linters
+        env:
+          # These tools can need a newer Go than this project uses.
+          GOTOOLCHAIN: auto
         run: |
           go install github.com/gordonklaus/ineffassign@latest
           go install github.com/client9/misspell/cmd/misspell@latest
@@ -249,6 +254,9 @@ jobs:
           cache: true
 
       - name: Install govulncheck
+        env:
+          # These tools can need a newer Go than this project uses.
+          GOTOOLCHAIN: auto
         run: go install golang.org/x/vuln/cmd/govulncheck@latest
 
       - name: Run govulncheck
