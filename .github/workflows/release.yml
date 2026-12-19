@@ -209,6 +209,9 @@ jobs:
           echo "version    : ${{ needs.resolve-version.outputs.full_version }}"
 
       - name: Install nfpm for deb/rpm packaging
+        env:
+          # These tools can need a newer Go than this project uses.
+          GOTOOLCHAIN: auto
         run: |
           go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest
           echo "nfpm version: $(nfpm --version)"
