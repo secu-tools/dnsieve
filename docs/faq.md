@@ -35,10 +35,9 @@ No. DNSieve is a forwarding proxy and does not validate DNSSEC signatures. Howev
   signed records even when the client did not request DNSSEC.
 - When multiple upstreams respond, DNSieve prefers a DNSSEC response (RRSIG or
   AD=1) over an unsigned one.
-- DNSSEC-aware and other clients share cache entries; each gets only the
-  records it asked for.
+- Signatures and proofs are passed through for validating clients.
 
-See [docs/protocol.md -- DO Bit](protocol.md#do-bit-rfc-3225) for full details.
+See [DO Bit](protocol.md#do-bit-rfc-3225).
 
 **Q: Is DNSieve a recursive resolver?**
 
@@ -47,11 +46,10 @@ forwards every query to the configured upstream resolvers and returns their answ
 
 **Q: Why is the default port 5353 instead of 53?**
 
-Port 53 requires elevated privileges (root/Administrator) on most operating
-systems. DNSieve defaults to 5353 so it can run without special permissions during
-development and testing. To use the standard port, change `port = 5353` to
-`port = 53` in your config and ensure DNSieve has the required privileges (see
-[docs/files.md](files.md)).
+Port 53 needs elevated privileges on most systems, so DNSieve defaults to
+5353 and runs without them. To use 53, set `port = 53` under
+`[downstream.plain]` and grant the privilege
+([how](troubleshooting.md#permission-denied-binding-to-port-53)).
 
 **Q: How does block-consensus work?**
 
@@ -63,20 +61,27 @@ the full algorithm.
 
 **Q: What does a "blocked" response look like to clients?**
 
-The response format depends on `blocking.mode` in config. The default `"null"`
-mode returns NOERROR with 0.0.0.0 (A queries) or :: (AAAA queries) and an EDE
-option with InfoCode 15 (Blocked) per RFC 8914. Connections fail immediately with
-"connection refused". See [docs/protocol.md -- Blocked Response Format](protocol.md#blocked-response-format)
-and [docs/configuration.md -- Blocking Mode](configuration.md#blocking-mode).
+The default `"null"` mode returns NOERROR with 0.0.0.0 (A) or :: (AAAA), so
+connections fail at once. Other modes and the optional Extended DNS Error:
+[Blocking Mode](configuration.md#blocking-mode) and
+[Blocked Response Format](protocol.md#blocked-response-format).
 
-**Q: What is `min_wait_ms` and why does it exist?**
+**Q: How long does DNSieve wait for the upstreams?**
 
-Without a minimum wait, a fast non-blocking upstream could respond before a slower
-blocking upstream has a chance to reply, and the blocked domain would be served.
-`min_wait_ms` (default: 200 ms) forces DNSieve to wait at least that long before
-accepting an early result, giving all blocking upstreams enough time to respond.
-Set it high enough that your slowest blocking upstream can respond, but no higher
-than necessary to keep latency low.
+A block is returned as soon as any upstream sends one. An allowed answer waits
+for every upstream, up to `upstream_settings.timeout_ms` (default: 2000 ms), so a
+fast upstream that allows a domain can never win over a slower one that blocks
+it. An upstream that misses the timeout is skipped for that query and the answer
+is not cached. See
+[docs/configuration.md -- Timeout](configuration.md#timeout-timeout_ms).
+
+**Q: What happened to `min_wait_ms`?**
+
+It was removed in v1.4.0. It only limited how long an early block could end the
+wait: a block that arrived after it waited for the slowest upstream. A block now
+ends the wait whenever it arrives, and `timeout_ms` alone bounds the wait. A
+config file that still sets it gets a "Deprecated setting" warning; delete the
+line.
 
 **Q: How many upstream servers should I configure?**
 
@@ -85,6 +90,24 @@ coverage but increase startup time (each is speed-tested at launch) and add a
 small amount of base latency to every query. DNSieve emits a warning if you
 configure more than three.
 
+**Q: How do I reduce the number of upstream queries?**
+
+- Don't list the same provider twice as separate upstreams (say its DoH and
+  DoT addresses): every lookup would query both. List them as
+  [several servers of one upstream](configuration.md#several-servers-for-one-provider-servers-strategy)
+  instead; a lookup then queries one of them, and the other takes over when it
+  fails.
+- Keep the [cache](caching.md) on: a cache hit sends no query at all.
+- Keep `blocking.block_all_types` on (the default): once a name is blocked
+  for A, AAAA or HTTPS, its other types are answered as blocked without a
+  query. Turn on `blocking.wait_for_same_name` too to save the AAAA and HTTPS
+  lookups a browser sends with A, at the cost of some latency for names that
+  are not blocked
+  ([details](configuration.md#a-block-applies-to-the-whole-name)).
+- Names reserved for local use (`localhost`, `local`, `home.arpa`, reverse
+  lookups of private addresses) are answered by DNSieve itself
+  ([local zones](configuration.md#local-zones)) and never reach a provider.
+
 **Q: Does DNSieve support serving DoH or DoT to clients?**
 
 Yes. Enable the `[downstream.dot]` and/or `[downstream.doh]` listeners in your
@@ -92,54 +115,48 @@ config and provide a TLS certificate under `[downstream.tls]`. DoH can also run 
 HTTP mode (`use_plaintext_http = true`) behind a reverse proxy. See
 [docs/configuration.md -- Downstream Listeners](configuration.md#downstream-listeners).
 
-**Q: Can I whitelist a domain so it is never blocked?**
+**Q: Can I always allow, or always block, a domain myself?**
 
-Yes, using the `[whitelist]` config section. Enable it, point `list_files` at
-one or more plain-text files containing domains (one per line), and set a
-non-blocking resolver for whitelist lookups. Whitelisted domains completely
-bypass the blocking upstreams.
+Yes. Names in the [whitelist](configuration.md#whitelist) skip the blocking
+upstreams and go to a non-blocking resolver; names in the
+[blacklist](configuration.md#blacklist) are blocked without asking any
+upstream. Both are off by default and read plain-text list files with
+wildcards (`*.example.com`) and hot reload.
 
-```toml
-[whitelist]
-enabled = true
-list_files = ["/etc/dnsieve/whitelist.txt"]
-resolver_address = "https://1.1.1.1/dns-query"
-resolver_protocol = "doh"
+**Q: How do I stop Firefox or iCloud Private Relay from bypassing DNSieve?**
+
+Both check a name first and switch to their own encrypted DNS unless the
+network says no. Add the names to the blacklist:
+
+```
+use-application-dns.net
+mask.icloud.com
+mask-h2.icloud.com
 ```
 
-**Q: Can I blacklist (locally block) domains without relying on upstream filtering?**
+- `use-application-dns.net` is Mozilla's canary domain: Firefox then keeps
+  its default DoH off. Users who turned DoH on themselves are not affected.
+- `mask.icloud.com` and `mask-h2.icloud.com` are the names Apple documents
+  for networks that must see DNS traffic. Apple devices then show that
+  Private Relay is off for this network.
 
-Yes, using the `[blacklist]` config section. Blacklisted domains are blocked
-locally before any cache or upstream lookup, returning the same blocked
-response as upstream-detected blocks (configured via `[blocking]`).
-
-```toml
-[blacklist]
-enabled = true
-list_files = ["/etc/dnsieve/blacklist.txt"]
-```
-
-**Q: Does the whitelist/blacklist support wildcards?**
-
-Yes -- entries in list files use the same format:
-- `example.com` -- exact match only
-- `*.example.com` -- all subdomains (and `example.com` itself)
-
-The wildcard base must contain at least one dot: TLD-wide entries like
-`*.fr` and the bare `*` do not match everything (see
-[configuration.md -- Domain Matching](configuration.md#domain-matching)).
+Firefox and Apple only treat NXDOMAIN or an empty answer as "no". The
+default `blocking.mode = "null"` answers 0.0.0.0, which they take as "yes",
+so this works only with `mode = "nxdomain"` or `"nodata"`. Chrome and Edge
+have no canary: they upgrade only to the DoH of the resolver they already
+use, and DDR (`[ddr]`) lets them upgrade to DNSieve itself. Apps that use a
+resolver's IP address directly need a firewall rule.
 
 **Q: How does the cache background refresh work?**
 
-When a cached entry's remaining TTL falls below `renew_percent` (default 10%)
-and a client requests that domain, DNSieve returns the cached result immediately
-and re-queries upstreams in the background. This keeps frequently used entries
-fresh without adding latency. See [docs/caching.md -- Background Refresh](caching.md#background-refresh) for full details.
+When a client asks for an entry with less than `renew_percent` (default 10%)
+of its TTL left, DNSieve answers from the cache and refreshes it in the
+background. See [Background Refresh](caching.md#background-refresh).
 
 **Q: Do I need to restart DNSieve to change the config?**
 
-Yes. The configuration is loaded once at startup. Edit the config file and restart
-the process (or service) for changes to take effect.
+Yes, for `config.toml`. Whitelist and blacklist files reload on their own
+([hot reload](configuration.md#hot-reload)).
 
 **Q: Can I run multiple DNSieve instances on the same machine?**
 
@@ -149,10 +166,9 @@ instance gets a distinct service name.
 
 **Q: Does DNSieve support IPv6?**
 
-Yes. The default `listen_addresses = ["0.0.0.0", "::"]` binds to both IPv4 and
-IPv6 interfaces simultaneously. DNSieve also forwards AAAA queries and blocks
-AAAA answers according to the configured `blocking.mode` (default: `"null"`,
-which returns `::` for blocked AAAA queries).
+Yes. The default `listen_addresses = ["0.0.0.0", "::"]` listens on both, and
+upstreams can be reached over either
+([IPv4 and IPv6](configuration.md#ipv4-and-ipv6-listening)).
 
 **Q: How do I test that blocking is working?**
 
@@ -173,19 +189,13 @@ Run the built-in speed test:
 
 ```bash
 ./dnsieve --speed
-# Or test with specific domains:
-./dnsieve --speed example.com,example.net,example.org
-# Or choose record types per domain:
+./dnsieve --speed example.com,example.net
 ./dnsieve --speed example.com/TXT+NS,isitblocked.org
 ```
 
-When no domains are supplied, DNSieve queries 10 built-in domains.
-The full list is printed at the start of the test. Results include
-average, min, and max latency per upstream and a per-domain breakdown
-in table form.
-
-Each domain is queried for A and AAAA by default. To pick types, add `/`
-and the types joined with `+`, e.g. `example.com/SOA+NS+TXT`.
+Without domains it queries 10 built-in ones, for A and AAAA unless a domain
+names its types after `/`. It prints latency per upstream and per domain,
+the block signal each upstream matched, and the TLS each negotiated.
 
 **Q: Does DNSieve log which domains are blocked?**
 

@@ -378,7 +378,9 @@ func TestClientReply_RRSIGQueryResolved(t *testing.T) {
 	// client without DO gets the RRSIGs it asked for, but no other DNSSEC
 	// records in the Authority and Additional sections.
 	up := &recordingUpstream{answer: signedReferralAnswer}
-	h := newRecordingHandler(t, nil, up)
+	// The answer's glue is for an MX record the RRSIG query does not get,
+	// which scrubbing would remove; this test is about DNSSEC stripping.
+	h := newRecordingHandler(t, func(c *config.Config) { c.QueryHandling.ScrubResponses = false }, up)
 
 	query := makeQuery("signed.example.com", dns.TypeRRSIG)
 	if acceptMsg(query) != dns.MsgAccept {
@@ -461,12 +463,12 @@ func TestBuildQueryFromJSONParams_CDFlag(t *testing.T) {
 		{"&cd=1", true}, {"&cd=true", true}, {"&cd=TRUE", true}, {"&cd=t", true}, {"&cd=yes", true},
 		{"&cd=0", false}, {"&cd=false", false}, {"&cd=", false}, {"", false},
 	} {
-		wire, status, msg := buildQueryFromJSONParams(httptest.NewRequest("GET", "/dns-query?name=example.com&type=A"+tc.param, nil).URL.Query())
+		wire, status, msg := bare(buildQueryFromJSONParams(httptest.NewRequest("GET", "/dns-query?name=example.com&type=A"+tc.param, nil).URL.Query()))
 		if status != http.StatusOK {
 			t.Fatalf("%q: status %d (%s)", tc.param, status, msg)
 		}
 		q := new(dns.Msg)
-		q.Data = wire
+		dnsmsg.SetWire(q, wire)
 		if err := q.Unpack(); err != nil {
 			t.Fatalf("%q: unpack: %v", tc.param, err)
 		}
@@ -478,9 +480,9 @@ func TestBuildQueryFromJSONParams_CDFlag(t *testing.T) {
 
 func TestBuildQueryFromJSONParams_DOFlagSpellings(t *testing.T) {
 	for _, v := range []string{"t", "yes", "TRUE", " 1 "} {
-		wire, _, _ := buildQueryFromJSONParams(httptest.NewRequest("GET", "/dns-query?name=example.com&do="+neturl.QueryEscape(v), nil).URL.Query())
+		wire, _, _ := bare(buildQueryFromJSONParams(httptest.NewRequest("GET", "/dns-query?name=example.com&do="+neturl.QueryEscape(v), nil).URL.Query()))
 		q := new(dns.Msg)
-		q.Data = wire
+		dnsmsg.SetWire(q, wire)
 		if err := q.Unpack(); err != nil || !q.Security {
 			t.Errorf("do=%q: DO not set (err %v)", v, err)
 		}
@@ -508,12 +510,12 @@ func TestBuildQueryFromJSONParams_ECS(t *testing.T) {
 		// Encoded, so "%eth0" and "/" reach the handler as written.
 		params := neturl.Values{"name": {"example.com"}, "type": {"A"}, "edns_client_subnet": {tc.value}}
 		url := "/dns-query?" + params.Encode()
-		wire, status, msg := buildQueryFromJSONParams(httptest.NewRequest("GET", url, nil).URL.Query())
+		wire, status, msg := bare(buildQueryFromJSONParams(httptest.NewRequest("GET", url, nil).URL.Query()))
 		if status != http.StatusOK {
 			t.Fatalf("%s: status %d (%s)", url, status, msg)
 		}
 		q := new(dns.Msg)
-		q.Data = wire
+		dnsmsg.SetWire(q, wire)
 		if err := q.Unpack(); err != nil {
 			t.Fatalf("%s: unpack: %v", url, err)
 		}
@@ -613,7 +615,7 @@ func TestDoH_VaryAcceptOnEveryReply(t *testing.T) {
 	if err := q.Pack(); err != nil {
 		t.Fatal(err)
 	}
-	wirePost := httptest.NewRequest(http.MethodPost, "/dns-query", bytes.NewReader(append([]byte(nil), q.Data...)))
+	wirePost := httptest.NewRequest(http.MethodPost, "/dns-query", bytes.NewReader(append([]byte(nil), dnsmsg.Wire(q)...)))
 	wirePost.Header.Set("Content-Type", "application/dns-message")
 	jsonGet := httptest.NewRequest(http.MethodGet, "/dns-query?name=vary.example.com&type=A", nil)
 	jsonGet.Header.Set("Accept", "application/dns-json")

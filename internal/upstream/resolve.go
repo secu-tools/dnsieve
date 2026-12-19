@@ -58,7 +58,7 @@ type hostResolver struct {
 
 	mu          sync.Mutex
 	currentAddr string        // current "ip:port" or "host:port" fallback
-	expiresAt   time.Time     // when the cached address is considered stale
+	expiresAt   time.Time     // when the cached address expires
 	totalDur    time.Duration // full interval for renewal-threshold maths
 	refreshing  bool          // a refresh (sync or background) is in progress
 }
@@ -149,7 +149,7 @@ func (h *hostResolver) setExpiry(ttl uint32, mode int) {
 //     synchronous re-resolution is performed (blocks up to 5 s). A refreshing
 //     flag prevents concurrent callers from issuing duplicate DNS queries.
 //   - If the cached address has expired but a refresh is already in progress,
-//     the (stale) cached address is returned immediately; the caller can still
+//     the expired cached address is returned immediately; the caller can still
 //     connect, and the refresh will update the address when it completes.
 func (h *hostResolver) Addr() string {
 	h.mu.Lock()
@@ -159,7 +159,7 @@ func (h *hostResolver) Addr() string {
 
 	if expired && !h.refreshing {
 		// Mark in-progress before releasing the lock so concurrent callers
-		// fall through to the "stale but refreshing" path below.
+		// fall through to the "expired but refreshing" path below.
 		h.refreshing = true
 		h.mu.Unlock()
 		return h.doRefresh()

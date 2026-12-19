@@ -20,8 +20,8 @@ response plus metadata (expiry, Blocked / Whitelisted / DNSSEC flags).
   callers can never mutate the cache.
 - **Proactive refresh**: a background goroutine re-queries upstreams before
   an entry expires.
-- **Memory-bounded**: at `max_entries`, the entry closest to expiry is
-  evicted (TTL-priority, not LRU).
+- **Memory-bounded**: at `max_entries`, an expired entry is evicted if there
+  is one, otherwise a rarely used one (see [Eviction Policy](#eviction-policy)).
 
 ### Memory sizing
 
@@ -71,10 +71,16 @@ Example: `example.com./A/IN`, or `example.com./A/IN/CD` for a CD=1 query.
 
 How long DNSieve keeps an entry:
 
-- **Normal responses**: `cached_ttl = max(min(all Answer/Authority TTLs), min_ttl)`.
+- **Normal responses**: `cached_ttl = max(min(all Answer/Authority TTLs, 7 days), min_ttl)`.
   Responses without such records (e.g. NODATA without an SOA) use `min_ttl`.
+  The 7-day cap (604800 seconds) is RFC 8767 section 4: a record TTL with
+  the high-order bit set counts as a large positive value, then is capped.
 - **Blocked responses**: always cached for `blocked_ttl`, regardless of the
   upstream TTL. (Local blacklist hits bypass the cache entirely; see below.)
+  With `blocking.block_all_types` (the default), a block also stores one
+  entry for the whole name (per CD bit, like every entry), which answers its
+  other record types as blocked for `blocked_ttl` (see
+  [configuration](configuration.md#a-block-applies-to-the-whole-name)).
 - A lifetime of 0 means the response is not cached.
 
 The cache keeps upstream TTLs unchanged. What clients get:
@@ -88,17 +94,16 @@ The cache keeps upstream TTLs unchanged. What clients get:
 
 > [!TIP]
 > `min_ttl` stops short CDN TTLs from causing bursts of upstream queries;
-> `client_min_ttl` does the same for clients. Too high serves stale data.
+> `client_min_ttl` does the same for clients. Too high serves outdated data.
 
 ## Eviction Policy
 
-When the cache is full and a new entry arrives:
+When the cache is full and a new entry arrives, an expired entry is removed
+if there is one, otherwise one that is rarely asked for. Names clients keep
+asking for stay cached, whatever their TTL.
 
-1. A linear scan removes the first expired entry found, if any.
-2. Otherwise the entry with the smallest `ExpiresAt` is removed.
-
-This is TTL-priority eviction, not LRU: entries about to expire anyway are
-sacrificed before long-lived records.
+Eviction only happens when the cache is full: the `evicted` counter in the
+[statistics report](logging.md) shows whether it ever is.
 
 ## Background Refresh
 
@@ -107,13 +112,76 @@ its TTL remaining, DNSieve re-queries upstreams in the background while the
 cached answer is returned immediately. Example: `renew_percent = 10` with a
 300-second TTL triggers a refresh when under 30 seconds remain.
 
-- **Deduplicated**: at most one refresh goroutine per cache key.
+- **Deduplicated**: at most one refresh goroutine per cache key. A refresh
+  also joins a client lookup already in flight for the same key, and client
+  misses join a refresh's (see below).
 - **Path-aware**: whitelisted domains are refreshed via the whitelist
   resolver (entry stays `Whitelisted=true`); all others go through the
   normal fan-out with block-consensus.
 - **Safe**: the result is committed only when cacheable (all upstreams
   responded, no NXDOMAIN disagreement). On failure or SERVFAIL the old
-  entry keeps serving until it expires.
+  entry keeps serving until it expires. With serve-stale on, the failure
+  also starts the failure recheck window (see below).
+
+## Serve-Stale (RFC 8767)
+
+With `serve_stale = true` (the default), an answer that has expired is kept for up to
+`stale_max_age` seconds. It is served only when the upstreams cannot give a
+fresh one; normal queries are unaffected.
+
+When the cache has nothing fresh for a query, DNSieve asks the upstreams as
+usual. It falls back to the expired entry when:
+
+- **The upstreams fail**: every upstream errors or times out, or the lookup
+  is not usable (SERVFAIL, REFUSED, FORMERR and other rcodes that are
+  neither NOERROR nor NXDOMAIN, or an NXDOMAIN disagreement). The failed
+  lookup leaves the entry as it was (section 4).
+- **The client response timer runs out** (`stale_client_timeout_ms`, off
+  when 0): the client gets the expired entry instead of waiting, and the
+  lookup carries on in the background; its answer is cached when it arrives
+  (sections 5 and 7). Without an expired entry the client waits as usual.
+- **A recent lookup failed** (`stale_recheck`, default 30 seconds): the
+  expired entry is served at once and the upstreams are not asked again for
+  that name until the window passes (section 5). A failed background
+  refresh starts the window too.
+- **The [lookup limit](configuration.md#lookup-limit-max_concurrent_lookups)
+  is reached**: the expired entry is served instead of SERVFAIL. This is
+  not an upstream failure, so it starts no recheck window.
+
+A stale reply:
+
+- carries the cached records with every TTL set to `stale_ttl` (default 30,
+  never 0; section 4). `client_min_ttl`, `client_blocked_ttl` and
+  `negative_min_ttl` do not apply to it. DoH `max-age` is the same value.
+- carries Extended DNS Error 3 (Stale Answer), or 19 (Stale NXDOMAIN Answer)
+  for a cached NXDOMAIN (RFC 8914), when the client sent EDNS.
+- has AD cleared: the data was validated when cached, not now.
+- keeps a blocked entry blocked: an expired block is served as a stale
+  block, so blocked names stay blocked while the upstreams are down.
+
+An expired entry is never used:
+
+- when the query has RD (Recursion Desired) cleared (section 5);
+- when any of its answer or authority records had a TTL of 0, even if
+  `min_ttl` kept it cached (section 7);
+- once it has been expired for longer than `stale_max_age` (section 5); it
+  is then removed;
+- by the whitelist path unless the whitelist resolver stored it, and by the
+  normal path unless the normal upstreams stored it.
+
+An NXDOMAIN from the upstreams is an answer, not a failure: it replaces the
+cached data (section 4).
+
+Settings and defaults: [configuration.md](configuration.md#cache). RFC 8767 suggests a maximum stale timer of 1 to 3 days and a client response
+timer of 1.8 seconds. The recheck timer is capped at 5 minutes (RFC 2308
+section 7); below 30 seconds DNSieve warns. A client response timer at or
+above the upstream `timeout_ms` never fires, and DNSieve warns about that
+too.
+
+An entry kept for serve-stale still uses a slot: with a full cache it is
+evicted before any live entry, so serve-stale does not push out answers
+still in use. In the [statistics report](logging.md) stale replies count as
+cache misses and appear as `stale` (and `blocked stale`).
 
 ## Whitelist Caching Design
 
@@ -122,9 +190,9 @@ Whitelist-resolved responses live in the same cache, distinguished by the
 invalidation pass.
 
 On the whitelist path the cache is checked first. A hit is served only when
-`entry.Whitelisted == true`; any other entry (e.g. a stale blocked entry not
-yet invalidated after a reload) is ignored and the whitelist resolver is
-queried, overwriting the stale entry. If a stored entry fails to unpack, a
+`entry.Whitelisted == true`; any other entry (e.g. an outdated blocked entry
+not yet invalidated after a reload) is ignored and the whitelist resolver is
+queried, overwriting the outdated entry. If a stored entry fails to unpack, a
 warning is logged and the resolver is queried fresh.
 
 ## Cache Invalidation on Whitelist Hot-Reload
@@ -158,20 +226,51 @@ response.
 
 ## Blacklist and Cache
 
-Locally-blacklisted domains bypass the cache in both directions: no read (a
-stale non-blocked entry can never override the blacklist) and no write
+Locally-blacklisted domains bypass the cache in both directions: no read (an
+outdated non-blocked entry can never override the blacklist) and no write
 (blacklist edits take effect on the next query without any cache flush).
 The per-query cost is one O(1) hash lookup.
 
 If you want blocked domains cached, use upstream-level blocking instead --
 upstream block responses ARE cached with `blocked_ttl`.
 
+## Sharing Identical Upstream Lookups
+
+On a cache miss DNSieve asks every upstream. When several clients ask for
+the same uncached name at the same moment, only the first query asks the
+upstreams; the others wait for its answer and each gets a copy. That
+happens when a popular entry expires, when a client retries while a slow
+upstream is still answering, and after a restart or cache flush.
+
+- **Same question only**: queries share a lookup when they have the same
+  cache key (name, type, class, CD bit and, in ECS `forward` mode, client
+  subnet) and would send the same upstream query (a client asking for NSID
+  in `forward` mode gets its own lookup). A and AAAA for one name are
+  separate.
+- **Short-lived**: a lookup is shared only while it is in flight, at most
+  the upstream timeout. It is not a second cache: once the answers arrive,
+  the first query caches the result as usual and the lookup is forgotten.
+- **Per-client replies**: every client gets its own copy of the answer, with
+  its own ID, question spelling, TTLs and EDNS options. A shared block is
+  turned into each client's own blocked reply.
+- **Whitelist too**: identical whitelisted misses share one whitelist
+  resolver query. One client disconnecting does not cancel a shared query.
+- **Counted**: the [statistics report](logging.md#statistics-report) shows
+  `lookups shared` and the upstream queries saved; in JSON mode a client
+  answered this way has `decision.shared = true`.
+- **Limited**: only lookups that actually ask the upstreams count toward the
+  [lookup limit](configuration.md#lookup-limit-max_concurrent_lookups);
+  queries that share one do not.
+
 ## Thread Safety
 
-A single `sync.RWMutex` protects the entry map: read lock for `Get`, write
-lock for `Put`, `Flush`, and `InvalidateIf`. In-flight background refreshes
-are tracked in a separate lock-free `sync.Map`. Concurrent `Put` calls for
-the same key are safe -- last writer wins with a complete entry.
+A single `sync.RWMutex` protects the entry map, the expiry heap and the
+eviction state: read lock for `Get`, write lock for `Put`, `Flush`, and
+`InvalidateIf`. In-flight background refreshes are tracked in a separate
+lock-free `sync.Map`. Concurrent `Put` calls for
+the same key are safe -- last writer wins with a complete entry. Statistics
+counters (inserted, evicted, expired, invalidated, refreshes started) are
+atomic and need no lock.
 
 ## Edge Cases
 
@@ -187,17 +286,17 @@ the same key are safe -- last writer wins with a complete entry.
   `cache.enabled = false`.
 - **`renew_percent = 0`**: no background refresh; entries expire and the next
   query goes upstream.
-
-> [!WARNING]
-> A bare `*` does NOT match all domains in either list -- it only matches a
-> query literally named `*`. Use explicit `*.domain.tld` wildcards, or a
-> non-blocking upstream if you want to disable blocking.
+- **Serve-stale off**: an expired entry is removed when it is next looked up
+  (or evicted), and a failed lookup gives SERVFAIL as before.
 
 ## Diagnostic Logging
 
 Set `log_level_stdout = "debug"` (or `log_level_file`) to see per-query cache
 activity: hits with `ttl=`/`rtl=` (original/remaining seconds), misses,
-background-refresh start/success/failure, and stale-entry warnings.
+background-refresh start/success/failure, stale answers (with how long the
+entry has been expired and why it was served), and warnings for entries that
+fail to unpack. A stale answer served because every upstream failed is also
+logged as a warning.
 Whitelist reload invalidation logs the removed-entry count at info level
 when non-zero.
 

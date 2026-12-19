@@ -9,7 +9,6 @@ import (
 	"bytes"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
@@ -20,6 +19,7 @@ import (
 	"codeberg.org/miekg/dns"
 	"codeberg.org/miekg/dns/dnsutil"
 
+	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 	"github.com/secu-tools/dnsieve/internal/testutil"
 )
 
@@ -35,7 +35,6 @@ protocol = "doh"
 
 [upstream_settings]
 timeout_ms = 5000
-min_wait_ms = 200
 %s
 [downstream.plain]
 enabled = true
@@ -69,7 +68,6 @@ protocol = "doh"
 
 [upstream_settings]
 timeout_ms = 5000
-min_wait_ms = 200
 %s
 [downstream.tls]
 cert_base64 = %q
@@ -111,7 +109,7 @@ func doHPost(t *testing.T, dohPort int, name string, qtype uint16) *dns.Msg {
 		if err := msg.Pack(); err != nil {
 			t.Fatalf("pack DoH query: %v", err)
 		}
-		req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(msg.Data))
+		req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(dnsmsg.Wire(msg)))
 		if err != nil {
 			t.Fatalf("create DoH request: %v", err)
 		}
@@ -132,7 +130,7 @@ func doHPost(t *testing.T, dohPort int, name string, qtype uint16) *dns.Msg {
 				t.Logf("DoH POST %s (attempt %d/%d): HTTP %d", name, attempt, maxAttempts, httpResp.StatusCode)
 			} else {
 				result := new(dns.Msg)
-				result.Data = body
+				dnsmsg.SetWire(result, body)
 				if err := result.Unpack(); err != nil {
 					t.Fatalf("unpack DoH response: %v", err)
 				}
@@ -171,36 +169,8 @@ func doTQueryOnce(t *testing.T, addr string, name string, qtype uint16, tlsCfg *
 
 	msg := dnsutil.SetQuestion(new(dns.Msg), dnsutil.Fqdn(name), qtype)
 	msg.RecursionDesired = true
-	if err := msg.Pack(); err != nil {
-		t.Fatalf("pack DoT query: %v", err)
-	}
-
-	// RFC 7858: 2-byte big-endian length prefix.
-	frame := make([]byte, 2+len(msg.Data))
-	binary.BigEndian.PutUint16(frame[:2], uint16(len(msg.Data)))
-	copy(frame[2:], msg.Data)
-
 	conn.SetDeadline(time.Now().Add(20 * time.Second)) //nolint:errcheck
-	if _, err := conn.Write(frame); err != nil {
-		return nil, err
-	}
-
-	var respLen uint16
-	if err := binary.Read(conn, binary.BigEndian, &respLen); err != nil {
-		return nil, err
-	}
-
-	respData := make([]byte, respLen)
-	if _, err := io.ReadFull(conn, respData); err != nil {
-		return nil, err
-	}
-
-	result := new(dns.Msg)
-	result.Data = respData
-	if err := result.Unpack(); err != nil {
-		t.Fatalf("DoT unpack: %v", err)
-	}
-	return result, nil
+	return testutil.ExchangeStream(conn, msg)
 }
 
 // doTQuery sends a DNS query over DoT using a raw TLS connection with the
@@ -282,7 +252,7 @@ func TestSmoke_DoH_ContentType(t *testing.T) {
 	}
 
 	url := fmt.Sprintf("http://127.0.0.1:%d/dns-query", dohPort)
-	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(msg.Data))
+	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(dnsmsg.Wire(msg)))
 	if err != nil {
 		t.Fatalf("build request: %v", err)
 	}
@@ -347,7 +317,6 @@ protocol = "doh"
 
 [upstream_settings]
 timeout_ms = 5000
-min_wait_ms = 200
 %s
 [downstream.tls]
 cert_base64 = %q

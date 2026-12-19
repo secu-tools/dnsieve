@@ -64,6 +64,7 @@ func serveDoTAddresses(ctx context.Context, handler *Handler, addrs []string, po
 			Handler:           ph,
 			MsgAcceptFunc:     acceptMsg,
 			IdleTimeout:       clientIdleTimeout(handler.cfg),
+			ListenFunc:        handler.limitListener,
 			NotifyStartedFunc: func(_ context.Context) { close(ready) },
 		}
 

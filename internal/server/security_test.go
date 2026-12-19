@@ -12,6 +12,7 @@ import (
 
 	"codeberg.org/miekg/dns"
 
+	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 	"github.com/secu-tools/dnsieve/internal/logging"
 )
 
@@ -22,7 +23,7 @@ func TestReadDOHWireQuery_POST_BodyLimit(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/dns-query", bytes.NewReader(body))
 	r.Header.Set("Content-Type", "application/dns-message")
 
-	wire, status, msg := readDOHWireQuery(r)
+	wire, status, msg := bare(readDOHQuery(r))
 	if status != http.StatusOK {
 		t.Fatalf("status=%d msg=%q, want 200", status, msg)
 	}
@@ -58,7 +59,7 @@ func TestParseQueryType_Bounds(t *testing.T) {
 // rejected with a client error.
 func TestBuildQueryFromJSONParams_InvalidType(t *testing.T) {
 	r := httptest.NewRequest(http.MethodGet, "/dns-query?name=example.com&type=not-a-valid-type", nil)
-	_, status, _ := buildQueryFromJSONParams(r.URL.Query())
+	_, status, _ := bare(buildQueryFromJSONParams(r.URL.Query()))
 	if status != http.StatusBadRequest {
 		t.Errorf("status=%d, want 400", status)
 	}
@@ -69,7 +70,7 @@ func TestBuildQueryFromJSONParams_InvalidType(t *testing.T) {
 func TestBuildQueryFromJSONParams_NameTooLong(t *testing.T) {
 	longName := strings.Repeat("a", 254)
 	r := httptest.NewRequest(http.MethodGet, "/dns-query?name="+longName+"&type=A", nil)
-	_, status, _ := buildQueryFromJSONParams(r.URL.Query())
+	_, status, _ := bare(buildQueryFromJSONParams(r.URL.Query()))
 	if status != http.StatusBadRequest {
 		t.Errorf("status=%d, want 400 for name longer than 253 chars", status)
 	}
@@ -82,7 +83,7 @@ func TestBuildQueryFromJSONParams_NameTooLong(t *testing.T) {
 func TestBuildQueryFromJSONParams_LongLabel(t *testing.T) {
 	longLabel := strings.Repeat("a", 64) + ".example.com"
 	r := httptest.NewRequest(http.MethodGet, "/dns-query?name="+longLabel+"&type=A", nil)
-	_, status, _ := buildQueryFromJSONParams(r.URL.Query())
+	_, status, _ := bare(buildQueryFromJSONParams(r.URL.Query()))
 	if status != http.StatusBadRequest {
 		t.Errorf("status=%d, want 400 for label exceeding 63 chars", status)
 	}
@@ -96,13 +97,13 @@ func TestBuildQueryFromJSONParams_CommandLikeInput(t *testing.T) {
 	v.Set("type", "A")
 	r := httptest.NewRequest(http.MethodGet, "/dns-query?"+v.Encode(), nil)
 
-	wire, status, msg := buildQueryFromJSONParams(r.URL.Query())
+	wire, status, msg := bare(buildQueryFromJSONParams(r.URL.Query()))
 	if status != http.StatusOK {
 		t.Fatalf("status=%d msg=%q, want 200", status, msg)
 	}
 
 	resp := new(dns.Msg)
-	resp.Data = wire
+	dnsmsg.SetWire(resp, wire)
 	if err := resp.Unpack(); err != nil {
 		t.Fatalf("built JSON query should be unpackable: %v", err)
 	}
@@ -123,4 +124,13 @@ func TestDohHandler_InvalidDNSWireReturnsBadRequest(t *testing.T) {
 	if w.Code != http.StatusBadRequest {
 		t.Errorf("status=%d, want 400", w.Code)
 	}
+}
+
+// bare drops the length in front of a DoH query read by readDOHQuery or
+// buildQueryFromJSONParams, leaving the message as a client sent it.
+func bare(data []byte, status int, msg string) ([]byte, int, string) {
+	if len(data) >= dns.MsgPrefixSize {
+		data = data[dns.MsgPrefixSize:]
+	}
+	return data, status, msg
 }

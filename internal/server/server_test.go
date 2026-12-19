@@ -38,6 +38,8 @@ import (
 var (
 	makeQuery     = testutil.Query
 	hasEDEBlocked = testutil.HasEDEBlocked
+	hasEDE        = testutil.HasEDE
+	edeCodes      = testutil.EDECodes
 	findFreePort  = testutil.FreePort
 )
 
@@ -96,7 +98,7 @@ func buildTestHandler(cfg *config.Config, c *cache.Cache, logger *logging.Logger
 	if logger == nil {
 		logger = logging.NewStdoutOnly(logging.DefaultConfig(), "test")
 	}
-	resolver := upstream.NewResolverFromClientsWithOptions(clients, opts, edns.NewMiddleware(cfg), 2*time.Second, 50*time.Millisecond, logger)
+	resolver := upstream.NewResolverFromClientsWithOptions(clients, opts, edns.NewMiddleware(cfg), 2*time.Second, logger)
 	return NewHandler(resolver, nil, nil, c, logger, cfg), c
 }
 
@@ -125,12 +127,17 @@ func testDomainList(t *testing.T, entries []string) *domainlist.DomainList {
 	return dl
 }
 
+// makeNormalResp answers query with one address: an AAAA record for an
+// AAAA query, an A record for any other (which a scrubbed answer to a type
+// other than A loses; see query_handling.scrub_responses).
 func makeNormalResp(query *dns.Msg) *dns.Msg {
 	resp := dnsmsg.NewReply(query)
-	resp.Answer = append(resp.Answer, &dns.A{
-		Hdr: dns.Header{Name: query.Question[0].Header().Name, Class: dns.ClassINET, TTL: 300},
-		A:   rdata.A{Addr: netip.MustParseAddr("93.184.216.34")},
-	})
+	hdr := dns.Header{Name: query.Question[0].Header().Name, Class: dns.ClassINET, TTL: 300}
+	if dns.RRToType(query.Question[0]) == dns.TypeAAAA {
+		resp.Answer = append(resp.Answer, &dns.AAAA{Hdr: hdr, AAAA: rdata.AAAA{Addr: netip.MustParseAddr("2001:db8::34")}})
+		return resp
+	}
+	resp.Answer = append(resp.Answer, &dns.A{Hdr: hdr, A: rdata.A{Addr: netip.MustParseAddr("93.184.216.34")}})
 	return resp
 }
 
@@ -278,7 +285,7 @@ func TestHandleQuery_AllUpstreamsFail(t *testing.T) {
 		err:  fmt.Errorf("connection refused"),
 	}
 	c := cache.New(100, 3600, 5, 0)
-	resolver := upstream.NewResolverFromClients([]upstream.Client{errClient}, 1*time.Second, 50*time.Millisecond, logger)
+	resolver := upstream.NewResolverFromClients([]upstream.Client{errClient}, 1*time.Second, logger)
 	handler := NewHandler(resolver, nil, nil, c, logger, cfg)
 
 	resp := handler.HandleQuery(context.Background(), query)
@@ -304,7 +311,7 @@ func TestHandleQuery_CacheDisabled(t *testing.T) {
 	clients := []upstream.Client{
 		&mockUpstreamClient{name: "mock", response: normalResp},
 	}
-	resolver := upstream.NewResolverFromClients(clients, 2*time.Second, 50*time.Millisecond, logger)
+	resolver := upstream.NewResolverFromClients(clients, 2*time.Second, logger)
 	handler := NewHandler(resolver, nil, nil, c, logger, cfg)
 
 	resp := handler.HandleQuery(context.Background(), query)
@@ -411,7 +418,7 @@ func TestHandleQuery_WhitelistBypassing(t *testing.T) {
 
 	// Blocking upstreams -- would return 0.0.0.0 if used
 	blockClient := &mockUpstreamClient{name: "blocker", response: makeBlockedResp(query)}
-	resolver := upstream.NewResolverFromClients([]upstream.Client{blockClient}, 2*time.Second, 50*time.Millisecond, logger)
+	resolver := upstream.NewResolverFromClients([]upstream.Client{blockClient}, 2*time.Second, logger)
 
 	wlRes := upstream.NewWhitelistResolverFromClient(wlClient, &cfg.Whitelist, wlList)
 
@@ -466,8 +473,12 @@ func TestDecodeBase64URL(t *testing.T) {
 			if (err != nil) != tt.wantErr {
 				t.Errorf("decodeBase64URL(%q) error = %v, wantErr %v", tt.input, err, tt.wantErr)
 			}
-			if !tt.wantErr && len(got) != tt.wantLen {
-				t.Errorf("decodeBase64URL(%q) len = %d, want %d", tt.input, len(got), tt.wantLen)
+			if tt.wantErr {
+				return
+			}
+			// The message follows its 2-octet length, as in Msg.Data.
+			if len(got) != dns.MsgPrefixSize+tt.wantLen || int(got[0])<<8|int(got[1]) != tt.wantLen {
+				t.Errorf("decodeBase64URL(%q) = % x, want a %d-octet message after its length", tt.input, got, tt.wantLen)
 			}
 		})
 	}
@@ -567,7 +578,7 @@ func TestHandleQuery_NonWhitelistedGoesNormal(t *testing.T) {
 	clients := []upstream.Client{
 		&mockUpstreamClient{name: "normal-upstream", response: normalResp},
 	}
-	resolver := upstream.NewResolverFromClients(clients, 2*time.Second, 50*time.Millisecond, logger)
+	resolver := upstream.NewResolverFromClients(clients, 2*time.Second, logger)
 
 	// Whitelist resolver returns something different -- should NOT be used.
 	wlResp := dnsmsg.NewReply(query)
@@ -652,7 +663,7 @@ func TestReadDOHWireQuery_POST_Valid(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/dns-query", bytes.NewReader(body))
 	r.Header.Set("Content-Type", "application/dns-message")
 
-	wire, status, msg := readDOHWireQuery(r)
+	wire, status, msg := bare(readDOHQuery(r))
 	if status != http.StatusOK {
 		t.Errorf("expected 200, got %d (%s)", status, msg)
 	}
@@ -665,7 +676,7 @@ func TestReadDOHWireQuery_POST_WrongContentType(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/dns-query", bytes.NewReader([]byte{1, 2, 3}))
 	r.Header.Set("Content-Type", "text/plain")
 
-	_, status, msg := readDOHWireQuery(r)
+	_, status, msg := bare(readDOHQuery(r))
 	if status != http.StatusUnsupportedMediaType {
 		t.Errorf("expected 415, got %d", status)
 	}
@@ -679,15 +690,15 @@ func TestReadDOHWireQuery_GET_Valid(t *testing.T) {
 	if err := q.Pack(); err != nil {
 		t.Fatalf("Pack: %v", err)
 	}
-	encoded := base64.RawURLEncoding.EncodeToString(q.Data)
+	encoded := base64.RawURLEncoding.EncodeToString(dnsmsg.Wire(q))
 
 	r := httptest.NewRequest(http.MethodGet, "/dns-query?dns="+encoded, nil)
 
-	wire, status, _ := readDOHWireQuery(r)
+	wire, status, _ := bare(readDOHQuery(r))
 	if status != http.StatusOK {
 		t.Errorf("expected 200, got %d", status)
 	}
-	if !bytes.Equal(wire, q.Data) {
+	if !bytes.Equal(wire, dnsmsg.Wire(q)) {
 		t.Error("decoded GET wire bytes do not match original")
 	}
 }
@@ -695,7 +706,7 @@ func TestReadDOHWireQuery_GET_Valid(t *testing.T) {
 func TestReadDOHWireQuery_GET_MissingParam(t *testing.T) {
 	r := httptest.NewRequest(http.MethodGet, "/dns-query", nil)
 
-	_, status, _ := readDOHWireQuery(r)
+	_, status, _ := bare(readDOHQuery(r))
 	if status != http.StatusBadRequest {
 		t.Errorf("expected 400 for missing ?dns=, got %d", status)
 	}
@@ -704,7 +715,7 @@ func TestReadDOHWireQuery_GET_MissingParam(t *testing.T) {
 func TestReadDOHWireQuery_GET_InvalidBase64(t *testing.T) {
 	r := httptest.NewRequest(http.MethodGet, "/dns-query?dns=not-valid!!!", nil)
 
-	_, status, _ := readDOHWireQuery(r)
+	_, status, _ := bare(readDOHQuery(r))
 	if status != http.StatusBadRequest {
 		t.Errorf("expected 400 for invalid base64url, got %d", status)
 	}
@@ -713,7 +724,7 @@ func TestReadDOHWireQuery_GET_InvalidBase64(t *testing.T) {
 func TestReadDOHWireQuery_UnsupportedMethod(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPut, "/dns-query", nil)
 
-	_, status, msg := readDOHWireQuery(r)
+	_, status, msg := bare(readDOHQuery(r))
 	if status != http.StatusMethodNotAllowed {
 		t.Errorf("expected 405, got %d", status)
 	}
@@ -743,7 +754,7 @@ func TestStartListeners_NoListeners(t *testing.T) {
 
 // TestHandleQuery_CacheHit_WireIDMatchesQuery verifies that when a cached
 // response is served, the wire-format bytes (resp.Data) carry the new query's
-// ID. This catches the bug where WriteTo sends stale Data with the original ID.
+// ID. This catches the bug where WriteTo sends outdated Data with the original ID.
 func TestHandleQuery_CacheHit_WireIDMatchesQuery(t *testing.T) {
 	query := makeQuery("wire-id-test.example.com", dns.TypeA)
 	query.ID = 11111
@@ -793,7 +804,7 @@ func TestHandleQuery_AllUpstreamsFail_QuestionPreserved(t *testing.T) {
 
 	errClient := &mockUpstreamClient{name: "err", err: fmt.Errorf("network error")}
 	c := cache.New(100, 3600, 5, 0)
-	resolver := upstream.NewResolverFromClients([]upstream.Client{errClient}, 1*time.Second, 50*time.Millisecond, logger)
+	resolver := upstream.NewResolverFromClients([]upstream.Client{errClient}, 1*time.Second, logger)
 	handler := NewHandler(resolver, nil, nil, c, logger, cfg)
 
 	resp := handler.HandleQuery(context.Background(), query)
@@ -833,8 +844,7 @@ func TestDohHandler_ContentTypeAndCacheControl(t *testing.T) {
 	if err := query.Pack(); err != nil {
 		t.Fatalf("pack query: %v", err)
 	}
-	body := make([]byte, len(query.Data))
-	copy(body, query.Data)
+	body := append([]byte(nil), dnsmsg.Wire(query)...)
 
 	req := httptest.NewRequest(http.MethodPost, "/dns-query", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/dns-message")
@@ -866,8 +876,7 @@ func TestDohHandler_IDEcho(t *testing.T) {
 	if err := query.Pack(); err != nil {
 		t.Fatalf("pack: %v", err)
 	}
-	body := make([]byte, len(query.Data))
-	copy(body, query.Data)
+	body := append([]byte(nil), dnsmsg.Wire(query)...)
 
 	req := httptest.NewRequest(http.MethodPost, "/dns-query", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/dns-message")
@@ -879,7 +888,7 @@ func TestDohHandler_IDEcho(t *testing.T) {
 		t.Fatalf("expected 200, got %d", w.Code)
 	}
 	respMsg := new(dns.Msg)
-	respMsg.Data = w.Body.Bytes()
+	dnsmsg.SetWire(respMsg, w.Body.Bytes())
 	if err := respMsg.Unpack(); err != nil {
 		t.Fatalf("unpack response: %v", err)
 	}
@@ -900,14 +909,13 @@ func TestDohHandler_SERVFAIL_CacheControlNoStore(t *testing.T) {
 
 	errClient := &mockUpstreamClient{name: "err", err: fmt.Errorf("connection refused")}
 	c := cache.New(100, 3600, 5, 0)
-	resolver := upstream.NewResolverFromClients([]upstream.Client{errClient}, 1*time.Second, 50*time.Millisecond, logger)
+	resolver := upstream.NewResolverFromClients([]upstream.Client{errClient}, 1*time.Second, logger)
 	handler := NewHandler(resolver, nil, nil, c, logger, cfg)
 
 	if err := query.Pack(); err != nil {
 		t.Fatalf("pack query: %v", err)
 	}
-	body := make([]byte, len(query.Data))
-	copy(body, query.Data)
+	body := append([]byte(nil), dnsmsg.Wire(query)...)
 
 	req := httptest.NewRequest(http.MethodPost, "/dns-query", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/dns-message")
@@ -935,7 +943,7 @@ func TestDohHandler_GET_EndToEnd(t *testing.T) {
 	if err := query.Pack(); err != nil {
 		t.Fatalf("pack query: %v", err)
 	}
-	encoded := base64.RawURLEncoding.EncodeToString(query.Data)
+	encoded := base64.RawURLEncoding.EncodeToString(dnsmsg.Wire(query))
 
 	req := httptest.NewRequest(http.MethodGet, "/dns-query?dns="+encoded, nil)
 	w := httptest.NewRecorder()
@@ -949,7 +957,7 @@ func TestDohHandler_GET_EndToEnd(t *testing.T) {
 		t.Errorf("GET Content-Type = %q, want application/dns-message", ct)
 	}
 	respMsg := new(dns.Msg)
-	respMsg.Data = w.Body.Bytes()
+	dnsmsg.SetWire(respMsg, w.Body.Bytes())
 	if err := respMsg.Unpack(); err != nil {
 		t.Fatalf("unpack GET response: %v", err)
 	}
@@ -963,15 +971,20 @@ func TestDohHandler_OPTIONS_CORS(t *testing.T) {
 	req := httptest.NewRequest(http.MethodOptions, "/dns-query", nil)
 	w := httptest.NewRecorder()
 
+	req.Header.Set("Origin", "https://app.example")
 	handler := newTestHandler(t, nil)
+	handler.cfg.Downstream.DoH.CORSAllowOrigins = []string{"https://app.example"}
 	logger := logging.NewStdoutOnly(logging.DefaultConfig(), "test")
 	dohHandler(w, req, handler, logger)
 
 	if w.Code != http.StatusNoContent {
 		t.Errorf("OPTIONS status = %d, want 204", w.Code)
 	}
-	if w.Result().Header.Get("Access-Control-Allow-Origin") == "" {
-		t.Error("CORS Allow-Origin header missing")
+	if got := w.Result().Header.Get("Access-Control-Allow-Origin"); got != "https://app.example" {
+		t.Errorf("CORS Allow-Origin = %q, want the listed origin", got)
+	}
+	if w.Result().Header.Get("Access-Control-Allow-Methods") == "" {
+		t.Error("CORS Allow-Methods header missing for a listed origin")
 	}
 }
 
@@ -1181,7 +1194,7 @@ func TestHandleQuery_MixedIPv4IPv6(t *testing.T) {
 	c := cache.New(100, 3600, 5, 0)
 
 	clientA := &mockUpstreamClient{name: "mock-a", response: respA}
-	resolverA := upstream.NewResolverFromClients([]upstream.Client{clientA}, 2*time.Second, 50*time.Millisecond, logger)
+	resolverA := upstream.NewResolverFromClients([]upstream.Client{clientA}, 2*time.Second, logger)
 	handlerA := NewHandler(resolverA, nil, nil, c, logger, cfg)
 
 	// Resolve A query and cache it.
@@ -1195,7 +1208,7 @@ func TestHandleQuery_MixedIPv4IPv6(t *testing.T) {
 
 	// Cache A but not AAAA; AAAA query should go upstream.
 	clientAAAA := &mockUpstreamClient{name: "mock-aaaa", response: respAAAA}
-	resolverAAAA := upstream.NewResolverFromClients([]upstream.Client{clientAAAA}, 2*time.Second, 50*time.Millisecond, logger)
+	resolverAAAA := upstream.NewResolverFromClients([]upstream.Client{clientAAAA}, 2*time.Second, logger)
 	handlerAAAA := NewHandler(resolverAAAA, nil, nil, c, logger, cfg)
 
 	rAAAA := handlerAAAA.HandleQuery(context.Background(), queryAAAA)
@@ -1248,7 +1261,7 @@ func TestHandleQuery_FinalResultLogged_SERVFAIL(t *testing.T) {
 	cfg.Cache.Enabled = false
 	errClient := &mockUpstreamClient{name: "err", err: fmt.Errorf("connection refused")}
 	c := cache.New(100, 3600, 5, 0)
-	resolver := upstream.NewResolverFromClients([]upstream.Client{errClient}, 1*time.Second, 50*time.Millisecond, logger)
+	resolver := upstream.NewResolverFromClients([]upstream.Client{errClient}, 1*time.Second, logger)
 	handler := NewHandler(resolver, nil, nil, c, logger, cfg)
 
 	handler.HandleQuery(context.Background(), query)
@@ -1330,7 +1343,7 @@ func TestHandleQuery_QR_BitAlwaysSet(t *testing.T) {
 			cfg := config.DefaultConfig()
 			cfg.Cache.Enabled = false
 			c := cache.New(100, 3600, 5, 0)
-			resolver := upstream.NewResolverFromClients([]upstream.Client{tt.upstream}, 1*time.Second, 50*time.Millisecond, logger)
+			resolver := upstream.NewResolverFromClients([]upstream.Client{tt.upstream}, 1*time.Second, logger)
 			handler := NewHandler(resolver, nil, nil, c, logger, cfg)
 			q := makeQuery("qr.example.com", dns.TypeA)
 			resp := handler.HandleQuery(context.Background(), q)
@@ -1482,7 +1495,7 @@ func TestServeDoHAddresses_MultiAddress(t *testing.T) {
 	if err := query.Pack(); err != nil {
 		t.Fatalf("pack query: %v", err)
 	}
-	body := query.Data
+	body := dnsmsg.Wire(query)
 
 	for _, addr := range []string{"127.0.0.1", "127.0.0.2"} {
 		target := fmt.Sprintf("http://%s:%d/dns-query", addr, port)
@@ -1815,8 +1828,7 @@ func TestDohHandler_JSONAccept_ContentType(t *testing.T) {
 	if err := query.Pack(); err != nil {
 		t.Fatalf("pack query: %v", err)
 	}
-	body := make([]byte, len(query.Data))
-	copy(body, query.Data)
+	body := append([]byte(nil), dnsmsg.Wire(query)...)
 
 	req := httptest.NewRequest(http.MethodPost, "/dns-query", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/dns-message")
@@ -1851,8 +1863,7 @@ func TestDohHandler_JSONAccept_BlockedDomain(t *testing.T) {
 	if err := query.Pack(); err != nil {
 		t.Fatalf("pack query: %v", err)
 	}
-	body := make([]byte, len(query.Data))
-	copy(body, query.Data)
+	body := append([]byte(nil), dnsmsg.Wire(query)...)
 
 	req := httptest.NewRequest(http.MethodPost, "/dns-query", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/dns-message")
@@ -1964,7 +1975,7 @@ func TestHandleQuery_WhitelistResolverError_ReturnsSERVFAIL(t *testing.T) {
 	clients := []upstream.Client{
 		&mockUpstreamClient{name: "normal", response: normalResp},
 	}
-	resolver := upstream.NewResolverFromClients(clients, 2*time.Second, 50*time.Millisecond, logger)
+	resolver := upstream.NewResolverFromClients(clients, 2*time.Second, logger)
 
 	// Whitelist resolver that always errors
 	wlClient := &mockUpstreamClient{
@@ -2077,7 +2088,7 @@ func TestReadDOHWireQuery_POST_ContentType_WithParams(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/dns-query", bytes.NewReader(body))
 	r.Header.Set("Content-Type", "application/dns-message; charset=utf-8")
 
-	wire, status, msg := readDOHWireQuery(r)
+	wire, status, msg := bare(readDOHQuery(r))
 	if status != http.StatusOK {
 		t.Errorf("Content-Type with params: expected 200, got %d (%s)", status, msg)
 	}
@@ -2093,7 +2104,7 @@ func TestReadDOHWireQuery_POST_ContentType_CaseInsensitive(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/dns-query", bytes.NewReader(body))
 	r.Header.Set("Content-Type", "Application/DNS-Message")
 
-	wire, status, msg := readDOHWireQuery(r)
+	wire, status, msg := bare(readDOHQuery(r))
 	if status != http.StatusOK {
 		t.Errorf("case-variant Content-Type: expected 200, got %d (%s)", status, msg)
 	}
@@ -2108,7 +2119,7 @@ func TestReadDOHWireQuery_POST_ContentType_WrongTypeWithParams(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/dns-query", bytes.NewReader([]byte{1, 2, 3}))
 	r.Header.Set("Content-Type", "application/json; charset=utf-8")
 
-	_, status, _ := readDOHWireQuery(r)
+	_, status, _ := bare(readDOHQuery(r))
 	if status != http.StatusUnsupportedMediaType {
 		t.Errorf("wrong Content-Type with params: expected 415, got %d", status)
 	}
@@ -2136,7 +2147,7 @@ func TestHandleQuery_LocalBlacklistBlocks(t *testing.T) {
 	normalResp := makeNormalResp(query)
 	resolver := upstream.NewResolverFromClients(
 		[]upstream.Client{&mockUpstreamClient{name: "upstream", response: normalResp}},
-		2*time.Second, 50*time.Millisecond, logger,
+		2*time.Second, logger,
 	)
 
 	handler := NewHandler(resolver, nil, bl, c, logger, cfg)
@@ -2178,7 +2189,7 @@ func TestHandleQuery_LocalBlacklistLogsInfo(t *testing.T) {
 	cfg.Cache.Enabled = false
 	bl := testDomainList(t, []string{"||logged.blacklisted.example.com^"})
 	c := cache.New(100, 3600, 5, 0)
-	resolver := upstream.NewResolverFromClients(nil, 2*time.Second, 50*time.Millisecond, logger)
+	resolver := upstream.NewResolverFromClients(nil, 2*time.Second, logger)
 	handler := NewHandler(resolver, nil, bl, c, logger, cfg)
 
 	handler.HandleQuery(context.Background(), query)
@@ -2227,7 +2238,7 @@ func TestHandleQuery_WhitelistPreemptsBlacklist(t *testing.T) {
 	blockClient := &mockUpstreamClient{name: "blocker", response: makeBlockedResp(query)}
 	resolver := upstream.NewResolverFromClients(
 		[]upstream.Client{blockClient},
-		2*time.Second, 50*time.Millisecond, logger,
+		2*time.Second, logger,
 	)
 	wlRes := upstream.NewWhitelistResolverFromClient(wlClient, &cfg.Whitelist, wlList)
 
@@ -2272,7 +2283,7 @@ func TestHandleQuery_BlacklistDoesNotAffectNonMatchingDomain(t *testing.T) {
 	c := cache.New(100, 3600, 5, 0)
 	resolver := upstream.NewResolverFromClients(
 		[]upstream.Client{&mockUpstreamClient{name: "upstream", response: normalResp}},
-		2*time.Second, 50*time.Millisecond, logger,
+		2*time.Second, logger,
 	)
 
 	handler := NewHandler(resolver, nil, bl, c, logger, cfg)
@@ -2298,7 +2309,7 @@ func TestReadDOHWireQuery_POST_ContentType_Empty(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/dns-query", bytes.NewReader([]byte{1, 2, 3}))
 	// No Content-Type header set
 
-	_, status, _ := readDOHWireQuery(r)
+	_, status, _ := bare(readDOHQuery(r))
 	if status != http.StatusUnsupportedMediaType {
 		t.Errorf("missing Content-Type: expected 415, got %d", status)
 	}
@@ -2446,7 +2457,7 @@ func newTestHandlerWithWhitelistAndUpstream(
 	wlRes := upstream.NewWhitelistResolverFromClient(wlClient, &cfg.Whitelist, wlList)
 
 	upClient := &mockUpstreamClient{name: "main-upstream", response: upstreamResp}
-	resolver := upstream.NewResolverFromClients([]upstream.Client{upClient}, 2*time.Second, 50*time.Millisecond, logger)
+	resolver := upstream.NewResolverFromClients([]upstream.Client{upClient}, 2*time.Second, logger)
 
 	return NewHandler(resolver, wlRes, nil, c, logger, cfg)
 }
@@ -2500,7 +2511,7 @@ func TestHandleQuery_WhitelistCacheHit(t *testing.T) {
 	upCount := &countCallsClient{
 		mockUpstreamClient: &mockUpstreamClient{name: "up", response: blockResp},
 	}
-	resolver := upstream.NewResolverFromClients([]upstream.Client{upCount}, 2*time.Second, 50*time.Millisecond, logger)
+	resolver := upstream.NewResolverFromClients([]upstream.Client{upCount}, 2*time.Second, logger)
 
 	handler := NewHandler(resolver, wlRes, nil, c, logger, cfg)
 
@@ -2565,7 +2576,7 @@ func TestHandleQuery_WhitelistCacheOnlyServesWhitelistedEntry(t *testing.T) {
 	wlRes := upstream.NewWhitelistResolverFromClient(wlClient, &cfg.Whitelist, wlList)
 
 	upClient := &mockUpstreamClient{name: "up", response: makeNormalResp(query)}
-	resolver := upstream.NewResolverFromClients([]upstream.Client{upClient}, 2*time.Second, 50*time.Millisecond, logger)
+	resolver := upstream.NewResolverFromClients([]upstream.Client{upClient}, 2*time.Second, logger)
 
 	handler := NewHandler(resolver, wlRes, nil, c, logger, cfg)
 	resp := handler.HandleQuery(context.Background(), query)
@@ -2603,7 +2614,7 @@ func TestHandleQuery_WhitelistCacheDisabledFlowsToResolver(t *testing.T) {
 	wlList := testDomainList(t, []string{"safe.example.com"})
 	wlRes := upstream.NewWhitelistResolverFromClient(wlCount, &cfg.Whitelist, wlList)
 
-	resolver := upstream.NewResolverFromClients(nil, 2*time.Second, 50*time.Millisecond, logger)
+	resolver := upstream.NewResolverFromClients(nil, 2*time.Second, logger)
 	handler := NewHandler(resolver, wlRes, nil, c, logger, cfg)
 
 	for i := 0; i < 3; i++ {
@@ -2638,7 +2649,7 @@ func TestHandleQuery_WhitelistCacheRespectsTTL(t *testing.T) {
 	wlRes := upstream.NewWhitelistResolverFromClient(wlClient, &cfg.Whitelist, wlList)
 
 	upClient := &mockUpstreamClient{name: "up", response: makeBlockedResp(query)}
-	resolver := upstream.NewResolverFromClients([]upstream.Client{upClient}, 2*time.Second, 50*time.Millisecond, logger)
+	resolver := upstream.NewResolverFromClients([]upstream.Client{upClient}, 2*time.Second, logger)
 	handler := NewHandler(resolver, wlRes, nil, c, logger, cfg)
 
 	resp := handler.HandleQuery(context.Background(), query)
@@ -2679,7 +2690,7 @@ func TestHandleQuery_BlacklistNoCacheLookupNoWrite(t *testing.T) {
 	bl := testDomainList(t, []string{"evil.example.com"})
 
 	upClient := &mockUpstreamClient{name: "up", response: makeNormalResp(query)}
-	resolver := upstream.NewResolverFromClients([]upstream.Client{upClient}, 2*time.Second, 50*time.Millisecond, logger)
+	resolver := upstream.NewResolverFromClients([]upstream.Client{upClient}, 2*time.Second, logger)
 	handler := NewHandler(resolver, nil, bl, c, logger, cfg)
 
 	resp := handler.HandleQuery(context.Background(), query)
@@ -2800,7 +2811,7 @@ func TestHandleQuery_WhitelistEntryTaggedInCache(t *testing.T) {
 	wlRes := upstream.NewWhitelistResolverFromClient(wlClient, &cfg.Whitelist, wlList)
 
 	upClient := &mockUpstreamClient{name: "up", response: makeBlockedResp(query)}
-	resolver := upstream.NewResolverFromClients([]upstream.Client{upClient}, 2*time.Second, 50*time.Millisecond, logger)
+	resolver := upstream.NewResolverFromClients([]upstream.Client{upClient}, 2*time.Second, logger)
 	handler := NewHandler(resolver, wlRes, nil, c, logger, cfg)
 
 	handler.HandleQuery(context.Background(), query)
@@ -2836,7 +2847,7 @@ func TestHandleQuery_WhitelistErrorNoCache(t *testing.T) {
 	wlRes := upstream.NewWhitelistResolverFromClient(errClient, &cfg.Whitelist, wlList)
 
 	upClient := &mockUpstreamClient{name: "up", response: makeNormalResp(query)}
-	resolver := upstream.NewResolverFromClients([]upstream.Client{upClient}, 2*time.Second, 50*time.Millisecond, logger)
+	resolver := upstream.NewResolverFromClients([]upstream.Client{upClient}, 2*time.Second, logger)
 	handler := NewHandler(resolver, wlRes, nil, c, logger, cfg)
 
 	resp := handler.HandleQuery(context.Background(), query)
@@ -2867,7 +2878,7 @@ func TestHandleQuery_WhitelistNormalDomainNotCachedAsWhitelisted(t *testing.T) {
 	wlRes := upstream.NewWhitelistResolverFromClient(wlClient, &cfg.Whitelist, wlList)
 
 	upClient := &mockUpstreamClient{name: "up", response: makeNormalResp(query)}
-	resolver := upstream.NewResolverFromClients([]upstream.Client{upClient}, 2*time.Second, 50*time.Millisecond, logger)
+	resolver := upstream.NewResolverFromClients([]upstream.Client{upClient}, 2*time.Second, logger)
 	handler := NewHandler(resolver, wlRes, nil, c, logger, cfg)
 
 	handler.HandleQuery(context.Background(), query)
@@ -3162,7 +3173,7 @@ func TestHandleQuery_WhitelistCache_CorruptedEntryFallsThrough(t *testing.T) {
 	wlClient := &mockUpstreamClient{name: "wl", response: wlResp}
 	wlRes := upstream.NewWhitelistResolverFromClient(wlClient, &cfg.Whitelist, wlList)
 	blockedClient := &mockUpstreamClient{name: "up", response: makeBlockedResp(query)}
-	resolver := upstream.NewResolverFromClients([]upstream.Client{blockedClient}, 2*time.Second, 50*time.Millisecond, logger)
+	resolver := upstream.NewResolverFromClients([]upstream.Client{blockedClient}, 2*time.Second, logger)
 	handler := NewHandler(resolver, wlRes, nil, c, logger, cfg)
 
 	// Seed the cache with a Whitelisted=true entry.
@@ -3191,7 +3202,7 @@ func TestHandleQuery_WhitelistCache_CorruptedEntryFallsThrough(t *testing.T) {
 }
 
 // TestHandleQuery_WhitelistCache_NonWhitelistEntryIgnored verifies that when
-// a Whitelisted=false entry (e.g. stale blocked entry not yet invalidated)
+// a Whitelisted=false entry (e.g. an outdated blocked entry not yet invalidated)
 // is in the cache for a currently-whitelisted domain, the handler ignores it
 // and queries the whitelist resolver, returning the correct non-blocked result.
 func TestHandleQuery_WhitelistCache_NonWhitelistEntryIgnored(t *testing.T) {
@@ -3213,7 +3224,7 @@ func TestHandleQuery_WhitelistCache_NonWhitelistEntryIgnored(t *testing.T) {
 	wlClient := &mockUpstreamClient{name: "wl", response: wlResp}
 	wlRes := upstream.NewWhitelistResolverFromClient(wlClient, &cfg.Whitelist, wlList)
 	blockedUpClient := &mockUpstreamClient{name: "up", response: makeBlockedResp(query)}
-	resolver := upstream.NewResolverFromClients([]upstream.Client{blockedUpClient}, 2*time.Second, 50*time.Millisecond, logger)
+	resolver := upstream.NewResolverFromClients([]upstream.Client{blockedUpClient}, 2*time.Second, logger)
 	handler := NewHandler(resolver, wlRes, nil, c, logger, cfg)
 
 	resp := handler.HandleQuery(context.Background(), query)
@@ -3221,9 +3232,9 @@ func TestHandleQuery_WhitelistCache_NonWhitelistEntryIgnored(t *testing.T) {
 		t.Fatal("expected response")
 	}
 	// The whitelisted domain must resolve through the whitelist resolver (NOERROR),
-	// NOT return the stale blocked entry from cache.
+	// NOT return the outdated blocked entry from cache.
 	if resp.Rcode != dns.RcodeSuccess {
-		t.Errorf("expected NOERROR from whitelist resolver, got %s (stale blocked entry was served)", dns.RcodeToString[resp.Rcode])
+		t.Errorf("expected NOERROR from whitelist resolver, got %s (outdated blocked entry was served)", dns.RcodeToString[resp.Rcode])
 	}
 	if len(resp.Answer) == 0 || resp.Answer[0].(*dns.A).A.Addr == (netip.Addr{}) {
 		t.Error("expected real address from whitelist resolver, got empty or null address")
@@ -3455,7 +3466,7 @@ func TestMakeRefreshFunc_EmitsJSONEventOnSuccess(t *testing.T) {
 	logger := logging.NewWriterLogger(&buf, logging.Config{StdoutMode: "json", Synchronous: true}, "test")
 
 	client := &mockUpstreamClient{name: "upstream-0", response: resp}
-	resolver := upstream.NewResolverFromClients([]upstream.Client{client}, 2*time.Second, 50*time.Millisecond, logger)
+	resolver := upstream.NewResolverFromClients([]upstream.Client{client}, 2*time.Second, logger)
 
 	cfg := config.DefaultConfig()
 	cfg.Cache.Enabled = true
@@ -3497,7 +3508,7 @@ func TestMakeRefreshFunc_BlockedDomainEmitsJSONEvent(t *testing.T) {
 	logger := logging.NewWriterLogger(&buf, logging.Config{StdoutMode: "json", Synchronous: true}, "test")
 
 	client := &mockUpstreamClient{name: "upstream-0", response: blockedUpstreamResp}
-	resolver := upstream.NewResolverFromClients([]upstream.Client{client}, 2*time.Second, 50*time.Millisecond, logger)
+	resolver := upstream.NewResolverFromClients([]upstream.Client{client}, 2*time.Second, logger)
 
 	cfg := config.DefaultConfig()
 	cfg.Cache.Enabled = true
@@ -3618,7 +3629,7 @@ func TestJSONEvent_CacheInfo_NoHitField(t *testing.T) {
 	normalResp := makeNormalResp(query)
 	c.Put(query, normalResp, false, false)
 
-	resolver := upstream.NewResolverFromClients(nil, 2*time.Second, 50*time.Millisecond, logger)
+	resolver := upstream.NewResolverFromClients(nil, 2*time.Second, logger)
 	handler := NewHandler(resolver, nil, nil, c, logger, cfg)
 	handler.HandleQuery(context.Background(), query)
 
@@ -3628,6 +3639,47 @@ func TestJSONEvent_CacheInfo_NoHitField(t *testing.T) {
 	}
 	if !strings.Contains(out, `"cache"`) {
 		t.Errorf("cache hit event must have 'cache' field, got: %s", out)
+	}
+}
+
+// TestJSONEvent_AllUpstreamsFailed verifies the event of a query no upstream
+// answered: a SERVFAIL decision, the failed upstreams and the reply sent.
+func TestJSONEvent_AllUpstreamsFailed(t *testing.T) {
+	query := makeQuery("down.example.com", dns.TypeA)
+	var buf bytes.Buffer
+	logger := logging.NewWriterLogger(&buf, logging.Config{StdoutMode: "json", Synchronous: true}, "test")
+	clients := []upstream.Client{
+		&mockUpstreamClient{name: "down-0", err: fmt.Errorf("connection refused")},
+		&mockUpstreamClient{name: "down-1", err: fmt.Errorf("connection refused")},
+	}
+	handler, c := buildTestHandler(config.DefaultConfig(), nil, logger, clients, nil)
+	resp := handler.HandleQuery(context.Background(), query)
+	if resp.Rcode != dns.RcodeServerFailure || !resp.RecursionAvailable {
+		t.Errorf("rcode=%s RA=%v, want SERVFAIL with RA", dns.RcodeToString[resp.Rcode], resp.RecursionAvailable)
+	}
+	if n := c.Len(); n != 0 {
+		t.Errorf("cache holds %d entries, want 0", n)
+	}
+
+	// The upstreams' own warnings come first; the query event is last.
+	lines := bytes.Split(bytes.TrimSpace(buf.Bytes()), []byte("\n"))
+	obj := parseDNSQueryEvent(t, bytes.NewBuffer(lines[len(lines)-1]))
+	if got, want := obj["message"], "down.example.com. A -> SERVFAIL (all upstreams failed)"; got != want {
+		t.Errorf("message %q, want %q", got, want)
+	}
+	if obj["level"] != "WARN" {
+		t.Errorf("level %v, want WARN", obj["level"])
+	}
+	ev := dnsSubObj(t, obj)
+	decision, _ := ev["decision"].(map[string]interface{})
+	if decision["rcode"] != "SERVFAIL" || decision["blocked"] != false || decision["cacheable"] != false {
+		t.Errorf("decision %v, want SERVFAIL, not blocked, not cacheable", decision)
+	}
+	if ups, _ := ev["upstream"].([]interface{}); len(ups) != 2 {
+		t.Errorf("%d upstreams in the event, want 2", len(ups))
+	}
+	if r, _ := ev["response"].(map[string]interface{}); r["rcode"] != "SERVFAIL" {
+		t.Errorf("response %v, want rcode SERVFAIL", ev["response"])
 	}
 }
 
@@ -3673,7 +3725,7 @@ func TestJSONEvent_LocalBlacklist_NoBlockedBy(t *testing.T) {
 	cfg.Cache.Enabled = false
 	bl := testDomainList(t, []string{"||blocked.example.com^"})
 	c := cache.New(100, 3600, 5, 0)
-	resolver := upstream.NewResolverFromClients(nil, 2*time.Second, 50*time.Millisecond, logger)
+	resolver := upstream.NewResolverFromClients(nil, 2*time.Second, logger)
 	handler := NewHandler(resolver, nil, bl, c, logger, cfg)
 	handler.HandleQuery(context.Background(), query)
 
@@ -3694,7 +3746,7 @@ func TestJSONEvent_LocalBlacklist_BlockSourceIsBlacklist(t *testing.T) {
 	cfg.Cache.Enabled = false
 	bl := testDomainList(t, []string{"||blocked2.example.com^"})
 	c := cache.New(100, 3600, 5, 0)
-	resolver := upstream.NewResolverFromClients(nil, 2*time.Second, 50*time.Millisecond, logger)
+	resolver := upstream.NewResolverFromClients(nil, 2*time.Second, logger)
 	handler := NewHandler(resolver, nil, bl, c, logger, cfg)
 	handler.HandleQuery(context.Background(), query)
 
@@ -3735,7 +3787,7 @@ func TestJSONEvent_UpstreamAddress_NoProtocolWrapper(t *testing.T) {
 	client := &mockUpstreamClient{name: plainAddr, response: makeNormalResp(query)}
 	resolver := upstream.NewResolverFromClients(
 		[]upstream.Client{client},
-		2*time.Second, 50*time.Millisecond, logger,
+		2*time.Second, logger,
 	)
 	handler := NewHandler(resolver, nil, nil, c, logger, cfg)
 	handler.HandleQuery(context.Background(), query)
@@ -3794,7 +3846,7 @@ func TestJSONEvent_EDEText_NotNullBytes(t *testing.T) {
 	client := &mockUpstreamClient{name: "blocker-ede", response: makeBlockedRespWithEDE(query, "Blocked (blocker-ede)")}
 	resolver := upstream.NewResolverFromClients(
 		[]upstream.Client{client},
-		2*time.Second, 50*time.Millisecond, logger,
+		2*time.Second, logger,
 	)
 	handler := NewHandler(resolver, nil, nil, c, logger, cfg)
 	handler.HandleQuery(context.Background(), query)
@@ -3867,7 +3919,7 @@ func TestJSONEvent_SlowFlag_BlockedDomain(t *testing.T) {
 	}
 	// NewResolverFromClients uses a default slow threshold of 200ms;
 	// slow-blocker takes 500ms so it will exceed the threshold.
-	resolver := upstream.NewResolverFromClients(clients, 5*time.Second, 50*time.Millisecond, logger)
+	resolver := upstream.NewResolverFromClients(clients, 5*time.Second, logger)
 
 	handler := NewHandler(resolver, nil, nil, c, logger, cfg)
 	handler.HandleQuery(context.Background(), query)
@@ -3911,9 +3963,7 @@ func TestJSONEvent_EarlyBlockedReturn_WaitAll(t *testing.T) {
 		// Slow upstream takes time -- exercises WaitAll.
 		&slowMockClient{name: "slow-upstream", response: normalResp, delay: 300 * time.Millisecond},
 	}
-	// Use non-zero minWait so Phase 1 properly waits for block detection
-	// rather than exiting immediately on the zero-duration timer.
-	resolver := upstream.NewResolverFromClients(clients, 5*time.Second, 50*time.Millisecond, logger)
+	resolver := upstream.NewResolverFromClients(clients, 5*time.Second, logger)
 	handler := NewHandler(resolver, nil, nil, c, logger, cfg)
 
 	// HandleQuery must return quickly (before slow-upstream finishes).
@@ -3962,7 +4012,7 @@ func TestJSONEvent_EarlyBlockedReturn_EDEText_NotCorrupted(t *testing.T) {
 		&mockUpstreamClient{name: "blocker", response: blockedResp},
 		&slowMockClient{name: "slow", response: makeNormalResp(query), delay: 300 * time.Millisecond},
 	}
-	resolver := upstream.NewResolverFromClients(clients, 5*time.Second, 50*time.Millisecond, logger)
+	resolver := upstream.NewResolverFromClients(clients, 5*time.Second, logger)
 	handler := NewHandler(resolver, nil, nil, c, logger, cfg)
 	handler.HandleQuery(context.Background(), query)
 
@@ -4236,7 +4286,7 @@ func TestJSONEvent_UpstreamPortField(t *testing.T) {
 	client := &mockUpstreamClient{name: "9.9.9.9:53", response: makeNormalResp(query)}
 	resolver := upstream.NewResolverFromClients(
 		[]upstream.Client{client},
-		2*time.Second, 50*time.Millisecond, logger,
+		2*time.Second, logger,
 	)
 	handler := NewHandler(resolver, nil, nil, c, logger, cfg)
 	handler.HandleQuery(context.Background(), query)
@@ -4270,7 +4320,7 @@ func TestJSONEvent_IDN_Unicode_NormalizedInDomain(t *testing.T) {
 	client := &mockUpstreamClient{name: "9.9.9.9:53", response: resp}
 	resolver := upstream.NewResolverFromClients(
 		[]upstream.Client{client},
-		2*time.Second, 50*time.Millisecond, logger,
+		2*time.Second, logger,
 	)
 	handler := NewHandler(resolver, nil, nil, c, logger, cfg)
 	handler.HandleQuery(context.Background(), query)
@@ -4316,7 +4366,7 @@ func newWhitelistTestHandler(t *testing.T, resp *dns.Msg, entries []string) (*Ha
 	logger := logging.NewStdoutOnly(logging.DefaultConfig(), "test")
 	c := cache.New(100, 3600, 5, 0)
 	wl := upstream.NewWhitelistResolverFromClient(&wlStubClient{resp: resp}, &cfg.Whitelist, dl)
-	resolver := upstream.NewResolverFromClients(nil, 2*time.Second, 50*time.Millisecond, logger)
+	resolver := upstream.NewResolverFromClients(nil, 2*time.Second, logger)
 	return NewHandler(resolver, wl, nil, c, logger, cfg), c
 }
 
@@ -4366,7 +4416,7 @@ func TestUpstreamFailureResponseAppliesNSIDSubstitute(t *testing.T) {
 
 	logger := logging.NewStdoutOnly(logging.DefaultConfig(), "test")
 	resolver := upstream.NewResolverFromClients(
-		[]upstream.Client{&mockUpstreamClient{name: "err", err: fmt.Errorf("network error")}}, time.Second, 10*time.Millisecond, logger)
+		[]upstream.Client{&mockUpstreamClient{name: "err", err: fmt.Errorf("network error")}}, time.Second, logger)
 	h := NewHandler(resolver, nil, nil, cache.New(10, 60, 5, 0), logger, cfg)
 
 	q := makeQuery("unreachable.example.com", dns.TypeA)
@@ -4458,7 +4508,7 @@ func TestRefreshCachesEarlyBlock(t *testing.T) {
 
 	resolver := upstream.NewResolverFromClients(
 		[]upstream.Client{&mockUpstreamClient{name: "fast-block", response: blocked}, &slowOKClient{resp: normal}},
-		5*time.Second, 10*time.Millisecond, logger,
+		5*time.Second, logger,
 	)
 
 	refresh := makeRefreshFunc(resolver, nil, c, cfg, logger, 5*time.Second)
@@ -4508,4 +4558,20 @@ func TestWhitelistCacheable(t *testing.T) {
 			t.Errorf("%s: whitelistCacheable=%v, want %v", tt.name, got, tt.want)
 		}
 	}
+}
+
+// makeRefreshFunc builds the cache refresh callback (Handler.refreshFunc)
+// from its parts, without a Handler.
+func makeRefreshFunc(
+	resolver *upstream.Resolver,
+	wlResolver *upstream.WhitelistResolver,
+	c *cache.Cache,
+	cfg *config.Config,
+	logger *logging.Logger,
+	timeoutDur time.Duration,
+) func(*dns.Msg) {
+	gate := newUpstreamGate(resolver, wlResolver, c, edns.NewMiddleware(cfg), nil, cfg, logger)
+	gate.setLimit(0)
+	gate.timeout = timeoutDur
+	return newRefresher(gate, logger, timeoutDur, nil).refresh
 }

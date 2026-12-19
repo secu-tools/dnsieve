@@ -42,6 +42,11 @@ var DeprecatedSettings = []DeprecatedSetting{
 		Reason:  "moved to downstream.tls",
 		Version: "1.3.0",
 	},
+	{
+		Key:     "upstream_settings.min_wait_ms",
+		Reason:  "a block now ends the wait whenever it arrives; timeout_ms alone bounds it",
+		Version: "1.4.0",
+	},
 }
 
 // warning is the startup warning for a config file that sets s.

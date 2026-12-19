@@ -3,6 +3,7 @@
 package config
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,10 +19,6 @@ func TestDefaultConfig(t *testing.T) {
 
 	if cfg.UpstreamSettings.TimeoutMS != 2000 {
 		t.Errorf("expected default timeout 2000ms, got %d", cfg.UpstreamSettings.TimeoutMS)
-	}
-
-	if cfg.UpstreamSettings.MinWaitMS != 200 {
-		t.Errorf("expected default min_wait 200ms, got %d", cfg.UpstreamSettings.MinWaitMS)
 	}
 
 	if !cfg.UpstreamSettings.TLS.Verify() {
@@ -90,7 +87,6 @@ protocol = "doh"
 
 [upstream_settings]
 timeout_ms = 5000
-min_wait_ms = 500
 
 [upstream_settings.tls]
 verify_certificates = false
@@ -215,9 +211,6 @@ func TestApplyDefaults_ZeroValues(t *testing.T) {
 
 	if cfg.UpstreamSettings.TimeoutMS != 2000 {
 		t.Errorf("expected timeout 2000, got %d", cfg.UpstreamSettings.TimeoutMS)
-	}
-	if cfg.UpstreamSettings.MinWaitMS != 200 {
-		t.Errorf("expected min_wait 200, got %d", cfg.UpstreamSettings.MinWaitMS)
 	}
 	if cfg.Cache.MaxEntries != 10000 {
 		t.Errorf("expected max_entries 10000, got %d", cfg.Cache.MaxEntries)
@@ -437,6 +430,27 @@ func TestValidate_LogLevel_Valid(t *testing.T) {
 	}
 }
 
+func TestStatsInterval(t *testing.T) {
+	cfg := DefaultConfig()
+	if cfg.Logging.StatsInterval != 0 {
+		t.Errorf("default stats_interval = %d, want 0", cfg.Logging.StatsInterval)
+	}
+	cfg.Logging.StatsInterval = -5
+	warns, errs := cfg.Validate()
+	if hasError(errs, "stats_interval") {
+		t.Errorf("negative stats_interval is an error, want a warning: %v", errs)
+	}
+	found := false
+	for _, w := range warns {
+		if contains(w, "stats_interval") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("expected stats_interval warning for negative value, got: %v", warns)
+	}
+}
+
 func TestValidate_SlowUpstreamMS_Negative_Warning(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.Logging.SlowUpstreamMS = -50
@@ -489,22 +503,6 @@ func TestValidate_DownstreamPort_TooHigh(t *testing.T) {
 				t.Errorf("expected port error containing %q, got: %v", tc.fragment, errs)
 			}
 		})
-	}
-}
-
-func TestValidate_MinWaitVsTimeout_Warning(t *testing.T) {
-	cfg := DefaultConfig()
-	cfg.UpstreamSettings.TimeoutMS = 500
-	cfg.UpstreamSettings.MinWaitMS = 600 // greater than timeout
-	warns, _ := cfg.Validate()
-	found := false
-	for _, w := range warns {
-		if contains(w, "min_wait_ms") {
-			found = true
-		}
-	}
-	if !found {
-		t.Errorf("expected min_wait_ms warning when >= timeout_ms, got: %v", warns)
 	}
 }
 
@@ -901,8 +899,12 @@ func TestValidate_UpstreamTTL_BelowMinus1_IsError(t *testing.T) {
 }
 
 func TestValidate_UpstreamTTL_ExceedsMax_IsError(t *testing.T) {
+	above := int64(math.MaxInt32) + 1
+	if above > math.MaxInt {
+		t.Skip("int is 32 bits: no value above the maximum exists")
+	}
 	cfg := DefaultConfig()
-	cfg.UpstreamSettings.UpstreamTTL = 1 << 31 // math.MaxInt32 + 1
+	cfg.UpstreamSettings.UpstreamTTL = int(above)
 	_, errs := cfg.Validate()
 	if !hasError(errs, "upstream_ttl") {
 		t.Errorf("value exceeding max should produce an error but did not")

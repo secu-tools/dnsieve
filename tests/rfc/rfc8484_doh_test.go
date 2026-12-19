@@ -16,6 +16,8 @@ import (
 
 	"codeberg.org/miekg/dns"
 	"codeberg.org/miekg/dns/dnsutil"
+
+	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 )
 
 // -- RFC 8484: DNS-over-HTTPS --
@@ -221,7 +223,7 @@ func TestRFC8484_DoH_NXDOMAIN(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	body, err := dohPost(ctx, "https://cloudflare-dns.com/dns-query", q.Data)
+	body, err := dohPost(ctx, "https://cloudflare-dns.com/dns-query", dnsmsg.Wire(q))
 	if err != nil {
 		t.Fatalf("DoH: %v", err)
 	}

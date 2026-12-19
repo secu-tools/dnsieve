@@ -4,6 +4,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"testing"
 )
 
@@ -28,8 +29,9 @@ func TestDefaultConfigContent_TTLSettingsMatchDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load default content: %v", err)
 	}
-	if cfg.Cache != DefaultConfig().Cache {
-		t.Errorf("default config file [cache] = %+v, want %+v", cfg.Cache, DefaultConfig().Cache)
+	want := DefaultConfig().Cache
+	if cfg.Cache != want {
+		t.Errorf("default config file [cache] = %+v, want %+v", cfg.Cache, want)
 	}
 }
 
@@ -87,8 +89,14 @@ func TestApplyDefaults_LeavesTTLSettings(t *testing.T) {
 }
 
 func TestValidate_ClientTTLSettingsRange(t *testing.T) {
+	bad := []int{-1}
+	// Above the maximum only exists where int is wider than 32 bits; on
+	// 32-bit platforms MaxRecordTTL is already the largest int.
+	if above := int64(MaxRecordTTL) + 1; above <= math.MaxInt {
+		bad = append(bad, int(above))
+	}
 	for _, name := range []string{"min_ttl", "blocked_ttl", "client_min_ttl", "client_blocked_ttl", "negative_min_ttl"} {
-		for _, v := range []int{-1, MaxRecordTTL + 1} {
+		for _, v := range bad {
 			cfg := DefaultConfig()
 			switch name {
 			case "min_ttl":

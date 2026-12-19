@@ -19,6 +19,7 @@ import (
 	"github.com/secu-tools/dnsieve/internal/config"
 	"github.com/secu-tools/dnsieve/internal/logging"
 	"github.com/secu-tools/dnsieve/internal/testutil"
+	"github.com/secu-tools/dnsieve/internal/upstream"
 )
 
 // shortQueryTimeout lowers the per-query timeout for one test.
@@ -57,8 +58,8 @@ func TestIsTimeout(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := isTimeout(tt.err); got != tt.want {
-				t.Errorf("isTimeout(%v)=%v, want %v", tt.err, got, tt.want)
+			if got := upstream.IsTimeout(tt.err); got != tt.want {
+				t.Errorf("IsTimeout(%v)=%v, want %v", tt.err, got, tt.want)
 			}
 		})
 	}

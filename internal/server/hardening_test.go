@@ -57,7 +57,7 @@ func TestHandleQuery_NonQueryOpcodeIsNotImplemented(t *testing.T) {
 			cfg.Cache.Enabled = true
 			logger := logging.NewStdoutOnly(logging.DefaultConfig(), "test")
 			c := cache.New(100, 3600, 5, 0)
-			resolver := upstream.NewResolverFromClients([]upstream.Client{client}, time.Second, 10*time.Millisecond, logger)
+			resolver := upstream.NewResolverFromClients([]upstream.Client{client}, time.Second, logger)
 			h := NewHandler(resolver, nil, nil, c, logger, cfg)
 
 			resp := h.HandleQuery(context.Background(), q)
@@ -106,7 +106,7 @@ func TestNSIDSubstitute_NotBakedIntoCache(t *testing.T) {
 		return q
 	}
 	client := &mockUpstreamClient{name: "u", response: makeNormalResp(makeQuery("nsid.example.com", dns.TypeA))}
-	resolver := upstream.NewResolverFromClients([]upstream.Client{client}, time.Second, 10*time.Millisecond, logger)
+	resolver := upstream.NewResolverFromClients([]upstream.Client{client}, time.Second, logger)
 	c := cache.New(100, 3600, 5, 0)
 	h := NewHandler(resolver, nil, nil, c, logger, cfg)
 
@@ -140,7 +140,7 @@ func TestNSIDSubstitute_OnUpstreamBlockedReply(t *testing.T) {
 	q.UDPSize = 4096
 	q.Pseudo = append(q.Pseudo, &dns.NSID{})
 	client := &mockUpstreamClient{name: "u", response: makeBlockedResp(q)}
-	resolver := upstream.NewResolverFromClients([]upstream.Client{client}, time.Second, 10*time.Millisecond, logger)
+	resolver := upstream.NewResolverFromClients([]upstream.Client{client}, time.Second, logger)
 	h := NewHandler(resolver, nil, nil, cache.New(10, 60, 5, 0), logger, cfg)
 
 	resp := h.HandleQuery(context.Background(), q)
@@ -166,7 +166,7 @@ func TestMakeRefreshFunc_SanitizesUpstreamOptions(t *testing.T) {
 	cfg := config.DefaultConfig() // NSID mode "strip"
 	cfg.Cache.Enabled = true
 	logger := logging.NewStdoutOnly(logging.DefaultConfig(), "test")
-	resolver := upstream.NewResolverFromClients([]upstream.Client{&mockUpstreamClient{name: "u", response: up}}, time.Second, 10*time.Millisecond, logger)
+	resolver := upstream.NewResolverFromClients([]upstream.Client{&mockUpstreamClient{name: "u", response: up}}, time.Second, logger)
 	c := cache.New(100, 3600, 5, 0)
 
 	makeRefreshFunc(resolver, nil, c, cfg, logger, 2*time.Second)(q)
@@ -216,7 +216,7 @@ func TestMakeRefreshFunc_WhitelistDoesNotCacheServerFailure(t *testing.T) {
 	sf := dnsmsg.NewReply(q)
 	sf.Rcode = dns.RcodeServerFailure
 	wl := newTestWhitelistResolver(t, cfg, sf, []string{"allowed.example.com"})
-	resolver := upstream.NewResolverFromClients(nil, time.Second, 10*time.Millisecond, logger)
+	resolver := upstream.NewResolverFromClients(nil, time.Second, logger)
 
 	makeRefreshFunc(resolver, wl, c, cfg, logger, 2*time.Second)(q)
 
@@ -269,12 +269,12 @@ func TestBuildQueryFromJSONParams_DOFlag(t *testing.T) {
 		{"/dns-query?name=example.com&type=A&do=true", true},
 		{"/dns-query?name=example.com&type=A", false},
 	} {
-		wireQ, status, msg := buildQueryFromJSONParams(httptest.NewRequest("GET", tc.url, nil).URL.Query())
+		wireQ, status, msg := bare(buildQueryFromJSONParams(httptest.NewRequest("GET", tc.url, nil).URL.Query()))
 		if status != 200 {
 			t.Fatalf("%s: status %d (%s)", tc.url, status, msg)
 		}
 		q := new(dns.Msg)
-		q.Data = wireQ
+		dnsmsg.SetWire(q, wireQ)
 		if err := q.Unpack(); err != nil {
 			t.Fatalf("%s: unpack: %v", tc.url, err)
 		}
@@ -316,7 +316,7 @@ func TestHandleQuery_EDNSVersionAboveZeroIsBADVERS(t *testing.T) {
 	q.Version = 1
 	client := &countingClient{mockUpstreamClient: mockUpstreamClient{name: "u", response: makeNormalResp(q)}}
 	logger := logging.NewStdoutOnly(logging.DefaultConfig(), "test")
-	resolver := upstream.NewResolverFromClients([]upstream.Client{client}, time.Second, 10*time.Millisecond, logger)
+	resolver := upstream.NewResolverFromClients([]upstream.Client{client}, time.Second, logger)
 	h := NewHandler(resolver, nil, nil, cache.New(10, 60, 5, 0), logger, config.DefaultConfig())
 
 	resp := h.HandleQuery(context.Background(), q)
@@ -348,7 +348,7 @@ func TestDoH_AppliesListenerRequestChecks(t *testing.T) {
 	logger := logging.NewStdoutOnly(logging.DefaultConfig(), "test")
 	q := makeQuery("example.com", dns.TypeA)
 	client := &countingClient{mockUpstreamClient: mockUpstreamClient{name: "u", response: makeNormalResp(q)}}
-	resolver := upstream.NewResolverFromClients([]upstream.Client{client}, time.Second, 10*time.Millisecond, logger)
+	resolver := upstream.NewResolverFromClients([]upstream.Client{client}, time.Second, logger)
 	cfg := config.DefaultConfig()
 	cfg.Cache.Enabled = false
 	h := NewHandler(resolver, nil, nil, cache.New(10, 60, 5, 0), logger, cfg)
@@ -357,7 +357,7 @@ func TestDoH_AppliesListenerRequestChecks(t *testing.T) {
 		if err := m.Pack(); err != nil {
 			t.Fatalf("pack: %v", err)
 		}
-		req := httptest.NewRequest("POST", "/dns-query", strings.NewReader(string(m.Data)))
+		req := httptest.NewRequest("POST", "/dns-query", strings.NewReader(string(dnsmsg.Wire(m))))
 		req.Header.Set("Content-Type", "application/dns-message")
 		rec := httptest.NewRecorder()
 		dohHandler(rec, req, h, logger)
@@ -365,7 +365,7 @@ func TestDoH_AppliesListenerRequestChecks(t *testing.T) {
 			return rec.Code, nil
 		}
 		r := new(dns.Msg)
-		r.Data = rec.Body.Bytes()
+		dnsmsg.SetWire(r, rec.Body.Bytes())
 		if err := r.Unpack(); err != nil {
 			t.Fatalf("unpack reply: %v", err)
 		}
@@ -502,7 +502,7 @@ func TestHandleQuery_UpstreamFORMERRNeverCached(t *testing.T) {
 			clients = append(clients, &mockUpstreamClient{name: fmt.Sprintf("u%d", i), response: r})
 		}
 		c := cache.New(100, 3600, 5, 0)
-		resolver := upstream.NewResolverFromClients(clients, time.Second, 10*time.Millisecond, logger)
+		resolver := upstream.NewResolverFromClients(clients, time.Second, logger)
 		h := NewHandler(resolver, nil, nil, c, logger, cfg)
 		return h.HandleQuery(context.Background(), makeQuery("example.com", dns.TypeA)), c.Len()
 	}
@@ -539,7 +539,7 @@ func TestECSSubstitute_NeverEchoedToClients(t *testing.T) {
 	cfg.Privacy.ECS.Mode = "substitute"
 	cfg.Privacy.ECS.Subnet = "1.2.3.0/24"
 	logger := logging.NewStdoutOnly(logging.DefaultConfig(), "test")
-	resolver := upstream.NewResolverFromClients([]upstream.Client{&ecsEchoClient{}}, time.Second, 10*time.Millisecond, logger)
+	resolver := upstream.NewResolverFromClients([]upstream.Client{&ecsEchoClient{}}, time.Second, logger)
 	h := NewHandler(resolver, nil, nil, cache.New(100, 3600, 5, 0), logger, cfg)
 
 	for _, withECS := range []bool{true, false, true} { // the last one is a cache hit

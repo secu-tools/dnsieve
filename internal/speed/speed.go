@@ -106,7 +106,7 @@ func RunInteractiveTest(cfg *config.Config, entries []string) error {
 	fmt.Fprintln(os.Stderr, "DNSieve Upstream Speed Test")
 	fmt.Fprintln(os.Stderr, "===========================")
 	fmt.Fprintf(os.Stderr, "Testing %d upstream server(s) with %d domain(s), %d queries each...\n",
-		len(cfg.Upstream), len(targets), queryCount(targets))
+		len(endpoints(cfg)), len(targets), queryCount(targets))
 	if usingDefaults {
 		fmt.Fprintln(os.Stderr, "Domains (built-in defaults):")
 	} else {
@@ -186,13 +186,23 @@ func runTargets(cfg *config.Config, targets []Target) []ServerResult {
 	bootstrapDNS := cfg.UpstreamSettings.BootstrapDNS
 	ipFamily := speedIPFamily(cfg)
 
-	for _, u := range cfg.Upstream {
-		// Test with the TLS settings the proxy would use for this upstream.
+	for _, u := range endpoints(cfg) {
+		// Test with the TLS settings the proxy would use for this server.
 		r := testServer(u, cfg.UpstreamTLS(u), bootstrapDNS, ipFamily, targets)
 		results = append(results, r)
 	}
 
 	return results
+}
+
+// endpoints returns every server of every upstream, in priority order, each
+// with its upstream's block_signals and its own TLS settings.
+func endpoints(cfg *config.Config) []config.UpstreamServer {
+	var out []config.UpstreamServer
+	for i := range cfg.Upstream {
+		out = append(out, cfg.Upstream[i].Endpoints()...)
+	}
+	return out
 }
 
 func testServer(srv config.UpstreamServer, tlsCfg config.ClientTLS, bootstrapDNS, ipFamily string, targets []Target) ServerResult {
@@ -311,7 +321,7 @@ func classifyError(r *ServerResult, domain string, qtype uint16, err error) {
 	errStr := err.Error()
 	dr := DomainResult{Domain: domain, QType: qtype, Error: errStr}
 	switch {
-	case isTimeout(err):
+	case upstream.IsTimeout(err):
 		r.Timeouts++
 		dr.Status = "TIMEOUT"
 		if errors.Is(err, context.DeadlineExceeded) {
@@ -547,19 +557,6 @@ func resolveHost(host, bootstrapDNS, ipFamily string) ([]string, error) {
 }
 
 // isTimeout reports whether err means the upstream did not answer in time.
-func isTimeout(err error) bool {
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
-		return true
-	}
-	var netErr net.Error
-	if errors.As(err, &netErr) && netErr.Timeout() {
-		return true
-	}
-	lower := strings.ToLower(err.Error())
-	return strings.Contains(lower, "timeout") || strings.Contains(lower, "timed out") ||
-		strings.Contains(lower, "deadline exceeded")
-}
-
 func isCertError(s string) bool {
 	lower := strings.ToLower(s)
 	return strings.Contains(lower, "certificate") ||

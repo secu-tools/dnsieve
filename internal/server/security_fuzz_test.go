@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"codeberg.org/miekg/dns"
+
+	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 )
 
 // FuzzReadDOHWireQueryPOSTLimit fuzzes POST DoH payload handling to ensure
@@ -27,7 +29,7 @@ func FuzzReadDOHWireQueryPOSTLimit(f *testing.F) {
 		r := httptest.NewRequest(http.MethodPost, "/dns-query", bytes.NewReader(body))
 		r.Header.Set("Content-Type", "application/dns-message")
 
-		wire, status, _ := readDOHWireQuery(r)
+		wire, status, _ := bare(readDOHQuery(r))
 		if status == http.StatusOK && len(wire) > 65535 {
 			t.Errorf("wire length=%d exceeds DoH body limit", len(wire))
 		}
@@ -59,7 +61,7 @@ func FuzzBuildQueryFromJSONParamsNoPanic(f *testing.F) {
 		}
 
 		r := httptest.NewRequest(http.MethodGet, "/dns-query?"+vals.Encode(), nil)
-		wire, status, _ := buildQueryFromJSONParams(r.URL.Query())
+		wire, status, _ := bare(buildQueryFromJSONParams(r.URL.Query()))
 
 		switch status {
 		case http.StatusOK, http.StatusBadRequest, http.StatusInternalServerError:
@@ -69,7 +71,7 @@ func FuzzBuildQueryFromJSONParamsNoPanic(f *testing.F) {
 
 		if status == http.StatusOK {
 			msg := new(dns.Msg)
-			msg.Data = wire
+			dnsmsg.SetWire(msg, wire)
 			if err := msg.Unpack(); err != nil {
 				t.Fatalf("successful JSON query build produced invalid wire: %v", err)
 			}
@@ -147,7 +149,7 @@ func FuzzParseJSONQueryAdvanced(f *testing.F) {
 		}
 
 		r := httptest.NewRequest(http.MethodGet, "/dns-query?"+vals.Encode(), nil)
-		_, status, _ := buildQueryFromJSONParams(r.URL.Query())
+		_, status, _ := bare(buildQueryFromJSONParams(r.URL.Query()))
 
 		// Expected standard HTTP status codes
 		switch status {

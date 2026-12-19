@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"codeberg.org/miekg/dns"
+
+	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 )
 
 // Connection-pool tuning for DoT. RFC 7858 Section 3.4: clients SHOULD reuse
@@ -324,13 +326,12 @@ func (p *dotPool) roundTrip(ctx context.Context, c *dotConn, msg *dns.Msg, timeo
 		p.forget(c, id, false)
 		return nil, false, fmt.Errorf("pack DNS query: %w", err)
 	}
-	if len(q.Data) > 0xFFFF {
+	if n := len(dnsmsg.Wire(q)); n > 0xFFFF {
 		p.forget(c, id, false)
-		return nil, false, fmt.Errorf("DNS query of %d bytes exceeds the TCP length prefix", len(q.Data))
+		return nil, false, fmt.Errorf("DNS query of %d bytes exceeds the TCP length prefix", n)
 	}
-	frame := make([]byte, 2+len(q.Data))
-	binary.BigEndian.PutUint16(frame, uint16(len(q.Data)))
-	copy(frame[2:], q.Data)
+	// Pack puts the RFC 7766 length prefix in front, so Data is the frame.
+	frame := q.Data
 
 	sent := time.Now()
 	c.writeMu.Lock()
@@ -403,7 +404,10 @@ func (p *dotPool) readLoop(c *dotConn) {
 			p.fail(c, err)
 			return
 		}
-		body := make([]byte, binary.BigEndian.Uint16(hdr[:]))
+		// The frame as the library keeps a message: length prefix, then body.
+		frame := make([]byte, dns.MsgPrefixSize+int(binary.BigEndian.Uint16(hdr[:])))
+		copy(frame, hdr[:])
+		body := frame[dns.MsgPrefixSize:]
 		if _, err := io.ReadFull(c.conn, body); err != nil {
 			p.fail(c, err)
 			return
@@ -433,7 +437,7 @@ func (p *dotPool) readLoop(c *dotConn) {
 		}
 
 		m := new(dns.Msg)
-		m.Data = body
+		m.Data = frame
 		switch err := m.Unpack(); {
 		case err != nil:
 			// The frame was intact, so other queries are unaffected.

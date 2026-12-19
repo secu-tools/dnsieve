@@ -19,6 +19,8 @@ import (
 	"codeberg.org/miekg/dns"
 	"codeberg.org/miekg/dns/dnsutil"
 	"codeberg.org/miekg/dns/rdata"
+
+	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 )
 
 const testAddr = "10.0.0.1:853"
@@ -49,9 +51,7 @@ func (f *fakeUpstream) dial(_ context.Context, _ string, _ time.Duration) (net.C
 		if err := m.Pack(); err != nil {
 			panic(err)
 		}
-		frame := make([]byte, 2+len(m.Data))
-		binary.BigEndian.PutUint16(frame, uint16(len(m.Data)))
-		copy(frame[2:], m.Data)
+		frame := m.Data // Pack frames the message with its length
 		writeMu.Lock()
 		server.Write(frame) //nolint:errcheck // a closed pipe is a test outcome
 		writeMu.Unlock()
@@ -68,7 +68,7 @@ func (f *fakeUpstream) dial(_ context.Context, _ string, _ time.Duration) (net.C
 				return
 			}
 			q := new(dns.Msg)
-			q.Data = body
+			dnsmsg.SetWire(q, body)
 			if err := q.Unpack(); err != nil {
 				return
 			}

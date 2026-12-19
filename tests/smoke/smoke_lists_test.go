@@ -39,7 +39,6 @@ protocol = "doh"
 
 [upstream_settings]
 timeout_ms = 5000
-min_wait_ms = 200
 %s
 [downstream.plain]
 enabled = true
@@ -78,7 +77,6 @@ protocol = "doh"
 
 [upstream_settings]
 timeout_ms = 5000
-min_wait_ms = 200
 %s
 [downstream.plain]
 enabled = true

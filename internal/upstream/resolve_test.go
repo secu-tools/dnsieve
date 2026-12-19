@@ -266,7 +266,7 @@ func TestHostResolver_Addr_ConcurrentCallsSafe(t *testing.T) {
 
 func TestHostResolver_Addr_ConcurrentExpiredCallsSafe(t *testing.T) {
 	// Multiple goroutines calling Addr() on an expired resolver: only one
-	// should perform the DNS query; others should return the stale address.
+	// should perform the DNS query; others should return the expired address.
 	var queryCount atomic.Int32
 	serverAddr := startCountingBootstrapServer(t, []string{"10.4.4.1"}, &queryCount)
 
@@ -533,8 +533,7 @@ func startCountingBootstrapServer(t *testing.T, ips []string, queryCount *atomic
 			queryCount.Add(1)
 
 			q := new(dns.Msg)
-			q.Data = make([]byte, n)
-			copy(q.Data, buf[:n])
+			dnsmsg.SetWire(q, buf[:n])
 			if err := q.Unpack(); err != nil {
 				continue
 			}
@@ -557,7 +556,7 @@ func startCountingBootstrapServer(t *testing.T, ips []string, queryCount *atomic
 			if packErr := resp.Pack(); packErr != nil {
 				continue
 			}
-			conn.WriteTo(resp.Data, addr)
+			conn.WriteTo(dnsmsg.Wire(resp), addr)
 		}
 	}()
 
@@ -584,8 +583,7 @@ func startBootstrapServerWithTTL(t *testing.T, replyIP string, ttl uint32) strin
 				return
 			}
 			q := new(dns.Msg)
-			q.Data = make([]byte, n)
-			copy(q.Data, buf[:n])
+			dnsmsg.SetWire(q, buf[:n])
 			if err := q.Unpack(); err != nil {
 				continue
 			}
@@ -604,7 +602,7 @@ func startBootstrapServerWithTTL(t *testing.T, replyIP string, ttl uint32) strin
 			if packErr := resp.Pack(); packErr != nil {
 				continue
 			}
-			conn.WriteTo(resp.Data, addr)
+			conn.WriteTo(dnsmsg.Wire(resp), addr)
 		}
 	}()
 

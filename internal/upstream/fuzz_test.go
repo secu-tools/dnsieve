@@ -116,7 +116,7 @@ func FuzzResolveWithMockResponses(f *testing.F) {
 		clients := []Client{
 			&mockClient{name: "fuzz-mock", response: mockMsg},
 		}
-		r := NewResolverFromClients(clients, 500*time.Millisecond, 10*time.Millisecond, logger)
+		r := NewResolverFromClients(clients, 500*time.Millisecond, logger)
 		r.slowThreshold = 0
 
 		// Use t.Context() so that when the fuzz run ends (fuzztime expired) the

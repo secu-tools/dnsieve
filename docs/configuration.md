@@ -1,35 +1,41 @@
 # Configuration
 
-DNSieve uses a TOML configuration file. On first run, if no config file
-exists, DNSieve prompts you to generate a default one.
+DNSieve uses a TOML configuration file. If none exists at the
+[default location](files.md#config-files) (or the `--cfgfile` path),
+DNSieve offers to generate one. The generated file, with every key and its
+default, is also in [default-config.toml](default-config.toml).
 
-## Config File Location
+The file is written readable by its owner only (mode 0600), since a
+listener private key (`key_base64`) can go in it. DNSieve warns at startup
+if a config or key file holding a private key is readable by other users.
 
-| Platform       | Default Path                              |
-|----------------|------------------------------------------|
-| Linux / macOS  | `/etc/dnsieve/config.toml`               |
-| Windows        | `<exe_dir>\config\config.toml`           |
+Changes take effect on restart; list files reload on their own
+([hot reload](#hot-reload)).
 
-Override with `--cfgfile /path/to/config.toml`.
+## Common Changes
 
-## Generating a Default Config
+The defaults work as they are. Most setups change only these:
 
-```bash
-dnsieve
-# If no config exists, you will be prompted:
-#   Config file not found: /etc/dnsieve/config.toml
-#   Would you like to generate a default config file? [Y/n]
-```
+| To | Set | See |
+|---|---|---|
+| Use the standard DNS port | `[downstream.plain] port = 53` | [Downstream Listeners](#downstream-listeners), [port 53](troubleshooting.md#permission-denied-binding-to-port-53) |
+| Pick other providers | `[[upstream]]` entries | [Upstream DNS Servers](#upstream-dns-servers) |
+| Serve DoT or DoH to clients | `[downstream.dot]`, `[downstream.doh]`, `[downstream.tls]` | [Listener Certificate](#listener-certificate) |
+| Serve clients outside private networks | `[access_control] allow` | [Access Control](#access-control-access_control) |
+| Never block, or always block, a name | `[whitelist]`, `[blacklist]` | [Whitelist](#whitelist), [Blacklist](#blacklist) |
+| Change what a blocked name returns | `[blocking] mode` | [Blocking Mode](#blocking-mode) |
+| Log every query | `log_level_file = "json"` | [Logging](#logging) |
 
-The generated file is also available without running DNSieve:
-[default-config.toml](default-config.toml).
+The rest of this page is the full reference.
 
 ## Upstream DNS Servers
 
-DNSieve queries all configured upstream servers concurrently. If **any**
+DNSieve queries all configured upstreams concurrently. If **any**
 upstream signals a domain is blocked, the blocked response is returned.
 What counts as a block is set per upstream with
-[`block_signals`](#block-signals-block_signals).
+[`block_signals`](#block-signals-block_signals). An upstream is one
+provider; it can be reached on
+[several servers](#several-servers-for-one-provider-servers-strategy).
 
 > [!TIP]
 > Pick 2-3 fast providers with complementary filtering. More than 3
@@ -158,6 +164,58 @@ Suggested values:
 > [!TIP]
 > `dnsieve --speed <blocked-domain>` shows which signal each upstream matched.
 
+### Several Servers for One Provider (`servers`, `strategy`)
+
+Most providers offer the same filtering on several servers, such as a DoH
+and a DoT address. List them together in one upstream instead of as
+separate upstreams:
+
+```toml
+[[upstream]]
+name = "Cloudflare"
+strategy = "failover"
+block_signals = ["ede:15", "ede:16", "ede:17", "null_ip", "refused"]
+servers = [
+  { address = "https://security.cloudflare-dns.com/dns-query", protocol = "doh" },
+  { address = "security.cloudflare-dns.com:853", protocol = "dot" },
+]
+```
+
+The upstream is still **one vote** in the block consensus: a block from any
+upstream wins, and an allowed answer needs every upstream. Each query goes
+to **one** of its servers, and that server's answer is the provider's
+answer. Two separate upstreams for the same provider cost two queries per
+lookup; one upstream with two servers costs one, and the second server takes
+over when the first fails.
+
+> [!IMPORTANT]
+> Only list servers with the **same filtering** in one upstream. DNSieve
+> takes the first answer it gets, so if one server blocks a name and
+> another does not, the block can be missed. Two block lists of one provider
+> (for example Quad9 with and without its malware filter) must be two
+> upstreams.
+
+| `strategy` | Queries per lookup | Picks |
+|---|---|---|
+| `failover` (default) | 1 | The first healthy server in the listed order. The next takes over when it fails. |
+| `round_robin` | 1 | The healthy servers in turn, spreading the load. |
+| `random` | 1 | A healthy server picked at random. |
+| `fastest` | 1 per healthy server | Every healthy server at once; the first usable answer wins. Lowest latency, highest query cost. |
+
+Each server sets `address`, `protocol` and optionally `tls`, which overrides
+the upstream's `tls` key by key (and that overrides
+`[upstream_settings.tls]`). `name`, `block_signals` and `strategy` are set
+on the upstream, for all its servers. An upstream takes either `servers` or
+`address` and `protocol`, not both; up to 16 servers.
+
+Only healthy servers are asked: a server that keeps failing is skipped for
+a while, up to 5 minutes. When a server fails or is slow, the next one is
+asked within the same `timeout_ms`, so a lookup can cost an extra query now
+and then. If every server is down, they are tried anyway.
+
+The query log names the server that answered and lists every server asked
+(see [logging](logging.md)); the statistics report counts each server.
+
 ### Additional Providers
 
 ```toml
@@ -181,10 +239,12 @@ protocol = "udp"
 
 ```toml
 [upstream_settings]
-timeout_ms = 2000            # Per-upstream query timeout
-min_wait_ms = 200            # Minimum wait for block consensus
+timeout_ms = 2000            # How long to wait for upstreams on a cache miss
 bootstrap_dns = "9.9.9.9:53,149.112.112.112:53"  # Bootstrap DNS for DoH/DoT hostname resolution
 max_idle_conns = 128         # Connections kept per upstream (DoT/DoH)
+max_concurrent_lookups = 4096  # Upstream lookups in flight at once (0 = no limit)
+max_lookups_per_client = 1024  # Fair share per client once 75% busy (0 = off)
+lookup_quota_exempt = []       # Forwarders the share does not apply to
 ```
 
 ### Connection pooling (`max_idle_conns`)
@@ -211,17 +271,68 @@ Mainly affects DoT. DoH upstreams that speak HTTP/2 multiplex every concurrent
 query onto one connection, so the cap only applies there on an HTTP/1.1
 fallback. Plain UDP upstreams do not pool.
 
-### timeout_ms vs min_wait_ms
+### Lookup limit (`max_concurrent_lookups`)
 
-- **`timeout_ms`** is the hard deadline for each upstream query.
-- **`min_wait_ms`** is the minimum time DNSieve waits before accepting an
-  early result, so a fast non-blocking upstream cannot win before a slower
-  blocking upstream has a chance to signal a block.
+The most upstream lookups DNSieve runs at once. Clients asking for a name that
+is already being looked up [share that lookup](caching.md#sharing-identical-upstream-lookups)
+and do not count, so the limit only matters when many *different* uncached
+names arrive together: a flood of random names from malware, a scan, or an
+attack.
+
+When the limit is reached, a new cache miss gets a
+[stale answer](caching.md#serve-stale-rfc-8767) if there is one, otherwise
+SERVFAIL. Cached and blocked answers are not affected. DNSieve logs a warning
+at most every 10 seconds while lookups are being turned away.
+
+The default of 4096 is sized for a large deployment (a server farm or an
+enterprise resolver tier) and is far above what a household or office needs.
+The [statistics report](logging.md#statistics-report) shows the peak number of
+lookups in flight; set `0` to remove the limit.
+
+### Per-client share (`max_lookups_per_client`, `lookup_quota_exempt`)
+
+Without a share, one client sending unique names under a slow zone could take
+every lookup slot, and every other client would get SERVFAIL. Once 75% of
+`max_concurrent_lookups` are in flight, a client already holding
+`max_lookups_per_client` lookups is turned away instead, so a single client
+never holds more than 75% of the slots and the rest stay free for others.
+Below 75% busy the share does not apply, so ordinary traffic never meets it.
+
+| Option | Description |
+|--------|-------------|
+| `max_lookups_per_client` | Lookups one client address may hold once the server is 75% busy (capped at that 75%). `0` = no share. Default: 1024. |
+| `lookup_quota_exempt` | Addresses or CIDR prefixes the share does not apply to: downstream forwarders (an office or Active Directory DNS server, a NAT gateway) that carry many users on one address. Default: empty. |
+
+Lookups that join one already in flight, and background refreshes, never
+count against a client's share.
+
+Behind a reverse proxy, DoH clients are told apart by the address the proxy
+passes on (see "DoH Behind a Reverse Proxy"), so each has its own share. A
+proxy that passes no address makes all its clients share one: add it to
+`lookup_quota_exempt` then.
+
+### Timeout (`timeout_ms`)
+
+On a cache miss every upstream is queried at once, and `timeout_ms` is how
+long DNSieve waits for them:
+
+- **A block** from any upstream is returned, and cached, as soon as it
+  arrives. Block-wins needs no other answer.
+- **An allowed answer** waits for every upstream, up to `timeout_ms`, so a
+  fast upstream that allows a domain cannot win over a slower one that
+  blocks it.
+- **An upstream that misses the timeout** is given up on for that query,
+  whether it is slow or not answering at all (DoH, DoT and UDP alike). The
+  client gets the best answer received, or SERVFAIL if none arrived. That
+  answer is not cached, and a block the late upstream would have sent is
+  missed.
 
 > [!IMPORTANT]
-> Set `min_wait_ms` high enough for your slowest blocking upstream to
-> respond, but no higher (it is a latency floor on cache misses). 150-300 ms
-> works well for public blocking resolvers.
+> Set `timeout_ms` above the slowest response time of your blocking
+> upstreams, including a fresh TLS handshake after an idle period. Too low,
+> and slow blocks are missed; too high, and an upstream that stops answering
+> delays every cache miss by the full timeout. The default of 2000 ms suits
+> public resolvers.
 
 ### Bootstrap DNS
 
@@ -355,8 +466,8 @@ WARN  | 2026/12/07 12:23:09 [dnsieve] DoT client uses weak TLS: v1.2, X25519, TL
 
 Things to know:
 
-- `pqc` fails against servers without post-quantum key exchange. When this
-  was written, Quad9 had none; Cloudflare, Google, AdGuard and NextDNS did.
+- `pqc` fails against servers without post-quantum key exchange. Quad9,
+  Cloudflare, Google, AdGuard and NextDNS have it.
 - Listeners default to `legacy`, since many clients still lack TLS 1.3.
   Upstreams default to `modern`: a server that only speaks TLS 1.2 needs
   `legacy`.
@@ -408,7 +519,87 @@ enabled = false
 listen_addresses = ["0.0.0.0", "::"]
 port = 4433  # Change to 443 for standard DoH (requires root/admin)
 use_plaintext_http = false  # Set true for reverse proxy (no TLS cert needed)
+cors_allow_origins = []     # Web origins allowed to read answers (CORS); empty = none
+
+[downstream.doh.forwarded]
+enabled = true                           # Client address from a trusted proxy's header
+header = "X-Forwarded-For"               # or "Forwarded" (RFC 7239), "X-Real-IP"
+trusted_proxies = ["127.0.0.0/8", "::1/128"]
+
+[downstream.limits]
+max_connections = 65536        # Client connections held open, all clients (0 = no limit)
+max_connections_per_ip = 4096  # Client connections held open, one address (0 = no limit)
+
+[downstream.rate_limit]
+queries_per_second = 5000      # Per client, UDP and TCP/DoT/DoH apart (0 = no limit)
+burst = 10000                  # Short bursts above the rate (0 = queries_per_second)
+ipv4_prefix = 32               # Addresses limited together as one client
+ipv6_prefix = 64
+udp_truncate_every = 2         # Over the limit: every Nth UDP query gets TC=1, the rest dropped
+exempt = ["127.0.0.0/8", "::1/128"]
 ```
+
+### Connection Limits (`[downstream.limits]`)
+
+Each TCP, DoT or DoH connection costs a file descriptor and memory for as long
+as it stays open (up to `tcp_keepalive.client_timeout_sec` when idle). Without
+a cap, one client could open connections until the process runs out of file
+descriptors. A connection over a limit is closed as soon as it is accepted.
+
+| Option | Description |
+|--------|-------------|
+| `max_connections` | Client connections held open across all stream listeners. Lowered automatically to 75% of the process file-descriptor limit when that is smaller (logged at startup); raise the limit (systemd `LimitNOFILE`, `ulimit -n`) to use more. `0` = no limit. Default: 65536. |
+| `max_connections_per_ip` | Client connections held open from one address. Keep it generous: a NAT gateway or a forwarder carries many users on one address. `0` = no limit. Default: 4096. |
+
+The defaults are sized for a large deployment. Closed connections are counted
+and logged at most every 10 seconds.
+
+### Rate Limit (`[downstream.rate_limit]`)
+
+A token bucket per client caps the queries per second it may send. A client
+is an address cut to `ipv4_prefix` or `ipv6_prefix` bits, so `/24` and `/56`
+treat a whole subnet as one client. The check runs right after access
+control and before the cache, and costs about 35 to 50 ns per query.
+
+| Option | Description |
+|--------|-------------|
+| `queries_per_second` | Sustained queries per second one client may send. `0` = no limit. Default: 5000. |
+| `burst` | Queries above the rate a client may send at once (browser start-up, cache warm-up). `0` = `queries_per_second`. Default: 10000. |
+| `ipv4_prefix`, `ipv6_prefix` | Prefix lengths of the addresses limited together: 1-32 and 1-128. Defaults: 32 (one address) and 64 (one host or subnet). |
+| `udp_truncate_every` | Of the UDP queries over the limit, every Nth gets an empty truncated (TC=1) reply and the rest are dropped. `0` drops them all, `1` truncates every one. Default: 2. |
+| `exempt` | Addresses or CIDR prefixes never limited. Default: loopback. |
+
+UDP and the connection-based transports (TCP, DoT and DoH) are counted
+apart. A UDP source address can be forged: an attacker who floods DNSieve in
+a victim's name drives the victim's UDP bucket over the limit. The truncated
+replies tell the victim's resolver to retry over TCP, which cannot be
+forged and has a bucket of its own, so the victim keeps getting answers
+while the flood is dropped. A truncated reply is no larger than the query,
+so it reflects nothing. TCP, DoT and DoH queries over the limit get
+REFUSED.
+
+The defaults are sized for a large deployment: an ordinary host sends a few
+queries per second, a busy NAT gateway or forwarder a few thousand. Raise the
+limit, or add the address to `exempt`, for a downstream resolver that
+forwards a large network through DNSieve. The limiter tracks at most about
+a million clients (about 120 MB); past that, new clients share one client's quota per
+transport, so a flood from forged addresses cannot grow memory without bound.
+Idle clients are forgotten. Limited queries are counted and logged at most
+every 10 seconds.
+
+### DoH CORS (`cors_allow_origins`)
+
+By default the DoH listener sends no CORS headers, so a script on a web page a
+client visits cannot read answers from it (internal names, or the remaining
+TTLs that reveal what other users looked up). List the origins of web apps
+that should query DNSieve from a browser, as `scheme://host[:port]`:
+
+```toml
+cors_allow_origins = ["https://dns-dashboard.example.com"]
+```
+
+`"*"` allows every origin and draws a startup warning.
+`Access-Control-Allow-Private-Network` is never sent.
 
 ### IPv4 and IPv6 Listening
 
@@ -427,40 +618,107 @@ DNSieve binds each address with an explicit single-family socket type, so
 configuring both `0.0.0.0` and `::` does not cause the dual-stack
 "address already in use" conflict seen on Linux and Windows.
 
-### DoH Without TLS (Reverse Proxy)
+### DoH Behind a Reverse Proxy
 
 If you run DNSieve behind a reverse proxy like nginx that handles TLS
 termination, set `use_plaintext_http = true`. No TLS certificate is needed
 in this mode. A warning is logged at startup as a reminder.
 
-## Cache
+The connection then comes from the proxy, and the client's address arrives
+in a header the proxy sets. `[downstream.doh.forwarded]` reads it:
 
 ```toml
-[cache]
+[downstream.doh.forwarded]
 enabled = true
-max_entries = 10000  # evict closest-to-expiry entry when full
-blocked_ttl = 86400        # how long a blocked reply is cached (seconds)
-min_ttl = 60               # minimum cache lifetime of an answer (seconds)
-client_min_ttl = 0         # minimum record TTL sent to clients (0 = upstream TTL)
-client_blocked_ttl = 86400 # TTL of a blocked reply as clients see it
-negative_min_ttl = 600     # minimum negative-caching time for NXDOMAIN/NODATA
-renew_percent = 10         # background refresh when this % of TTL remains (0 = off)
+header = "X-Forwarded-For"   # or "Forwarded" (RFC 7239), "X-Real-IP"
+trusted_proxies = ["127.0.0.0/8", "::1/128"]
 ```
 
 | Option | Description |
 |--------|-------------|
-| `enabled` | Enable or disable the in-memory response cache. Default: `true`. |
-| `max_entries` | Maximum number of cached entries. When full, the entry closest to expiry is removed first (TTL-priority, not LRU). |
-| `blocked_ttl` | How long a blocked reply is cached. `0` = not cached. Default: 86400. |
-| `min_ttl` | Minimum time an answer is cached, so short CDN TTLs do not cause constant upstream queries. `0` = no minimum. Default: 60. |
-| `client_min_ttl` | Minimum record TTL sent to clients. Raise it to cut client re-queries. `0` = upstream TTLs as-is. Default: 0. |
-| `client_blocked_ttl` | TTL clients get for a blocked reply. Default: 86400. |
-| `negative_min_ttl` | Minimum time clients cache "does not exist" answers. `0` = as the domain owner set it. Default: 600. |
-| `renew_percent` | Threshold (0-99) at which a near-expiry entry triggers a background upstream re-query while the cached response is served immediately. `0` disables background refresh. Default: 10. |
+| `enabled` | Take the client address from the header of a trusted proxy's requests. Default: `true`. |
+| `header` | `"X-Forwarded-For"` (default), `"Forwarded"` (RFC 7239) or `"X-Real-IP"`, in any case. |
+| `trusted_proxies` | Addresses or CIDR prefixes of your proxies. Default: loopback, a proxy on the same host. |
 
-For detailed behavior -- TTL adjustment on serve, eviction algorithm, background
-refresh paths (including how whitelisted entries are refreshed), memory sizing,
-and all edge cases -- see [docs/caching.md](caching.md).
+- The header is believed only on a request whose connection comes from a
+  trusted proxy. From any other address it is ignored (and counted in a
+  warning), so a client that connects directly cannot claim to be someone
+  else.
+- The addresses are read right to left, the one the proxy added first. Each
+  trusted proxy is skipped, and the first other address is the client. A
+  client can write any address it likes into the header, but only to the
+  left of what the proxy appends, so it cannot pass for another client.
+  When every address is a trusted proxy, the leftmost is the client.
+- A malformed address, `unknown`, an obfuscated identifier (RFC 7239
+  section 6.3) or a `Forwarded` element without `for=` met before the client
+  leaves the client unknown, and the request is refused with HTTP 403
+  rather than served as the proxy. Configure the proxy so the address it
+  adds is always readable.
+- The client address is what `[access_control]` checks (HTTP 403 when
+  refused), and what the rate limit, the per-client lookup share and the
+  logs use.
+- On the DoH listener, connections from trusted proxies are exempt from
+  `downstream.limits.max_connections_per_ip`, since every client of the
+  proxy arrives on them.
+- Configure the proxy to append the connecting address (nginx:
+  `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`, or
+  `X-Real-IP $remote_addr`). List only your proxies: trusting a range that
+  ordinary clients connect from lets them pick their own address, and
+  trusting everything is warned about at startup.
+- A proxy on another host goes in `trusted_proxies` and in
+  `[access_control]`.
+
+The plain and DoT listeners take the address of the connection; they have
+no header to read.
+
+## TCP Keepalive (RFC 7828)
+
+Controls the idle timeout of client TCP, DoT and DoH connections.
+
+```toml
+[tcp_keepalive]
+client_timeout_sec = 120    # Idle timeout of client TCP/DoT/DoH connections (seconds)
+```
+
+[Details](protocol.md#tcp-keepalive-rfc-7828).
+
+## Access Control (`[access_control]`)
+
+```toml
+[access_control]
+allow = [
+  "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+  "169.254.0.0/16", "::1/128", "fc00::/7", "fe80::/10",
+]
+```
+
+The client addresses DNSieve answers. A UDP query from any other address is
+dropped without a reply (nothing to reflect toward a spoofed source), and a
+TCP, DoT or DoH connection from one is closed when accepted. The default covers
+loopback, the private ranges (RFC 1918, IPv6 ULA) and link-local, so DNSieve is
+not an open resolver even on a host with a public address.
+
+A firewall stays the first line of defense, but it is easy to bypass by
+accident: Docker published ports skip host firewall rules (ufw, firewalld), and
+IPv6 rules are often missing when IPv4 is locked down.
+
+- Entries are addresses or CIDR prefixes; IPv4-mapped IPv6 clients are
+  matched as IPv4.
+- Add other networks your clients use, for example `"100.64.0.0/10"` for
+  Tailscale or CGNAT, or a public office range.
+- `["0.0.0.0/0", "::/0"]` serves everyone (an open resolver; a startup warning
+  says so). An empty list is a startup error.
+- Behind a reverse proxy, DoH requests are checked on the client address
+  the proxy passes on (see "DoH Behind a Reverse Proxy"); a refused client
+  gets HTTP 403. The proxy's own address must be allowed too.
+- Refused clients are counted and logged at most every 10 seconds, with the
+  last refused address, so a client missing from the list is easy to spot.
+- Large lists are fine. At startup the list is compiled into sorted,
+  merged address ranges (as nftables does for interval sets), so a lookup
+  takes about the same time for 10 entries as for 100,000. Overlapping,
+  nested and adjacent entries cost nothing.
+- `["0.0.0.0/1", "128.0.0.0/1"]` and similar lists that add up to a whole
+  address family count as serving everyone and get the same warning.
 
 ## Blocking Mode
 
@@ -475,6 +733,8 @@ ipv4 = "0.0.0.0"       # null mode A answer, e.g. a block page
 ipv6 = "::"            # null mode AAAA answer
 ede_code = 0           # 0 = no EDE (default), 15, 16 or 17
 ede_text = "Blocked ({source})"
+block_all_types = true      # a block of one record type blocks the whole name
+wait_for_same_name = false  # other types wait for a lookup in flight
 ```
 
 | Key        | Default                | Values |
@@ -510,37 +770,51 @@ only if specific client software handles them better.
 > With `"refused"`, some clients fall back to another DNS resolver,
 > bypassing the proxy entirely.
 
+### A Block Applies to the Whole Name
+
+Filtering providers block names, not record types: a blocked name is blocked
+for A, AAAA, HTTPS and every other type. Two settings use this to save
+upstream queries.
+
+| Key                  | Default | Effect |
+|----------------------|---------|--------|
+| `block_all_types`    | `true`  | Once the upstreams block a lookup of A, AAAA or HTTPS for a name, its other types are answered as blocked from the cache for `cache.blocked_ttl`, without asking the upstreams. Needs the cache. |
+| `wait_for_same_name` | `false` | A lookup waits for one of another record type of the same name already in flight, and is blocked with it instead of asking the upstreams. |
+
+**How `block_all_types` works.** The block is stored once per name, class
+and CD bit, next to the per-type entries (it takes one cache slot). Like
+every cache entry it is kept apart by the CD bit: a block made by CD=1
+lookups answers only CD=1 lookups, and a CD=0 block only CD=0 ones. A query of
+another type gets the blocked reply of its own type: `0.0.0.0` for A, `::`
+for AAAA, NODATA for the rest in `"null"` mode, with the EDE text naming the
+upstream that blocked. Only a block of A, AAAA or HTTPS counts: those are
+the types filters block a name on, while a lookup of, say, AXFR or ANY can be
+refused for reasons that have nothing to do with filtering, so its block
+stays its own. The types that made the block keep their own entries, so a
+background refresh of one (`cache.renew_percent`) renews the block of the
+name, or lifts it when every upstream answers that type without a block. An
+answer for any other type does not lift it: the block covers the whole name.
+A whitelist reload that whitelists the name removes it, like the name's
+other entries. It is never served stale.
+
+**When to use `wait_for_same_name`.** Browsers ask A, AAAA and HTTPS at the
+same moment, so with `block_all_types` alone a blocked name still costs
+three lookups the first time. With `wait_for_same_name`, AAAA and HTTPS wait
+for the A lookup in flight and take its block: one lookup instead of three.
+The cost is latency for names that are not blocked: the waiting types are
+looked up only after the first, which adds that lookup's time to them. Turn
+it on to send fewer upstream queries; leave it off when latency matters
+more. A lookup of the same type does not wait; it joins the lookup in flight
+when it is the same query (see shared lookups). A lookup waits only for one
+with the same CD bit, and only a lookup of A, AAAA or HTTPS passes its block
+on. Background refreshes never wait.
+
+Neither setting weakens block-wins: a name is answered as blocked only
+because an upstream blocked it, and an allowed answer still needs every
+upstream.
+
 For the exact wire format of each mode see
 [protocol.md -- Blocked Response Format](protocol.md#blocked-response-format).
-
-## Logging
-
-```toml
-[logging]
-log_level_stdout = "info"    # json, debug, info, warn, error, off
-log_level_file   = "info"    # same values -- controls the rotating log file
-log_max_size_mb  = 10        # Max file size before rotation
-log_max_backups  = 5         # Rotated files to keep
-log_max_age_days = 30        # Max age of rotated files
-slow_upstream_ms = 200       # Warn when upstream exceeds this (0 = disabled)
-```
-
-See [docs/logging.md](logging.md) for full documentation on text and JSON log
-formats, output modes, the complete JSON schema, and configuration examples.
-
-### slow_upstream_ms
-
-When an upstream takes longer than `slow_upstream_ms` milliseconds to respond,
-a warning is logged in all output modes. In JSON mode the `upstream[].slow`
-field is also set to `true` in the `dns_query` event. Default: 200. Set to
-`0` to disable.
-
-Setting `log_level_stdout` (or `log_level_file`) to `json` emits a structured
-`dns_query` event for every DNS query including cache hit/miss status with TTL
-and remaining TTL, per-upstream response details, and final query results.
-`dns_query` events are only emitted in JSON mode; text modes do not include
-per-query lines.
-
 
 ## Whitelist
 
@@ -659,17 +933,9 @@ are never blocked by a reload.
 
 ### Domain Matching
 
-Domains support two matching modes based on the entry format:
-
-```text
-# Exact match only -- subdomains NOT matched
-example.com
-
-# Wildcard match -- matches apex and all subdomains
-*.example.com
-||example.com^              # blocklist only: AdGuard block rule (same as *.example.com)
-@@||example.com^            # allowlist only: AdGuard exception rule (same as *.example.com)
-```
+A plain entry matches that name only; `*.example.com`, `||example.com^` and
+`@@||example.com^` match the name and every name under it (see
+[List Files](#list-files)).
 
 > [!NOTE]
 > A wildcard base must contain at least one dot: TLD-wide entries like
@@ -753,15 +1019,25 @@ When both whitelist and blacklist are enabled, queries are processed in
 this order:
 
 1. **DDR** (Discovery of Designated Resolvers) -- handled first
-2. **Whitelist check** -- if the domain is whitelisted:
+2. **[Local zones](#local-zones)** -- names reserved for local use are
+   answered locally; they never reach the whitelist, blacklist, cache or
+   upstreams. An excluded zone takes the steps below.
+3. **ANY queries** -- answered with a minimal HINFO record (see
+   [Query Handling](#query-handling)), unless the name is known to be
+   blocked, which the steps below answer.
+4. **Whitelist check** -- if the domain is whitelisted:
    a. **Whitelist cache check** -- return the cached result immediately if
       a prior whitelist resolution is still valid (entry tagged Whitelisted).
    b. **Whitelist resolver** -- query the dedicated non-blocking upstream,
       store the result in the shared cache (tagged Whitelisted=true), return.
-3. **Blacklist check** -- if matched, return a blocked response immediately.
+5. **Blacklist check** -- if matched, return a blocked response immediately.
    No cache lookup and no cache write occur for locally-blacklisted domains.
-4. **General cache** -- return a cached response if available.
-5. **Upstream** -- query all configured upstream servers; cache the result.
+6. **General cache** -- return a cached response if available.
+7. **Upstream** -- query all configured upstream servers; scrub the answer
+   (`query_handling.scrub_responses`) and cache the result.
+
+Before any of this, each query passes the listener's checks: access
+control, the rate limit, and the header check (see [Query Handling](#query-handling)).
 
 For a detailed explanation of how whitelist results are cached, how the
 shared-cache design works, and how cache entries are selectively invalidated
@@ -786,6 +1062,171 @@ Because `||domain^` lines are silently skipped by the allowlist and
 > lists, and since the whitelist is checked first, such entries become
 > unconditionally whitelisted -- they will never be blocked. Keep
 > plain/wildcard/hosts entries in dedicated blocklist or allowlist files.
+
+## Query Handling
+
+```toml
+[query_handling]
+any_queries = "minimal"   # "minimal", "minimal_udp" or "forward"
+any_ttl = 3600            # TTL of the synthesized HINFO record (seconds)
+scrub_responses = true    # remove records an upstream answer should not contain
+```
+
+### ANY Queries (`any_queries`, `any_ttl`)
+
+ANY queries (RFC 8482) are rarely used for real lookups, but their large
+answers make them a favorite for amplification attacks.
+
+| Mode | Behavior |
+|------|----------|
+| `minimal` | (Default) Answer with one synthesized HINFO record whose CPU field is `RFC8482` and whose OS field is empty, as RFC 8482 section 4.2 describes. Nothing is sent upstream. |
+| `minimal_udp` | Minimal over UDP; ANY queries over TCP, DoT and DoH, whose source cannot be forged, are sent upstream (RFC 8482 section 4.4 allows a responder to answer differently by transport). |
+| `forward` | Send ANY queries upstream like any other. |
+
+`any_ttl` is the TTL of the HINFO record, in seconds (RFC 8482 asks for one
+long enough to stop repeated ANY queries). Default: 3600.
+
+A name known to be blocked (blacklisted, or blocked by the upstreams for
+another record type) still gets the blocked reply. The HINFO record is not
+signed: DNSieve forwards and holds no zone keys, so a validating client
+that asks ANY for a signed zone sees an unsigned answer. Use `forward` or
+`minimal_udp` if a client relies on that.
+
+### Response Scrubbing (`scrub_responses`)
+
+Before an upstream answer is cached or sent, DNSieve removes the records it
+should not contain, as resolvers such as Unbound and BIND do:
+
+- **Answer section:** records off the query name's CNAME/DNAME chain, and
+  records of a type other than the one asked (any type is kept for ANY).
+- **Authority section:** SOA, NS and DS records of a zone that is not at or
+  above a name on the chain; NSEC and NSEC3 records outside that zone; any
+  other type.
+- **Additional section:** everything but A and AAAA records of names a kept
+  NS, MX, SRV, SVCB or HTTPS record points to.
+
+DNSSEC signatures stay with the records they sign, and the proofs of the
+zone stay, so validating clients still work. Block detection sees the
+answer as the upstream sent it. Records removed are logged at debug level.
+Default: `true`.
+
+### Header Check
+
+A query whose header claims more than 8 records after the question is
+answered from the header alone, before the rest is read: NOTIMP for an
+opcode other than QUERY (RFC 8906), otherwise FORMERR (RFC 1035 section
+4.1.1, "unable to interpret the query"). A real query carries at most two,
+an OPT record and a TSIG or SIG(0), so this never touches a real client,
+while a crafted query claiming thousands of records costs no more than an
+ordinary one. It has no setting.
+
+## Local Zones
+
+Some names are reserved for local use, and their RFCs tell DNS servers to
+answer them locally instead of sending them on. DNSieve does, so these
+names never cost an upstream query.
+Public resolvers give the same answers, so clients see no difference.
+
+```toml
+[local_zones]
+enabled = true              # Answer the zones below locally
+exclude = []                # Zones to resolve normally instead
+```
+
+| Names | Answer | RFC |
+|---|---|---|
+| `localhost` and names under it | `127.0.0.1` (A), `::1` (AAAA), NODATA for other types | RFC 6761 s6.3 |
+| `invalid`, `test` | NXDOMAIN | RFC 6761 s6.2, s6.4 |
+| `local` (mDNS) | NXDOMAIN | RFC 6762 s22.1 |
+| `onion` (Tor) | NXDOMAIN | RFC 7686 s2 |
+| `home.arpa`, `service.arpa` | empty zone | RFC 8375, RFC 9665 |
+| `resolver.arpa` | NODATA (DDR answers `_dns.resolver.arpa` SVCB first) | RFC 9462 s6.4 |
+| Reverse lookups of private (`10/8`, `172.16/12`, `192.168/16`), loopback, link-local, "this network", broadcast, shared (`100.64/10`) and documentation IPv4 addresses, and of `::`, `::1`, `fd00::/8`, `fe80::/10` and `2001:db8::/32` | empty zone | RFC 6303, RFC 7793 |
+
+An empty zone answers NXDOMAIN for every name below it, and clients cache
+negative answers for 3 hours. The zones are the IANA Locally-Served DNS
+Zones registry plus the special-use names above. Wire details:
+[protocol.md](protocol.md#local-zones-rfc-6303-rfc-6761).
+
+Names the RFCs say to resolve normally are not affected: `example`,
+`example.com`, `.net` and `.org` (RFC 6761 s6.5), `alt` (RFC 9476) and
+`ipv4only.arpa` (RFC 8880). Neither are unofficial suffixes such as `.lan`
+or `.home`.
+
+**When to exclude a zone.** If an upstream is a local router that answers
+your LAN's names or reverse lookups, exclude those zones so the queries
+reach it:
+
+```toml
+[local_zones]
+exclude = ["168.192.in-addr.arpa", "home.arpa"]
+```
+
+Zone names are matched exactly, in any case, with or without the trailing
+dot. Use the zone name from the table (for `192.168.0.0/16` reverse lookups,
+`168.192.in-addr.arpa`); a name that is not a local zone gets a startup
+warning. To resolve `test` names upstream, for a private test network, use
+`exclude = ["test"]` (RFC 6761 s6.2). `enabled = false` turns local zones
+off entirely.
+
+## Discovery of Designated Resolvers (RFC 9461/9462)
+
+DDR allows clients to discover that DNSieve supports encrypted DNS
+protocols by querying `_dns.resolver.arpa.` for SVCB records.
+
+```toml
+[ddr]
+enabled = false             # Enable DDR SVCB responses
+```
+
+When enabled, queries for `_dns.resolver.arpa. SVCB` are answered locally
+with SVCB records advertising the proxy's enabled encrypted listeners
+(DoT and/or DoH). With neither listener enabled there is nothing to
+advertise; the query, like every other query under `resolver.arpa`, is
+answered by the [local zones](#local-zones) with NODATA (RFC 9462 s4).
+
+## Cache
+
+```toml
+[cache]
+enabled = true
+max_entries = 10000        # when full, rarely used entries are evicted
+max_entry_bytes = 16384    # largest answer cached, in bytes (0 = no cap)
+max_bytes = 0              # total size of cached answers (0 = max_entries x 4096)
+blocked_ttl = 86400        # how long a blocked reply is cached (seconds)
+min_ttl = 60               # minimum cache lifetime of an answer (seconds)
+client_min_ttl = 0         # minimum record TTL sent to clients (0 = upstream TTL)
+client_blocked_ttl = 86400 # TTL of a blocked reply as clients see it
+negative_min_ttl = 600     # minimum negative-caching time for NXDOMAIN/NODATA
+renew_percent = 10         # background refresh when this % of TTL remains (0 = off)
+serve_stale = true         # RFC 8767: answer from expired data when upstreams fail
+stale_max_age = 86400      # keep expired answers this long (seconds)
+stale_ttl = 30             # TTL of records in a stale answer (seconds)
+stale_recheck = 30         # after a failure, serve stale this long before retrying
+stale_client_timeout_ms = 1800 # serve stale if upstreams have not answered by then
+```
+
+| Option | Description |
+|--------|-------------|
+| `enabled` | Enable or disable the in-memory response cache. Default: `true`. |
+| `max_entries` | Maximum number of cached entries. When full, an expired or rarely used entry is removed, so names clients keep asking for stay cached whatever their TTL (see [caching.md](caching.md#eviction-policy)). |
+| `max_entry_bytes` | Largest answer cached, in wire bytes. A larger one is still sent to the client, just not kept. Ordinary answers are a few hundred bytes. `0` = no cap. Default: 16384. |
+| `max_bytes` | Total size of the cached answers, in wire bytes. When it is reached, entries are evicted (expired ones first) until the cache fits, so memory stays bounded even if someone fills the cache with very large answers. `0` = automatic: `max_entries` x 4096 (40 MB at 10,000 entries). Default: 0. |
+| `blocked_ttl` | How long a blocked reply is cached. `0` = not cached. Default: 86400. |
+| `min_ttl` | Minimum time an answer is cached, so short CDN TTLs do not cause constant upstream queries. `0` = no minimum. Default: 60. |
+| `client_min_ttl` | Minimum record TTL sent to clients. Raise it to cut client re-queries. `0` = upstream TTLs as-is. Default: 0. |
+| `client_blocked_ttl` | TTL clients get for a blocked reply. Default: 86400. |
+| `negative_min_ttl` | Minimum time clients cache "does not exist" answers. `0` = as the domain owner set it. Default: 600. |
+| `renew_percent` | Threshold (0-99) at which a near-expiry entry triggers a background upstream re-query while the cached response is served immediately. `0` disables background refresh. Default: 10. |
+| `serve_stale` | Serve-stale (RFC 8767): keep expired answers and serve them, marked with Extended DNS Error 3 (or 19 for NXDOMAIN), when the upstreams fail or are slow. `false` gives SERVFAIL instead. Default: `true`. |
+| `stale_max_age` | How long an expired answer is kept for serve-stale (RFC 8767 maximum stale timer), 1-604800 seconds. Default: 86400. |
+| `stale_ttl` | TTL of every record in a stale answer, 1-3600 seconds. RFC 8767 requires more than 0 and recommends 30. Default: 30. |
+| `stale_recheck` | After a failed lookup, how long the stale answer is served without asking the upstreams again (RFC 8767 failure recheck timer), 1-300 seconds. Below 30 gives a warning. Default: 30. |
+| `stale_client_timeout_ms` | If the upstreams have not answered within this time and an expired answer exists, the client gets the stale answer and the lookup carries on in the background (RFC 8767 client response timer). `0` = off: the client waits for the upstreams. Should be below `upstream_settings.timeout_ms`. Default: 1800, or off when `timeout_ms` is not above that. |
+
+For detailed behavior -- TTL adjustment on serve, eviction algorithm, background
+refresh paths (including how whitelisted entries are refreshed), serve-stale,
+memory sizing, and all edge cases -- see [docs/caching.md](caching.md).
 
 ## Privacy (EDNS0 Options)
 
@@ -841,30 +1282,25 @@ upstream_padding = true     # Add RFC 8467 block-length padding to encrypted ups
 
 Client padding is automatic; see [Padding](protocol.md#padding-rfc-7830--rfc-8467).
 
-## TCP Keepalive (RFC 7828)
-
-Controls the idle timeout of client TCP and DoT connections.
+## Logging
 
 ```toml
-[tcp_keepalive]
-client_timeout_sec = 120    # Idle timeout of client TCP/DoT connections (seconds)
+[logging]
+log_level_stdout = "info"    # json, debug, info, warn, error, off
+log_level_file   = "info"    # same values -- controls the rotating log file
+log_max_size_mb  = 10        # Max file size before rotation
+log_max_backups  = 5         # Rotated files to keep
+log_max_age_days = 30        # Max age of rotated files
+slow_upstream_ms = 200       # Warn when upstream exceeds this (0 = disabled)
+stats_interval   = 0         # Statistics report every N seconds (0 = shutdown and SIGUSR1 only)
 ```
 
-[Details](protocol.md#tcp-keepalive-rfc-7828).
-
-## Discovery of Designated Resolvers (RFC 9461/9462)
-
-DDR allows clients to discover that DNSieve supports encrypted DNS
-protocols by querying `_dns.resolver.arpa.` for SVCB records.
-
-```toml
-[ddr]
-enabled = false             # Enable DDR SVCB responses
-```
-
-When enabled, queries for `_dns.resolver.arpa. SVCB` are answered locally
-with SVCB records advertising the proxy's enabled encrypted listeners
-(DoT and/or DoH).
+- `json` logs a structured event for every query; the text levels log
+  operational messages only. Formats and fields: [logging.md](logging.md).
+- `slow_upstream_ms`: an upstream slower than this is logged as a warning.
+- `stats_interval`: `3600` gives an hourly
+  [statistics report](logging.md#statistics-report); it is always written
+  at shutdown and on `SIGUSR1`.
 
 ## CLI Flags
 
@@ -881,61 +1317,10 @@ Both single-dash (`-cfgfile`) and double-dash (`--cfgfile`) are accepted.
 
 ## Validation
 
-On startup, DNSieve validates the config and reports warnings and errors.
-
-**Errors (prevent startup):**
-
-Upstreams:
-- No `[[upstream]]` entries configured
-- `upstream[N].address` is empty
-- `upstream[N].protocol` not one of `doh`, `dot`, `udp`
-- `upstream[N].block_signals` has an invalid entry
-- `upstream[N].name` is blank, over 64 bytes, or has control characters
-- `upstream_settings.bootstrap_ip_family` not one of `auto`, `ipv4`, `ipv6`
-- `upstream_settings.upstream_ttl` < -1 (must be -1, 0, or a positive integer)
-- `upstream_settings.upstream_ttl` > 2,147,483,647
-
-Listeners:
-- No downstream listeners enabled (plain, dot, and doh are all `enabled = false`)
-- `downstream.plain.listen_addresses` empty when plain listener is enabled
-- `downstream.dot.listen_addresses` empty when DoT is enabled
-- `downstream.doh.listen_addresses` empty when DoH is enabled
-- `downstream.*.port` > 65535
-
-TLS:
-- DoT enabled but no TLS certificate in `[downstream.tls]` (`cert_file`/`key_file` or `cert_base64`/`key_base64`)
-- DoH (HTTPS mode) enabled but no TLS certificate configured
-- A [tls table](#tls-profiles) with an unknown profile, version, group or
-  cipher suite, or a weak option without `profile = "all"`
-- A malformed `cert_sha256`
-- A `tls` table on a `udp` upstream or a `udp` whitelist resolver
-- An `http://` DoH upstream or whitelist resolver without
-  `verify_certificates = false`, or with `cert_sha256`
-
-Cache:
-- `cache.renew_percent` < 0 or > 99
-- `cache.max_entries` < 0
-- `cache.blocked_ttl`, `cache.min_ttl`, `cache.client_min_ttl`,
-  `cache.client_blocked_ttl`, or `cache.negative_min_ttl` outside 0-2147483647
-
-Logging:
-- `logging.log_level_stdout` / `logging.log_level_file` not one of `json`, `debug`, `info`, `warn`, `error`, `off`
-- `logging.log_max_size_mb` < 0
-
-Blocking:
-- `blocking.mode` not one of `null`, `nxdomain`, `nodata`, `refused`
-
-Privacy:
-- `privacy.ecs.mode` not one of `strip`, `forward`, `substitute`
-- `privacy.ecs.mode = "substitute"` but `privacy.ecs.subnet` is not set
-- `privacy.cookies.mode` not one of `strip`, `reoriginate`
-- `privacy.nsid.mode` not one of `strip`, `forward`, `substitute`
-- `tcp_keepalive.client_timeout_sec` < 0
-
-Whitelist:
-- `whitelist.resolver_protocol` not one of `doh`, `dot`, `udp`
-
----
+DNSieve checks the config at startup and before `--speed`. A value it
+cannot use stops startup with an `ERROR |` line that names the key and what
+it accepts; the allowed values are in each section above, and the common
+cases in [troubleshooting](troubleshooting.md#config-validation-errors-on-startup).
 
 **Warnings (startup proceeds, logged to stderr):**
 
@@ -948,19 +1333,29 @@ Upstreams:
   `verify_certificates = false` and no `cert_sha256`
 - `Insecure TLS profile` where `profile = "all"` is in use
 - `upstream_settings.timeout_ms` < 100 ms
-- `upstream_settings.min_wait_ms` >= `timeout_ms` (block consensus may not function correctly)
+- `upstream_settings.max_concurrent_lookups` between 1 and 15
 - More than 3 upstream servers configured
 - Any upstream uses `protocol = "udp"` (plain DNS, unencrypted)
 - `upstream[N].block_signals` has a signal that also matches normal names, e.g. a bare `nxdomain`
 
 Listeners:
 - DoH listener running in plain HTTP mode (`use_plaintext_http = true`)
+- `downstream.limits.max_connections_per_ip` above `max_connections`
+- `downstream.doh.cors_allow_origins` contains `"*"`
+
+Access control:
+- `access_control.allow` admits every address (`0.0.0.0/0` or `::/0`)
+
+File permissions (not on Windows):
+- The config file holds `downstream.tls.key_base64` and other users can read it
+- `downstream.tls.key_file` can be read by other users
 
 Blocking:
 - `blocking.mode = "refused"` (some clients may fall back to another resolver)
 
 Logging:
 - `logging.slow_upstream_ms` is negative (treated as 0, disabled)
+- `logging.stats_interval` is negative (treated as 0, disabled)
 
 Privacy:
 - `privacy.ecs.mode = "forward"` (sends client IP subnet to upstreams, reduces privacy)
@@ -972,18 +1367,14 @@ Whitelist / Blacklist:
 
 ---
 
-**Runtime warnings (logged after startup, during domain list loading):**
+**List loading (startup and each reload):**
 
-- A glob pattern in `list_files` matches no files, or a file fails to open -- warning logged, entry/file skipped
-- All `list_files` loaded but no valid domain entries found -- warning logged
-- Lines that are not a comment, blank, Adblock header, or valid domain entry are counted as invalid; a warning with the total count follows each load. Debug level logs each invalid line. Mode-crossing rules (`||` in an allowlist, `@@||` in a blocklist) are silently skipped and not counted.
-- Entries violating DNS length limits (label > 63 chars or name > 253 chars, RFC 1035 s2.3.4) are rejected as invalid.
-- Total loaded domain count exceeds 100,000 -- warning logged (large lists are not officially supported)
-
-**Deduplication** is applied automatically and order-independently during
-loading: a broader wildcard removes any exact entry or narrower wildcard it
-covers, at any depth and across files. The result is reported at startup:
-`Blacklist: loaded 42 domains (3 dedup), 1 invalid from list files`
+- A glob that matches no file is skipped with a warning. A file that cannot
+  be read is skipped at startup; on a reload the previous list is kept.
+- Lines that are not a valid entry are counted and reported after each load
+  (see [Hot Reload](#hot-reload)); entries longer than DNS allows (a label
+  over 63 or a name over 253 characters) count as invalid.
+- No valid entry in any file, or more than 100,000 entries, gives a warning.
 
 > [!NOTE]
 > `whitelist.resolver_address` is not checked at startup. An unreachable
@@ -1003,3 +1394,4 @@ your config file.
 | `upstream_settings.verify_certificates` | v1.3.0 | moved to upstream_settings.tls |
 | `upstream.verify_certificates` | v1.3.0 | moved to the upstream's tls |
 | `tls` | v1.3.0 | moved to downstream.tls |
+| `upstream_settings.min_wait_ms` | v1.4.0 | a block now ends the wait whenever it arrives; timeout_ms alone bounds it |

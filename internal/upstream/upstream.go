@@ -5,9 +5,12 @@
 package upstream
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -24,18 +27,34 @@ import (
 // not match the query it was sent for.
 var errQuestionMismatch = errors.New("response question does not match the query")
 
-// Result holds the outcome of a single upstream query.
+// Result holds the outcome of a query to one upstream.
 type Result struct {
-	Index  int
+	// Index is the upstream's position in the configured list.
+	Index int
+	// Client is the server that gave the result.
 	Client string
-	// Name identifies the upstream in text sent to DNS clients
-	// (UpstreamOptions.Name).
+	// Name is the upstream's configured name (UpstreamOptions.Name); empty
+	// when none is set.
 	Name       string
 	Msg        *dns.Msg
 	Inspect    dnsmsg.InspectResult
 	Err        error
 	DurationMS int64  // wall-clock time for the upstream query in milliseconds
 	Protocol   string // "doh", "dot", or "udp"
+	// Attempts holds, for an upstream with several servers, the result of
+	// each server query that had finished when the result was chosen, in
+	// the order they finished; the last is this result's own. Nil for an
+	// upstream with one server.
+	Attempts []*Result
+	// Pending lists the servers of the upstream still being asked when the
+	// result was chosen (see Resolver.ask).
+	Pending []ServerRef
+}
+
+// ServerRef names one server of an upstream.
+type ServerRef struct {
+	Address  string
+	Protocol string // "doh", "dot", or "udp"
 }
 
 // OK reports whether the upstream responded without error and without
@@ -44,14 +63,15 @@ func (r *Result) OK() bool {
 	return r.Err == nil && r.Msg != nil && !r.Inspect.ServFail
 }
 
-// Resolver fans out DNS queries to multiple upstream servers and
-// applies the block-consensus logic.
+// Resolver fans out DNS queries to multiple upstreams and applies the
+// block-consensus logic.
 type Resolver struct {
-	clients []Client
-	// upstreams[i] holds the options of clients[i], with every field set.
-	upstreams     []UpstreamOptions
+	// ups holds the upstreams in priority order.
+	ups []*upstreamSet
+	// perFanOut is how many server queries a fan-out sends when every
+	// server is healthy (see Upstreams).
+	perFanOut     int
 	timeout       time.Duration
-	minWait       time.Duration
 	slowThreshold time.Duration
 	logger        *logging.Logger
 	edns          *edns.Middleware
@@ -74,19 +94,39 @@ type UpstreamOptions struct {
 	// Signals decide when a response is a block; nil uses the default set.
 	Signals *dnsmsg.BlockSignals
 	// Name identifies the upstream in text sent to DNS clients, the EDE of
-	// a blocked reply. "" uses the client's full address.
+	// a blocked reply. "" uses the full address of the server that answered
+	// (FanOutResult.BlockedByName).
 	Name string
+	// Strategy picks the server of an upstream with several
+	// (config.Strategy*); "" is config.StrategyFailover.
+	Strategy string
 }
 
-// withDefaults fills the unset fields of o for client c.
-func (o UpstreamOptions) withDefaults(c Client) UpstreamOptions {
+// withDefaults fills the unset fields of o, except Name, which stays empty
+// when no name is configured.
+func (o UpstreamOptions) withDefaults() UpstreamOptions {
 	if o.Signals == nil {
 		o.Signals = dnsmsg.DefaultBlockSignals()
 	}
-	if o.Name == "" {
-		o.Name = c.String()
+	if o.Strategy == "" {
+		o.Strategy = config.StrategyFailover
 	}
 	return o
+}
+
+// addUpstream adds an upstream with the given servers' clients.
+func (r *Resolver) addUpstream(clients []Client, opts UpstreamOptions) {
+	if len(clients) == 0 || len(clients) > maxServers {
+		// Config validation allows at most 16; anything else is a bug in
+		// the caller.
+		panic(fmt.Sprintf("upstream: %d servers in one upstream, want 1 to %d", len(clients), maxServers))
+	}
+	u := &upstreamSet{opts: opts.withDefaults()}
+	for _, c := range clients {
+		u.servers = append(u.servers, &server{client: c})
+	}
+	r.ups = append(r.ups, u)
+	r.perFanOut += u.perFanOut()
 }
 
 // NewResolver creates a resolver from the given config.
@@ -98,73 +138,90 @@ func NewResolver(cfg *config.Config, logger *logging.Logger) (*Resolver, error) 
 	}
 	resolveMode := cfg.UpstreamSettings.UpstreamTTL
 	renewPercent := cfg.Cache.RenewPercent
-	clients := make([]Client, 0, len(cfg.Upstream))
-	upstreams := make([]UpstreamOptions, 0, len(cfg.Upstream))
+	r := &Resolver{
+		timeout:       time.Duration(cfg.UpstreamSettings.TimeoutMS) * time.Millisecond,
+		slowThreshold: time.Duration(cfg.Logging.SlowUpstreamMS) * time.Millisecond,
+		logger:        logger,
+		edns:          edns.NewMiddleware(cfg),
+	}
 	for _, u := range cfg.Upstream {
 		sig, err := u.ParseBlockSignals()
 		if err != nil {
-			closeClients(clients)
-			return nil, fmt.Errorf("upstream %s: %w", u.Address, err)
+			r.Close()
+			return nil, fmt.Errorf("upstream %s: %w", u.Endpoints()[0].Address, err)
 		}
-		var opts TLSOptions
-		if u.Protocol != "udp" {
-			if opts, err = NewTLSOptions(cfg.UpstreamTLS(u)); err != nil {
+		var clients []Client
+		for _, e := range u.Endpoints() {
+			c, err := newEndpointClient(cfg, e, bootstrapIPs, ipFamily, resolveMode, renewPercent, logger)
+			if err != nil {
 				closeClients(clients)
-				return nil, fmt.Errorf("upstream %s: tls: %w", u.Address, err)
+				r.Close()
+				return nil, fmt.Errorf("upstream %s: %w", e.Address, err)
 			}
+			clients = append(clients, c)
 		}
-		c, err := NewClient(u, opts, bootstrapIPs, ipFamily, resolveMode, renewPercent, logger)
-		if err != nil {
-			closeClients(clients)
-			return nil, fmt.Errorf("upstream %s: %w", u.Address, err)
-		}
-		clients = append(clients, c)
-		upstreams = append(upstreams, UpstreamOptions{Signals: sig, Name: strings.TrimSpace(u.Name)}.withDefaults(c))
+		r.addUpstream(clients, UpstreamOptions{
+			Signals:  sig,
+			Name:     strings.TrimSpace(u.Name),
+			Strategy: u.Strategy,
+		})
 	}
+	return r, nil
+}
 
-	slowThreshold := time.Duration(cfg.Logging.SlowUpstreamMS) * time.Millisecond
-
-	return &Resolver{
-		clients:       clients,
-		upstreams:     upstreams,
-		timeout:       time.Duration(cfg.UpstreamSettings.TimeoutMS) * time.Millisecond,
-		minWait:       time.Duration(cfg.UpstreamSettings.MinWaitMS) * time.Millisecond,
-		slowThreshold: slowThreshold,
-		logger:        logger,
-		edns:          edns.NewMiddleware(cfg),
-	}, nil
+// newEndpointClient creates the client of one upstream server, with the
+// TLS settings the config gives it.
+func newEndpointClient(cfg *config.Config, e config.UpstreamServer, bootstrapIPs []string, ipFamily string, resolveMode, renewPercent int, logger *logging.Logger) (Client, error) {
+	var opts TLSOptions
+	if e.Protocol != "udp" {
+		var err error
+		if opts, err = NewTLSOptions(cfg.UpstreamTLS(e)); err != nil {
+			return nil, fmt.Errorf("tls: %w", err)
+		}
+	}
+	return NewClient(e, opts, bootstrapIPs, ipFamily, resolveMode, renewPercent, logger)
 }
 
 // NewResolverFromClients creates a resolver directly from client instances,
 // every one with the default options. This is primarily useful for testing.
-func NewResolverFromClients(clients []Client, timeout, minWait time.Duration, logger *logging.Logger) *Resolver {
-	return NewResolverFromClientsWithOptions(clients, nil, nil, timeout, minWait, logger)
+func NewResolverFromClients(clients []Client, timeout time.Duration, logger *logging.Logger) *Resolver {
+	return NewResolverFromClientsWithOptions(clients, nil, nil, timeout, logger)
 }
 
 // NewResolverFromClientsWithOptions is NewResolverFromClients with the
 // options of each client: opts[i] belongs to clients[i], and a missing entry
 // or unset field uses the default. m is the EDNS middleware
 // (edns.NewMiddleware); nil uses the default policy.
-func NewResolverFromClientsWithOptions(clients []Client, opts []UpstreamOptions, m *edns.Middleware, timeout, minWait time.Duration, logger *logging.Logger) *Resolver {
-	upstreams := make([]UpstreamOptions, len(clients))
+func NewResolverFromClientsWithOptions(clients []Client, opts []UpstreamOptions, m *edns.Middleware, timeout time.Duration, logger *logging.Logger) *Resolver {
+	servers := make([][]Client, len(clients))
 	for i, c := range clients {
-		if i < len(opts) {
-			upstreams[i] = opts[i]
-		}
-		upstreams[i] = upstreams[i].withDefaults(c)
+		servers[i] = []Client{c}
 	}
+	return NewResolverFromServers(servers, opts, m, timeout, logger)
+}
+
+// NewResolverFromServers creates a resolver from the clients of each
+// upstream's servers: servers[i] are the servers of upstream i, opts[i] its
+// options (a missing entry or unset field uses the default). m is the EDNS
+// middleware; nil uses the default policy.
+func NewResolverFromServers(servers [][]Client, opts []UpstreamOptions, m *edns.Middleware, timeout time.Duration, logger *logging.Logger) *Resolver {
 	if m == nil {
 		m = defaultMiddleware()
 	}
-	return &Resolver{
-		clients:       clients,
-		upstreams:     upstreams,
+	r := &Resolver{
 		timeout:       timeout,
-		minWait:       minWait,
 		slowThreshold: 200 * time.Millisecond,
 		logger:        logger,
 		edns:          m,
 	}
+	for i, clients := range servers {
+		var o UpstreamOptions
+		if i < len(opts) {
+			o = opts[i]
+		}
+		r.addUpstream(clients, o)
+	}
+	return r
 }
 
 // defaultMiddleware is the EDNS middleware of a resolver built without a
@@ -177,7 +234,11 @@ func defaultMiddleware() *edns.Middleware {
 // Close releases the connections held by every upstream client. Callers that
 // build a Resolver for bounded work must call this.
 func (r *Resolver) Close() {
-	closeClients(r.clients)
+	for _, u := range r.ups {
+		for _, s := range u.servers {
+			s.client.Close()
+		}
+	}
 }
 
 func closeClients(clients []Client) {
@@ -258,7 +319,8 @@ type FanOutResult struct {
 	// BlockedBy is the upstream address that signalled the block (empty if from cache).
 	BlockedBy string
 	// BlockedByName names the same upstream for text sent to DNS clients:
-	// its configured name, or else its full address. Empty if from cache.
+	// its configured name, or else the full address of the server that
+	// blocked. Empty if from cache.
 	BlockedByName string
 	// BlockSignal is the block signal of BlockedBy that matched, e.g.
 	// "nxdomain_no_soa". Empty unless Blocked.
@@ -277,10 +339,36 @@ type FanOutResult struct {
 	WaitAll func() []*Result
 }
 
-// resolveUpstream issues a single query to one upstream client, logs
-// timing/errors, and writes the Result into results[idx] under mu.
-// A signal is sent on blockDetected if the response is a block.
-func (r *Resolver) resolveUpstream(ctx context.Context, idx int, c Client, query *dns.Msg, qname string, results []*Result, mu *sync.Mutex, blockDetected chan<- struct{}) {
+// timedOut reports whether a query error means the server ran out of
+// time: a context deadline, a socket deadline (a plain client sets one
+// from the context) or a network timeout. It looks at error types only, so
+// a server's own error text cannot pass for a timeout.
+func timedOut(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+// IsTimeout reports whether err looks like a timeout: timedOut, or error
+// text that says so, for errors from other libraries that lose the type.
+func IsTimeout(err error) bool {
+	if timedOut(err) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "timeout") || strings.Contains(lower, "timed out") ||
+		strings.Contains(lower, "deadline exceeded")
+}
+
+// attempt sends query to server s of upstream idx and returns the result.
+// It updates the server's counters and, for an upstream with several
+// servers, its health; also when the upstream's result has been chosen
+// already (see ask).
+func (r *Resolver) attempt(ctx context.Context, idx int, s *server, query *dns.Msg, qname string) *Result {
+	c, u := s.client, r.ups[idx]
+	track := len(u.servers) > 1
 	if r.logger.DebugEnabled() {
 		r.logger.Debugf("Upstream[%d] query %s -> %s", idx, qname, c)
 	}
@@ -288,6 +376,9 @@ func (r *Resolver) resolveUpstream(ctx context.Context, idx int, c Client, query
 	// RFC 6891: rebuild OPT record from scratch for upstream
 	upstreamQuery := r.edns.PrepareUpstreamQuery(query, c.String(), clientTransport(c))
 
+	if track {
+		s.health.started()
+	}
 	start := time.Now()
 	resp, err := c.Query(ctx, upstreamQuery)
 	elapsed := time.Since(start)
@@ -297,49 +388,62 @@ func (r *Resolver) resolveUpstream(ctx context.Context, idx int, c Client, query
 		resp, err = nil, errQuestionMismatch
 	}
 
-	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			r.logger.Warnf("Upstream[%d] %s timed out resolving %s", idx, c, qname)
-		} else {
-			r.logger.Warnf("Upstream[%d] %s error resolving %s: %v", idx, c, qname, err)
-		}
-	} else if r.slowThreshold > 0 && elapsed > r.slowThreshold {
-		r.logger.Warnf("Slow upstream[%d] %s took %dms to resolve %s", idx, c, elapsed.Milliseconds(), qname)
-	}
-
-	// RFC 7873: update per-upstream cookie state immediately after receiving
-	// the response so that the correct upstream address is recorded. This must
-	// happen before result aggregation, where the address is no longer tracked.
-	if err == nil && resp != nil {
-		r.edns.ProcessResponseCookieOnly(resp, c.String())
-	}
-
-	var inspect dnsmsg.InspectResult
-	if err == nil && resp != nil {
-		inspect = r.upstreams[idx].Signals.Inspect(resp)
-	} else {
-		inspect = dnsmsg.InspectResult{ServFail: true}
-	}
-
-	if r.logger.DebugEnabled() {
-		r.logger.Debugf("Upstream[%d] %s: blocked=%v signal=%q servfail=%v rcode=%d err=%v",
-			idx, c, inspect.Blocked, inspect.BlockSignal, inspect.ServFail, inspect.Rcode, err)
-	}
-
 	res := &Result{
 		Index:      idx,
 		Client:     c.String(),
-		Name:       r.upstreams[idx].Name,
+		Name:       u.opts.Name,
 		Msg:        resp,
-		Inspect:    inspect,
 		Err:        err,
 		DurationMS: elapsed.Milliseconds(),
 		Protocol:   clientProtocol(c),
 	}
+	slow := r.slowThreshold > 0 && elapsed > r.slowThreshold
+	if err != nil {
+		// A server of an upstream with several is logged at debug level:
+		// another server may have answered for the upstream already, and
+		// a server that keeps failing shows in its counters and is skipped.
+		logf := r.logger.Warnf
+		if track {
+			s.health.failed(time.Now())
+			logf = r.logger.Debugf
+		}
+		if timedOut(err) {
+			logf("Upstream[%d] %s timed out resolving %s", idx, c, qname)
+		} else {
+			logf("Upstream[%d] %s error resolving %s: %v", idx, c, qname, err)
+		}
+		res.Inspect = dnsmsg.InspectResult{ServFail: true}
+	} else {
+		if track {
+			s.health.answered(elapsed)
+		}
+		if slow {
+			r.logger.Warnf("Slow upstream[%d] %s took %dms to resolve %s", idx, c, elapsed.Milliseconds(), qname)
+		}
+		// RFC 7873: update per-upstream cookie state immediately after
+		// receiving the response so that the correct upstream address is
+		// recorded. This must happen before result aggregation, where the
+		// address is no longer tracked.
+		r.edns.ProcessResponseCookieOnly(resp, c.String())
+		res.Inspect = u.opts.Signals.Inspect(resp)
+	}
+
+	if r.logger.DebugEnabled() {
+		r.logger.Debugf("Upstream[%d] %s: blocked=%v signal=%q servfail=%v rcode=%d err=%v",
+			idx, c, res.Inspect.Blocked, res.Inspect.BlockSignal, res.Inspect.ServFail, res.Inspect.Rcode, err)
+	}
+	s.stats.record(res, elapsed, slow)
+	return res
+}
+
+// resolveUpstream asks upstream idx and writes its Result into results[idx]
+// under mu. A signal is sent on blockDetected if the result is a block.
+func (r *Resolver) resolveUpstream(ctx context.Context, idx int, query *dns.Msg, qname string, results []*Result, mu *sync.Mutex, blockDetected chan<- struct{}) {
+	res := r.ask(ctx, idx, query, qname)
 
 	mu.Lock()
 	results[idx] = res
-	isBlock := res.OK() && inspect.Blocked
+	isBlock := res.OK() && res.Inspect.Blocked
 	mu.Unlock()
 
 	if isBlock {
@@ -358,12 +462,14 @@ func (r *Resolver) resolveUpstream(ctx context.Context, idx int, c Client, query
 //  3. If some have server errors -> don't cache, return best available
 //  4. If servers disagree on NXDOMAIN -> don't cache
 //
-// When a block is detected in Phase 1 (before all upstreams have responded),
-// Resolve returns immediately with a FanOutResult whose WaitAll field is
-// non-nil. The caller should spawn a goroutine that calls WaitAll() to obtain
-// the complete per-upstream results for structured logging.
+// Every upstream gets until the resolver timeout to answer. A block from any
+// upstream ends the wait at once: block-wins needs no other answer, so when a
+// block arrives before all upstreams have responded, Resolve returns
+// immediately with a FanOutResult whose WaitAll field is non-nil. The caller
+// should spawn a goroutine that calls WaitAll() to obtain the complete
+// per-upstream results for structured logging.
 func (r *Resolver) Resolve(ctx context.Context, query *dns.Msg) *FanOutResult {
-	n := len(r.clients)
+	n := len(r.ups)
 	results := make([]*Result, n)
 	var mu sync.Mutex
 	var wg sync.WaitGroup
@@ -380,30 +486,27 @@ func (r *Resolver) Resolve(ctx context.Context, query *dns.Msg) *FanOutResult {
 	}
 
 	// Fan out to all upstreams
-	for i, client := range r.clients {
+	for i := range r.ups {
 		wg.Add(1)
-		go func(idx int, c Client) {
+		go func(idx int) {
 			defer wg.Done()
-			r.resolveUpstream(queryCtx, idx, c, query, qname, results, &mu, blockDetected)
-		}(i, client)
+			r.resolveUpstream(queryCtx, idx, query, qname, results, &mu, blockDetected)
+		}(i)
 	}
 
-	// Wait for either: a block, min wait, or all settled
 	allDone := make(chan struct{})
 	go func() {
 		wg.Wait()
 		close(allDone)
 	}()
 
-	minTimer := time.NewTimer(r.minWait)
-	defer minTimer.Stop()
-
-	// Phase 1: Wait for min_wait or block detection
+	// Wait for the first of: a block, every upstream settled, or the timeout.
+	// An allowed answer needs every upstream (block-wins), so only a block
+	// can end the wait early.
 	earlyBlock := false
 	select {
 	case <-blockDetected:
 		earlyBlock = true
-	case <-minTimer.C:
 	case <-allDone:
 	case <-queryCtx.Done():
 	}
@@ -443,13 +546,8 @@ func (r *Resolver) Resolve(ctx context.Context, query *dns.Msg) *FanOutResult {
 		}
 	}
 
-	// Phase 2: Wait for all to finish (up to timeout)
-	select {
-	case <-allDone:
-	case <-queryCtx.Done():
-	}
-
-	// Ensure all goroutines have finished before returning.
+	// Ensure all goroutines have finished before returning. On a timeout,
+	// cancel makes every upstream still running give up at once.
 	cancel()
 	<-allDone
 
@@ -501,7 +599,7 @@ func (r *Resolver) selectResult(results []*Result) *FanOutResult {
 		out.BestResponse = blockedResult.Msg
 		out.Blocked = true
 		out.BlockedBy = blockedResult.Client
-		out.BlockedByName = blockedResult.Name
+		out.BlockedByName = cmp.Or(blockedResult.Name, blockedResult.Client)
 		out.BlockSignal = blockedResult.Inspect.BlockSignal
 		out.Cacheable = out.AllResponded
 		return out

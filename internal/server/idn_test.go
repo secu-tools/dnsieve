@@ -62,7 +62,7 @@ func TestIDN_BlacklistMatchesEveryForm(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.Cache.Enabled = false
 	logger := logging.NewStdoutOnly(logging.DefaultConfig(), "test")
-	resolver := upstream.NewResolverFromClients(nil, time.Second, 10*time.Millisecond, logger)
+	resolver := upstream.NewResolverFromClients(nil, time.Second, logger)
 	h := NewHandler(resolver, nil, bl, cache.New(10, 60, 5, 0), logger, cfg)
 
 	for _, name := range []string{idnALabel, "XN--BCHER-KVA.EXAMPLE.", idnUnicode, idnUpper} {

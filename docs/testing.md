@@ -2,17 +2,9 @@
 
 ## Quick Reference
 
-Use the build scripts to run tests; they manage temp directories and cleanup
-automatically and work on Linux, macOS, and Windows (`.\build.ps1` with the
-same flags; `build.cmd` also works on Windows and Linux).
-
-| Flag | What runs |
-|------|-----------|
-| `./build.sh -test` | Unit tests + integration tests + fuzz seed corpus |
-| `./build.sh -testsmoke` | Smoke tests only (builds binary, requires network) |
-| `./build.sh -teste2e` | End-to-end tests only (requires network) |
-| `./build.sh -testall` | Smoke + unit + integration + fuzz seeds + e2e (full suite) |
-| `./build.sh -coverage` | Unit tests with coverage report (`coverage.html`) |
+The build scripts run each suite and clean up after it, on Linux, macOS and
+Windows: `./build.sh -test` for unit tests and fuzz seeds, `-testall` for the
+release gate. All flags: [compilation.md](compilation.md#build-scripts).
 
 > [!NOTE]
 > Smoke, integration, e2e, RFC, and provider tests forward queries to real
@@ -42,11 +34,9 @@ same flags; `build.cmd` also works on Windows and Linux).
   ```bash
   go test -tags providers -v -count=1 ./tests/providers/
   ```
-
-> [!NOTE]
-> Block tests use real test domains (e.g. `isitblocked.org` for Quad9,
-> `malware.testcategory.com` for Cloudflare). If a provider stops blocking
-> one, the test fails and the domain needs replacing.
+  They use real test domains (e.g. `isitblocked.org` for Quad9,
+  `malware.testcategory.com` for Cloudflare); if a provider stops blocking
+  one, the test fails and the domain needs replacing.
 - **RFC compliance tests** (`tests/rfc/`) -- one file per RFC (see the
   `rfc*_test.go` filenames for the covered standards).
   ```bash

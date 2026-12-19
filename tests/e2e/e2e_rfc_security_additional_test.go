@@ -18,6 +18,8 @@ import (
 	"codeberg.org/miekg/dns"
 	"codeberg.org/miekg/dns/dnsutil"
 	rdata "codeberg.org/miekg/dns/rdata"
+
+	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 )
 
 const (
@@ -176,7 +178,7 @@ func TestE2E_Security_NullByteInjection(t *testing.T) {
 	if err := query.Pack(); err != nil {
 		t.Fatalf("Security null-byte: pack: %v", err)
 	}
-	wire := query.Data
+	wire := dnsmsg.Wire(query)
 	// Corrupt: replace the first label length byte with 0x00
 	// to simulate null-byte injection in the wire format.
 	corrupted := make([]byte, len(wire))

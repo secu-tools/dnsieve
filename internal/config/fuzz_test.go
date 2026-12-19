@@ -69,7 +69,6 @@ tls = { verify_certificates = false, cert_sha256 = ["00:11:22:33:44:55:66:77:88:
 
 [upstream_settings]
 timeout_ms = 5000
-min_wait_ms = 100
 bootstrap_dns = "9.9.9.9:53"
 
 [upstream_settings.tls]

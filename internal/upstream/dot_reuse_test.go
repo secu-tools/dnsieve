@@ -282,7 +282,7 @@ func TestDoTCloseReleasesPooledConnections(t *testing.T) {
 
 // Guards the retry path: a reply whose ID matches no query breaks the
 // connection, and the retry on a fresh connection must transmit this query,
-// not stale bytes from the failed attempt.
+// not leftover bytes from the failed attempt.
 func TestDoTRetryAfterPooledFailureSendsCorrectQuery(t *testing.T) {
 	var n atomic.Int64
 	var lastQname atomic.Value
@@ -315,7 +315,7 @@ func TestDoTRetryAfterPooledFailureSendsCorrectQuery(t *testing.T) {
 	}
 }
 
-// After a failed pooled attempt the message must not carry stale wire bytes
+// After a failed pooled attempt the message must not carry leftover wire bytes
 // into the retry.
 func TestDoTQueryClearsDataForRepack(t *testing.T) {
 	var n atomic.Int64

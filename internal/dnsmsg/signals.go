@@ -297,32 +297,42 @@ func parseCondition(part string) (condition, error) {
 		SignalPrefixIP, SignalPrefixRcode, SignalPrefixEDE, SignalPrefixCNAME, SignalDefault, SignalNone)
 }
 
-func parseIPCondition(v string) (condition, error) {
-	v = strings.TrimSpace(v)
-	if v == "" {
-		return condition{}, errors.New("ip: needs an address or CIDR prefix")
-	}
+// ParseAddrOrPrefix parses a CIDR prefix, or a bare address taken as a
+// full-length prefix, with the host bits cleared. A zoned address is
+// refused, and an IPv4-mapped prefix (::ffff:a.b.c.d/n, n >= 96) is taken
+// as the IPv4 one, so it also matches plain IPv4 addresses.
+func ParseAddrOrPrefix(v string) (netip.Prefix, error) {
 	var prefix netip.Prefix
 	if strings.Contains(v, "/") {
 		p, err := netip.ParsePrefix(v)
 		if err != nil {
-			return condition{}, fmt.Errorf("invalid ip prefix %q: %w", v, err)
+			return netip.Prefix{}, fmt.Errorf("invalid ip prefix %q: %w", v, err)
 		}
 		prefix = p.Masked()
 	} else {
 		addr, err := netip.ParseAddr(v)
 		if err != nil {
-			return condition{}, fmt.Errorf("invalid ip address %q: %w", v, err)
+			return netip.Prefix{}, fmt.Errorf("invalid ip address %q: %w", v, err)
 		}
 		if addr.Zone() != "" {
-			return condition{}, fmt.Errorf("ip address %q must not carry a zone", v)
+			return netip.Prefix{}, fmt.Errorf("ip address %q must not carry a zone", v)
 		}
 		prefix = netip.PrefixFrom(addr, addr.BitLen())
 	}
-	// An IPv4-mapped prefix (::ffff:a.b.c.d) means the IPv4 one, so it
-	// matches A records as well as mapped AAAA ones.
 	if prefix.Addr().Is4In6() && prefix.Bits() >= 96 {
 		prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
+	}
+	return prefix, nil
+}
+
+func parseIPCondition(v string) (condition, error) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return condition{}, errors.New("ip: needs an address or CIDR prefix")
+	}
+	prefix, err := ParseAddrOrPrefix(v)
+	if err != nil {
+		return condition{}, err
 	}
 	text := SignalPrefixIP + prefix.Addr().String()
 	if prefix.Bits() != prefix.Addr().BitLen() {

@@ -5,6 +5,7 @@ package testutil
 import (
 	"crypto/tls"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"net"
 	"testing"
@@ -43,16 +44,8 @@ func StartDoTServer(t testing.TB, cfg *tls.Config, handler func(*dns.Msg) *dns.M
 func ServeDNSStream(conn net.Conn, handler func(*dns.Msg) *dns.Msg) {
 	defer conn.Close()
 	for {
-		var n uint16
-		if err := binary.Read(conn, binary.BigEndian, &n); err != nil {
-			return
-		}
-		buf := make([]byte, n)
-		if _, err := io.ReadFull(conn, buf); err != nil {
-			return
-		}
-		q := &dns.Msg{Data: buf}
-		if err := q.Unpack(); err != nil {
+		q, err := ReadStreamMsg(conn)
+		if err != nil {
 			return
 		}
 		resp := handler(q)
@@ -62,8 +55,40 @@ func ServeDNSStream(conn net.Conn, handler func(*dns.Msg) *dns.Msg) {
 		if err := resp.Pack(); err != nil {
 			return
 		}
-		if _, err := conn.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(resp.Data))), resp.Data...)); err != nil {
+		if _, err := conn.Write(resp.Data); err != nil { // already framed by Pack
 			return
 		}
 	}
+}
+
+// ReadStreamMsg reads one DNS message framed with a 2-byte length (RFC 1035
+// s4.2.2), as on TCP and TLS, and unpacks it.
+func ReadStreamMsg(r io.Reader) (*dns.Msg, error) {
+	var n uint16
+	if err := binary.Read(r, binary.BigEndian, &n); err != nil {
+		return nil, err
+	}
+	// Msg.Data is the frame: the length prefix, then the message.
+	buf := make([]byte, dns.MsgPrefixSize+int(n))
+	binary.BigEndian.PutUint16(buf, n)
+	if _, err := io.ReadFull(r, buf[dns.MsgPrefixSize:]); err != nil {
+		return nil, err
+	}
+	m := &dns.Msg{Data: buf}
+	if err := m.Unpack(); err != nil {
+		return nil, fmt.Errorf("unpack: %w", err)
+	}
+	return m, nil
+}
+
+// ExchangeStream packs q, writes it framed with its length on conn and reads
+// the framed reply.
+func ExchangeStream(conn io.ReadWriter, q *dns.Msg) (*dns.Msg, error) {
+	if err := q.Pack(); err != nil {
+		return nil, fmt.Errorf("pack: %w", err)
+	}
+	if _, err := conn.Write(q.Data); err != nil { // already framed by Pack
+		return nil, err
+	}
+	return ReadStreamMsg(conn)
 }

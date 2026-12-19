@@ -45,7 +45,7 @@ func makeDNSResponseBytes(t *testing.T, query *dns.Msg) []byte {
 	if err := resp.Pack(); err != nil {
 		t.Fatalf("pack DNS response: %v", err)
 	}
-	return resp.Data
+	return dnsmsg.Wire(resp)
 }
 
 // TestDoHClient_SuccessfulQuery verifies a well-behaved DoH server.
@@ -79,7 +79,7 @@ func TestDoHClient_SuccessfulQuery(t *testing.T) {
 }
 
 // TestDoHClient_EOFRetrySucceeds verifies that when the first POST gets an
-// unexpected EOF (stale keep-alive), the client retries and succeeds.
+// unexpected EOF (a keep-alive connection the server already closed), the client retries and succeeds.
 func TestDoHClient_EOFRetrySucceeds(t *testing.T) {
 	query := dnsutil.SetQuestion(new(dns.Msg), "retry.example.com.", dns.TypeA)
 	var calls atomic.Int32
@@ -306,8 +306,7 @@ func makeDoHHTTPResponse(msg *dns.Msg) (*http.Response, error) {
 	if err := msg.Pack(); err != nil {
 		return nil, err
 	}
-	body := make([]byte, len(msg.Data))
-	copy(body, msg.Data)
+	body := append([]byte(nil), dnsmsg.Wire(msg)...)
 	return &http.Response{
 		StatusCode: http.StatusOK,
 		Header:     http.Header{"Content-Type": []string{"application/dns-message"}},
@@ -378,7 +377,7 @@ func TestDoHClient_AAAAQuery(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/dns-message")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(resp.Data)
+		_, _ = w.Write(dnsmsg.Wire(resp))
 	}))
 	defer srv.Close()
 
@@ -411,7 +410,7 @@ func TestDoHClient_NXDomainResponse(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/dns-message")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(resp.Data)
+		_, _ = w.Write(dnsmsg.Wire(resp))
 	}))
 	defer srv.Close()
 
@@ -534,7 +533,7 @@ func TestDoHClient_DNSIDZeroInWireFormat(t *testing.T) {
 		t.Fatal("no request body captured")
 	}
 	wireMsg := new(dns.Msg)
-	wireMsg.Data = capturedBody
+	dnsmsg.SetWire(wireMsg, capturedBody)
 	if err := wireMsg.Unpack(); err != nil {
 		t.Fatalf("unpack captured wire bytes: %v", err)
 	}
@@ -561,7 +560,7 @@ func TestDoHClient_ResponseIDRestored(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/dns-message")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(resp.Data)
+		_, _ = w.Write(dnsmsg.Wire(resp))
 	}))
 	defer srv.Close()
 

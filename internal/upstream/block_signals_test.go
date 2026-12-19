@@ -57,7 +57,7 @@ func resolveWith(t *testing.T, clients []Client, signals []*dnsmsg.BlockSignals,
 	for i, s := range signals {
 		opts[i].Signals = s
 	}
-	r := NewResolverFromClientsWithOptions(clients, opts, nil, 2*time.Second, 50*time.Millisecond, logger)
+	r := NewResolverFromClientsWithOptions(clients, opts, nil, 2*time.Second, logger)
 	result := r.Resolve(context.Background(), query)
 	if result.WaitAll != nil {
 		result.Results = result.WaitAll()
@@ -221,7 +221,7 @@ func TestNewResolver_BlockSignalsFromConfig(t *testing.T) {
 	defer r.Close()
 	want := [][]string{{"refused", "nxdomain"}, dnsmsg.DefaultBlockSignalNames, {"none"}}
 	for i := range cfg.Upstream {
-		if got := r.upstreams[i].Signals.Names(); !slices.Equal(got, want[i]) {
+		if got := r.ups[i].opts.Signals.Names(); !slices.Equal(got, want[i]) {
 			t.Errorf("upstream %d signals=%v, want %v", i, got, want[i])
 		}
 	}
@@ -243,8 +243,8 @@ func TestNewResolver_InvalidBlockSignals(t *testing.T) {
 	}
 }
 
-// Each upstream's client-facing name is its configured name, or else its
-// full address.
+// Each upstream's name is its configured name, trimmed, or else empty: the
+// address is filled in where a name is shown (BlockedByName).
 func TestNewResolver_UpstreamNames(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.Upstream = []config.UpstreamServer{
@@ -259,23 +259,22 @@ func TestNewResolver_UpstreamNames(t *testing.T) {
 		t.Fatalf("NewResolver: %v", err)
 	}
 	defer r.Close()
-	want := []string{"NextDNS", "https://dns.nextdns.io/abc123", "abc123.dns.nextdns.io:853", "NextDNS (DoT)", "192.0.2.1:53"}
+	want := []string{"NextDNS", "", "", "NextDNS (DoT)", ""}
 	for i, w := range want {
-		if got := r.upstreams[i].Name; got != w {
+		if got := r.ups[i].opts.Name; got != w {
 			t.Errorf("upstream %d name=%q, want %q", i, got, w)
 		}
 	}
 }
 
 func TestUpstreamOptions_WithDefaults(t *testing.T) {
-	c := &mockClient{name: "https://dns.example/p/q"}
-	got := UpstreamOptions{}.withDefaults(c)
-	if got.Signals != dnsmsg.DefaultBlockSignals() || got.Name != "https://dns.example/p/q" {
+	got := UpstreamOptions{}.withDefaults()
+	if got.Signals != dnsmsg.DefaultBlockSignals() || got.Name != "" || got.Strategy != config.StrategyFailover {
 		t.Errorf("defaults: %+v", got)
 	}
 	none := dnsmsg.NoBlockSignals()
-	got = UpstreamOptions{Signals: none, Name: "Mine"}.withDefaults(c)
-	if got.Signals != none || got.Name != "Mine" {
+	got = UpstreamOptions{Signals: none, Name: "Mine", Strategy: config.StrategyRandom}.withDefaults()
+	if got.Signals != none || got.Name != "Mine" || got.Strategy != config.StrategyRandom {
 		t.Errorf("set fields must be kept: %+v", got)
 	}
 }
@@ -289,12 +288,22 @@ func TestResolve_BlockedByName(t *testing.T) {
 		&mockClient{name: "https://other.example/dns-query", response: addrResp(q, "192.0.2.7")},
 	}
 	logger := logging.NewStdoutOnly(logging.DefaultConfig(), "test")
-	r := NewResolverFromClientsWithOptions(clients, []UpstreamOptions{{Name: "NextDNS"}}, nil, 2*time.Second, 50*time.Millisecond, logger)
+	r := NewResolverFromClientsWithOptions(clients, []UpstreamOptions{{Name: "NextDNS"}}, nil, 2*time.Second, logger)
 	result := r.Resolve(context.Background(), q)
 	if result.WaitAll != nil {
 		result.WaitAll()
 	}
 	if !result.Blocked || result.BlockedByName != "NextDNS" || result.BlockedBy != "https://dns.nextdns.io/abc123" {
 		t.Errorf("Blocked=%v BlockedByName=%q BlockedBy=%q", result.Blocked, result.BlockedByName, result.BlockedBy)
+	}
+
+	// No name configured: clients see the blocking server's address.
+	r = NewResolverFromClientsWithOptions(clients, nil, nil, 2*time.Second, logger)
+	result = r.Resolve(context.Background(), q)
+	if result.WaitAll != nil {
+		result.WaitAll()
+	}
+	if result.BlockedByName != "https://dns.nextdns.io/abc123" {
+		t.Errorf("BlockedByName=%q, want the address", result.BlockedByName)
 	}
 }

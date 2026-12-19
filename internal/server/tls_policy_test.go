@@ -17,6 +17,7 @@ import (
 	"codeberg.org/miekg/dns"
 
 	"github.com/secu-tools/dnsieve/internal/config"
+	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 	"github.com/secu-tools/dnsieve/internal/logging"
 	"github.com/secu-tools/dnsieve/internal/testutil"
 	"github.com/secu-tools/dnsieve/internal/tlspolicy"
@@ -151,7 +152,7 @@ func TestListenerTLSPolicy_DoHNegotiatesHTTP2(t *testing.T) {
 			if err := q.Pack(); err != nil {
 				t.Fatal(err)
 			}
-			resp, err := client.Post("https://"+addr+"/dns-query", "application/dns-message", bytes.NewReader(q.Data))
+			resp, err := client.Post("https://"+addr+"/dns-query", "application/dns-message", bytes.NewReader(dnsmsg.Wire(q)))
 			if err != nil {
 				t.Fatal(err)
 			}

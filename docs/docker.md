@@ -22,6 +22,12 @@ docker compose -f docker/docker-compose.yml up -d
 > container user (UID 1000) must be able to write to them -- on macOS or
 > with a different host UID, run `sudo chown -R 1000:1000 config log`.
 
+The generated `config.toml` is readable by its owner only (mode 0600),
+because it can hold a TLS private key (`downstream.tls.key_base64`). It is
+owned by UID 1000, so if your host account has another UID, edit it with
+`sudo`, or run `sudo chmod 644 config/config.toml` if it holds no private
+key and you prefer it readable by everyone on the host.
+
 ## Default Ports
 
 | Protocol | Default port | Standard port | Config key              |
@@ -30,9 +36,15 @@ docker compose -f docker/docker-compose.yml up -d
 | DoT      | 8853        | 853           | `[downstream.dot]`      |
 | DoH      | 4433        | 443           | `[downstream.doh]`      |
 
-Default ports are non-privileged (above 1024) so the container requires no
-elevated capabilities. To use standard ports (53, 853, 443), update
-`config.toml` and uncomment `cap_add: NET_BIND_SERVICE` in `docker/docker-compose.yml`.
+The defaults are above 1024, so the container needs no capabilities. To
+serve clients on a standard port, map it on the host and keep the
+container's port, e.g. `"53:5353/udp"` and `"53:5353/tcp"` under `ports:` in
+`docker/docker-compose.yml`. Only if you change the port in `config.toml` to
+one below 1024 does the container need `cap_add: NET_BIND_SERVICE`.
+
+DoT and DoH are off: enable them in `config.toml` with a
+[certificate](configuration.md#listener-certificate), and uncomment their
+port mappings in the compose file.
 
 ## Security
 
@@ -46,18 +58,15 @@ root filesystem and all Linux capabilities dropped:
 | `read_only: true`                | Container filesystem is read-only; only volumes and tmpfs can be written. |
 | `security_opt: no-new-privileges`| Prevents privilege escalation via setuid executables.            |
 
-## Docker Compose
+## Client Access Control
 
-The included `docker/docker-compose.yml` runs DNSieve with:
-- Port 5353 (UDP + TCP) for plain DNS
-- Config at `./config/` (auto-generated on first run)
-- Logs at `./log/`
-- Non-root user, read-only filesystem, all capabilities dropped
-
-To enable DoT or DoH, uncomment the port mappings in `docker/docker-compose.yml` and
-configure TLS certificates in `config/config.toml`.
-
-To bind to privileged ports (53, 853, 443), also uncomment `cap_add: NET_BIND_SERVICE`.
+Published container ports bypass host firewall rules such as ufw and
+firewalld, so DNSieve's own [access control](configuration.md#access-control-access_control)
+is what keeps it from being an open resolver. With the default bridge network
+and published ports, DNSieve sees LAN clients by their own private addresses
+and queries from the Docker host itself as the bridge gateway (`172.17.0.1` or
+similar); both are in the default allow list. A client on a public address is
+refused unless you add its network to `access_control.allow`.
 
 ## GHCR (GitHub Container Registry)
 
@@ -114,22 +123,11 @@ docker build -f docker/Dockerfile --build-arg VERSION=1.0.0 --build-arg BUILD_NU
 
 ## Image Details
 
-- **Base:** `alpine:3.24`
+- **Base:** `alpine:3.25`
 - **User:** `dnsieve` (UID 1000, non-root)
 - **Working directory:** `/app`
 - **Ports:** 5353/udp, 5353/tcp, 8853/tcp, 4433/tcp
 - **Volumes:** `/app/config` (config), `/app/log` (logs)
-
-## Auto-generated Config
-
-If no `config.toml` is present when the container starts, DNSieve
-auto-generates a default one at `/app/config/config.toml` and starts with
-that configuration. The container user must have write access to `/app/config`
-(see the note in Quick Start about pre-creating the `config` and `log`
-directories with correct ownership).
-
-Stop the container, edit `./config/config.toml`, and restart to apply custom
-settings.
 
 ## Restart Policy
 
@@ -142,6 +140,15 @@ automatically after a crash or host reboot, but stays down after an explicit
 | Variable | Description                             |
 |----------|-----------------------------------------|
 | `TZ`     | Timezone for log timestamps (default: UTC) |
+
+## Statistics
+
+To see the [statistics report](logging.md#statistics-report) while the
+container runs:
+
+```bash
+docker kill --signal=USR1 dnsieve && docker logs --tail 20 dnsieve
+```
 
 ## Health Check
 

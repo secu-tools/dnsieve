@@ -92,7 +92,6 @@ protocol = "dot"
 
 [upstream_settings]
 timeout_ms = 2000
-min_wait_ms = 0
 bootstrap_dns = ""
 
 [downstream.plain]

@@ -463,6 +463,7 @@ type logEntry struct {
 	level    Level
 	msg      string        // raw message; used for text line formatting and general JSON events
 	event    *Event        // non-nil for structured dns_query events
+	lines    []string      // non-nil: written to text outputs instead of msg, one line each
 	jsonOnly bool          // when true, the entry is never written to text outputs (dns_query events)
 	done     chan struct{} // non-nil: Flush sentinel; worker closes it when reached
 }
@@ -476,7 +477,13 @@ func (l *Logger) writeEntry(entry logEntry) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if !entry.jsonOnly {
-		l.writeText(entry.level, l.formatLine(entry.level.String(), entry.msg))
+		if entry.lines != nil {
+			for _, line := range entry.lines {
+				l.writeText(entry.level, l.formatLine(entry.level.String(), line))
+			}
+		} else {
+			l.writeText(entry.level, l.formatLine(entry.level.String(), entry.msg))
+		}
 	}
 	if l.stdoutJSON || l.fileJSON {
 		ev := entry.event
@@ -556,6 +563,20 @@ func (l *Logger) LogEvent(level Level, event *Event) {
 		return
 	}
 	l.enqueue(logEntry{level: level, msg: event.Message, event: event, jsonOnly: jsonOnly})
+}
+
+// LogReport writes a multi-line report. Text outputs get lines, each as a log
+// line of its own (Docker and journald store every line as a separate
+// record, so a report of several lines stays readable and greppable); JSON
+// outputs get event alone, as one structured line.
+func (l *Logger) LogReport(level Level, lines []string, event *Event) {
+	if Level(l.minLevel.Load()) > level {
+		return
+	}
+	if lines == nil {
+		lines = []string{}
+	}
+	l.enqueue(logEntry{level: level, msg: event.Message, event: event, lines: lines})
 }
 
 // DebugEnabled reports whether DEBUG messages are written anywhere. Hot paths

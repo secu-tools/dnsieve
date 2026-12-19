@@ -28,7 +28,7 @@ func (c *closeTrackingClient) Close()         { c.closed++ }
 func TestResolverCloseClosesEveryClient(t *testing.T) {
 	a := &closeTrackingClient{name: "a"}
 	b := &closeTrackingClient{name: "b"}
-	r := NewResolverFromClients([]Client{a, b}, 0, 0, nil)
+	r := NewResolverFromClients([]Client{a, b}, 0, nil)
 
 	r.Close()
 

@@ -6,9 +6,8 @@ DNSieve supports two output formats (text and JSON) and can write to stdout and/
 
 ## Configuration
 
-See [docs/configuration.md](configuration.md) for the full `[logging]` section reference including all TOML keys, default values, and validation rules.
-
-Quick reference: output mode values for `log_level_stdout` / `log_level_file`:
+The `[logging]` keys are in [configuration.md](configuration.md#logging).
+`log_level_stdout` and `log_level_file` take:
 
 | Value   | Format | Min level | Notes                                         |
 |---------|--------|-----------|-----------------------------------------------|
@@ -41,9 +40,9 @@ INFO  | 2025/07/01 14:30:00 [server] Plain DNS (UDP) listening on 127.0.0.1:5353
 WARN  | 2025/07/01 14:30:12 [server] Slow upstream[0] https://dns.quad9.net/dns-query took 1807ms to resolve example.com.
 ```
 
-> **Note:** Per-query details (blocked domains, resolved IPs, cache hits) are only
-> emitted as structured `dns_query` events in JSON mode. Text mode does not include
-> per-query lines in order to avoid excessive output volume.
+Text outputs carry operational messages (startup, warnings, errors). The
+`debug` level adds per-query cache and upstream detail; structured per-query
+events are JSON-only.
 
 ---
 
@@ -51,11 +50,6 @@ WARN  | 2025/07/01 14:30:12 [server] Slow upstream[0] https://dns.quad9.net/dns-
 
 When `log_level_stdout` or `log_level_file` is set to `json`, each log line is
 a self-contained JSON object followed by a newline (`\n`).
-
-> **Note:** `dns_query` events are JSON-only - they are never written to text
-> outputs. This keeps text-mode logs focused on operational messages (startup,
-> warnings, errors) while the full per-query detail is available in JSON.
-> The slow-upstream warning appears in both text and JSON outputs.
 
 ### Top-level fields (all events)
 
@@ -65,10 +59,11 @@ a self-contained JSON object followed by a newline (`\n`).
 |-------------|--------|----------|--------------------------------------------------|
 | `timestamp` | string | always   | RFC 3339 Nano timestamp (UTC)                    |
 | `level`     | string | always   | `DEBUG`, `INFO`, `WARN`, `ERROR`                 |
-| `type`      | string | always   | `general` or `dns_query`                         |
+| `type`      | string | always   | `general`, `dns_query` or `stats`                |
 | `module`    | string | always   | Internal component (`server`, `upstream`, ...)   |
 | `message`   | string | always   | Human-readable summary                           |
 | `dns`       | object | optional | Per-query structured fields; only for `dns_query` events (see below) |
+| `stats`     | object | optional | The statistics report; only for `stats` events (see [Statistics report](#statistics-report)) |
 
 ### `dns` object (`dns_query` events only)
 
@@ -109,6 +104,7 @@ One element per upstream server that was queried.
 | Field           | Type    | Presence | Description                                          |
 |-----------------|---------|----------|------------------------------------------------------|
 | `index`         | number  | always   | Zero-based upstream index                            |
+| `name`          | string  | optional | The upstream's configured `name`                     |
 | `address`       | string  | always   | Upstream server address without port. For DoH, the full URL (explicit port removed if present). For DoT and plain DNS, the hostname or IP. |
 | `port`          | number  | optional | Upstream server port number. Common values: 53 (plain DNS), 853 (DoT), 443 (DoH). |
 | `protocol`      | string  | optional | `plain`, `doh`, `dot`                                |
@@ -125,16 +121,24 @@ One element per upstream server that was queried.
 | `ede_text`      | string  | optional | Human-readable extra text accompanying the EDE code  |
 | `nsid`          | string  | optional | Name Server Identifier (RFC 5001) -- UTF-8 when decodable, otherwise lowercase hex |
 | `error`         | string  | optional | Error message when the upstream query failed         |
+| `servers`       | array   | optional | For an upstream with [several servers](configuration.md#several-servers-for-one-provider-servers-strategy): every server asked, in the order they finished, then any still being asked. `address`, `port`, `protocol` and `duration_ms` above then describe the whole upstream lookup and the server whose answer was used. |
+
+Each `servers` element has `address`, `port`, `protocol`, `duration_ms`,
+`rcode`, `blocked`, `error` (as above, for that server alone), and
+`pending: true` for a server that had not answered when another server's
+answer was used; its late answer is not used.
 
 #### `dns.decision`
 
 | Field           | Type    | Presence | Description                                           |
 |-----------------|---------|----------|-------------------------------------------------------|
 | `blocked`       | boolean | always   | Query was blocked                                     |
-| `block_source`  | string  | optional | `upstream`, `blacklist`, or `whitelist`. Only when `blocked` is `true`. |
-| `cacheable`     | boolean | always   | Response was eligible for caching                     |
+| `block_source`  | string  | optional | `upstream`, `name` (an upstream block of another record type of the name; see [blocking](configuration.md#a-block-applies-to-the-whole-name)), `blacklist`, or `whitelist`. Only when `blocked` is `true`. |
+| `cacheable`     | boolean | always   | Response was stored in the cache                      |
 | `all_responded` | boolean | optional | All configured upstreams returned a response          |
 | `rcode`         | string  | always   | Final DNS response code returned to the client        |
+| `shared`        | boolean | optional | This query did not ask the upstreams itself: an identical query was already waiting for them, and this one got a copy of its answer (see [caching.md](caching.md#sharing-identical-upstream-lookups)). `upstream` then lists that query's results, and `cacheable` is `false` because that query's lookup stored the answer. |
+| `turned_away`   | boolean | optional | No upstream was asked because the [lookup limit](configuration.md#lookup-limit-max_concurrent_lookups) was reached; the reply is SERVFAIL. |
 
 #### `dns.cache`
 
@@ -145,8 +149,11 @@ One element per upstream server that was queried.
 | `ttl_remaining_pct`            | number  | always   | `ttl_remaining_sec / ttl_sec * 100`, rounded to 2 decimal places |
 | `blocked`                      | boolean | optional | Cached entry is a blocked response               |
 | `whitelisted`                  | boolean | optional | Cached entry was whitelisted                     |
-| `background_refresh_triggered` | boolean | optional | A background re-query was queued (stale-while-revalidate) |
+| `background_refresh_triggered` | boolean | optional | A background re-query was queued: the entry, still fresh, is inside its `renew_percent` refresh window |
 | `dnssec`                       | boolean | optional | Cached entry carries DNSSEC data (RRSIG records or AD=1) |
+| `stale`                        | boolean | optional | An expired entry was served (RFC 8767 serve-stale, see [caching.md](caching.md#serve-stale-rfc-8767)); `ttl_remaining_sec` is then 0 |
+| `stale_sec`                    | number  | optional | How long the stale entry had been expired (seconds) |
+| `stale_reason`                 | string  | optional | Why it was served: `upstreams failed`, `client response timer`, `recent failure` (inside the `stale_recheck` window) or `upstream lookup limit reached` |
 
 #### `dns.response`
 
@@ -341,234 +348,6 @@ DNSieve's own EDE, sent only with `blocking.ede_code` set (15 here).
 }
 ```
 
-### Blocked domain (local blacklist)
-
-With `blocking.ede_code = 15`, so the response shows an EDE:
-
-```json
-{
-  "timestamp": "2025-07-01T14:30:15.000000001Z",
-  "level": "INFO",
-  "type": "dns_query",
-  "module": "server",
-  "message": "tracker.example.com. A -> blocked by blacklist",
-  "dns": {
-    "request": {
-      "ip": "192.168.1.10",
-      "port": 54324,
-      "protocol": "plain",
-      "domain": "tracker.example.com",
-      "qtype": "A",
-      "qclass": "IN",
-      "edns": {
-        "present": false
-      }
-    },
-    "decision": {
-      "blocked": true,
-      "block_source": "blacklist",
-      "cacheable": false,
-      "rcode": "NOERROR"
-    },
-    "response": {
-      "rcode": "NOERROR",
-      "answer_count": 1,
-      "ips": ["0.0.0.0"],
-      "ede_code": 15,
-      "ede_text": "Blocked (local-blacklist)"
-    }
-  }
-}
-```
-
-### Slow upstream warning
-
-```json
-{
-  "timestamp": "2025-07-01T14:30:16.000000001Z",
-  "level": "WARN",
-  "type": "dns_query",
-  "module": "server",
-  "message": "example.com. A -> slow upstream",
-  "dns": {
-    "request": {
-      "ip": "192.168.1.10",
-      "port": 54325,
-      "protocol": "plain",
-      "domain": "example.com",
-      "qtype": "A",
-      "qclass": "IN",
-      "edns": {
-        "present": false
-      }
-    },
-    "upstream": [
-      {
-        "index": 0,
-        "address": "https://dns.quad9.net/dns-query",
-        "port": 443,
-        "protocol": "doh",
-        "duration_ms": 1807,
-        "slow": true,
-        "rcode": "NOERROR",
-        "resolved_ips": ["9.9.9.9"],
-        "answer_count": 1
-      }
-    ],
-    "decision": {
-      "blocked": false,
-      "cacheable": true,
-      "all_responded": true,
-      "rcode": "NOERROR"
-    },
-    "response": {
-      "rcode": "NOERROR",
-      "answer_count": 1,
-      "ips": ["9.9.9.9"]
-    }
-  }
-}
-```
-
-### Upstream error (SERVFAIL)
-
-```json
-{
-  "timestamp": "2025-07-01T14:30:17.000000001Z",
-  "level": "WARN",
-  "type": "dns_query",
-  "module": "server",
-  "message": "fail.example.com. A -> SERVFAIL",
-  "dns": {
-    "request": {
-      "ip": "192.168.1.10",
-      "port": 54326,
-      "protocol": "plain",
-      "domain": "fail.example.com",
-      "qtype": "A",
-      "qclass": "IN",
-      "edns": {
-        "present": false
-      }
-    },
-    "upstream": [
-      {
-        "index": 0,
-        "address": "https://dns.quad9.net/dns-query",
-        "port": 443,
-        "protocol": "doh",
-        "duration_ms": 5001,
-        "slow": true,
-        "servfail": true,
-        "error": "context deadline exceeded"
-      }
-    ],
-    "decision": {
-      "blocked": false,
-      "cacheable": false,
-      "all_responded": false,
-      "rcode": "SERVFAIL"
-    },
-    "response": {
-      "rcode": "SERVFAIL"
-    }
-  }
-}
-```
-
-### DNSSEC-validated response
-
-When the upstream returns a DNSSEC-validated response, `ad` is set in
-`dns.response`. `rrsig` is set when RRSIG records are present in the
-answer or authority section. The client must have set the DO bit to receive
-RRSIG records. NSID is included when the upstream returns a Name Server
-Identifier option (RFC 5001).
-
-```json
-{
-  "timestamp": "2025-07-01T14:30:19.000000001Z",
-  "level": "INFO",
-  "type": "dns_query",
-  "module": "server",
-  "message": "secure.example.com. A -> rcode=NOERROR",
-  "dns": {
-    "request": {
-      "ip": "192.168.1.10",
-      "port": 54328,
-      "protocol": "plain",
-      "domain": "secure.example.com",
-      "qtype": "A",
-      "qclass": "IN",
-      "do_bit": true,
-      "edns": {
-        "present": true,
-        "udp_size": 4096
-      }
-    },
-    "upstream": [
-      {
-        "index": 0,
-        "address": "https://dns.quad9.net/dns-query",
-        "port": 443,
-        "protocol": "doh",
-        "duration_ms": 52,
-        "rcode": "NOERROR",
-        "dnssec": true,
-        "resolved_ips": ["93.184.216.34"],
-        "answer_count": 2,
-        "nsid": "ns1.quad9.net"
-      }
-    ],
-    "decision": {
-      "blocked": false,
-      "cacheable": true,
-      "all_responded": true,
-      "rcode": "NOERROR"
-    },
-    "response": {
-      "rcode": "NOERROR",
-      "answer_count": 2,
-      "ips": ["93.184.216.34"],
-      "ad": true,
-      "rrsig": true
-    }
-  }
-}
-```
-
-### Internationalized domain name (IDN)
-
-DNSieve always logs the Punycode/ACE form of the domain name as it appears
-in the DNS wire format. There is no separate `domain_ace` field.
-
-```json
-{
-  "timestamp": "2025-07-01T14:30:18.000000001Z",
-  "level": "INFO",
-  "type": "dns_query",
-  "module": "server",
-  "message": "xn--fiq228c.example. A -> rcode=NOERROR",
-  "dns": {
-    "request": {
-      "ip": "192.168.1.10",
-      "port": 54327,
-      "protocol": "plain",
-      "domain": "xn--fiq228c.example",
-      "qtype": "A",
-      "qclass": "IN",
-      "edns": {
-        "present": false
-      }
-    },
-    "response": {
-      "rcode": "NOERROR",
-      "answer_count": 1,
-      "ips": ["1.2.3.4"]
-    }
-  }
-}
-```
-
 ### Background refresh upstream query
 
 When `renew_percent > 0`, a near-expiry cache entry is served to the client
@@ -584,8 +363,6 @@ these events from normal client-driven queries.
 The `request` sub-object contains only the domain name and query type; it has
 no `ip`, `port`, or `protocol` because there is no associated network
 connection.
-
-Example -- successful refresh:
 
 ```json
 {
@@ -625,47 +402,108 @@ Example -- successful refresh:
 }
 ```
 
-Example -- domain now blocked after refresh:
+---
+
+## Statistics report
+
+DNSieve keeps running totals of what it has done and writes them to the log
+as a statistics report:
+
+- **At shutdown**, always.
+- **On demand**, when the process receives `SIGUSR1` (not on Windows):
+  `kill -USR1 <pid>`, `docker kill --signal=USR1 <container>` or
+  `systemctl kill --signal=USR1 dnsieve`. The report does not reset the
+  totals.
+- **Every `stats_interval` seconds**, when that `[logging]` setting is above 0
+  (default 0: off). An interval with no queries is skipped, so an idle server
+  does not fill its log.
+
+The report is written at INFO level, so it is hidden when both outputs are
+set to `warn` or above. Counting costs a few atomic increments per query; the
+report itself is built only when it is written.
+
+### Text form
+
+Docker, journald and most log collectors store each output line as its own
+record, so the text report is a short block of self-contained lines, one
+topic each. Every line starts with `stats` (easy to grep) and an aligned
+label, and counters that are 0 are left out:
+
+```
+INFO  | 2026/12/12 23:11:19 [server] stats ===== DNSieve statistics (shutdown, uptime 3d 4h 12m) =====
+INFO  | 2026/12/12 23:11:19 [server] stats queries  : 125,431 total (0.4/s) | blocked 18,204 (14.5%) | NXDOMAIN 2,301 | SERVFAIL 12
+INFO  | 2026/12/12 23:11:19 [server] stats answers  : cache 86,598 | upstream 17,825 | blocked 18,204 (upstream 15,100, cache 2,804, blacklist 300) | failed 12
+INFO  | 2026/12/12 23:11:19 [server] stats cache    : hit ratio 72.9% (89,402 hits, 33,229 misses) | entries 9,812/10,000 | inserted 41,203 | evicted 4,120 | expired 22,001
+INFO  | 2026/12/12 23:11:19 [server] stats refresh  : started 3,201 | updated 3,150 | skipped 37 | failed 14
+INFO  | 2026/12/12 23:11:19 [server] stats upstream : 33,229 lookups, 66,458 queries sent | 1,204 lookups shared | ~181,212 queries saved | peak 37/4,096 at once
+INFO  | 2026/12/12 23:11:19 [server] stats latency  : avg 18 ms | p50 ~0.04 ms | p95 ~61 ms | p99 ~140 ms | cache avg 0.03 ms | upstream avg 52 ms, max 1,980 ms
+INFO  | 2026/12/12 23:11:19 [server] stats server 1 : https://dns.quad9.net/dns-query (doh) | 33,229 queries | avg 41 ms, max 1,980 ms | blocked 9,102 | timeouts 1
+INFO  | 2026/12/12 23:11:19 [server] stats server 2 : https://security.cloudflare-dns.com/dns-query (doh) | 33,229 queries | avg 38 ms, max 1,204 ms | blocked 6,201
+INFO  | 2026/12/12 23:11:19 [server] stats clients  : udp 120,301 | tcp 210 | dot 4,100 | doh 820
+INFO  | 2026/12/12 23:11:19 [server] stats process  : goroutines 42 | heap 18.4 MB | sys 31.0 MB | go1.27.5
+INFO  | 2026/12/12 23:11:19 [server] stats last 1h  : 1,820 queries (0.5/s) | hit ratio 74.0% | blocked 12.1%
+```
+
+| Line | What it shows |
+|------|---------------|
+| `queries` | Client queries since start, the average rate, how many were blocked, and the error response codes sent. |
+| `answers` | How each query was answered: from the cache, from the upstreams, blocked (and by what), via the whitelist, failed (SERVFAIL, no upstream answered), `stale` (an expired entry served because the upstreams could not answer in time, see [serve-stale](caching.md#serve-stale-rfc-8767)), `turned away` (SERVFAIL because the [lookup limit](configuration.md#lookup-limit-max_concurrent_lookups) was reached), rejected (malformed or unsupported), DDR, or `local` (a [local zone](configuration.md#local-zones) answer). A stale blocked reply counts as blocked, shown as `stale` in the blocked breakdown; `name` in the breakdown counts the blocks of another record type of the name, applied without asking the upstreams (see [blocking](configuration.md#a-block-applies-to-the-whole-name)). |
+| `cache` | Hit ratio: queries answered from the cache out of those the cache could have answered (blacklisted, rejected and DDR queries never reach it). A stale answer counts as a miss: the cache had nothing fresh. `evicted` counts live entries dropped to make room: if it grows quickly, raise `max_entries`. `expired` counts entries removed after their TTL. |
+| `refresh` | Background refreshes (`renew_percent`): started, stored a fresh answer, found the name `now blocked`, `skipped` (answer not cacheable, or the lookup limit was reached), `failed` (no upstream answered), `shared` (joined a client lookup already in flight). |
+| `upstream` | Lookups sent to every upstream (client misses and refreshes) and the upstream queries they made; client misses that shared a lookup already in flight (a refresh that does is counted under `refresh` instead); and an estimate of the upstream queries saved by cache hits and sharing; the most lookups in flight at once, against the [lookup limit](configuration.md#lookup-limit-max_concurrent_lookups); and `turned away`, lookups not started because the limit was reached. |
+| `latency` | Time from receiving a query to having the reply ready, not counting the network time to the client. Percentiles are estimates (within about 20%). |
+| `server N` | Each upstream in priority order: queries, average and slowest reply, and the queries it blocked, answered with SERVFAIL, failed (`errors`), timed out on, or answered slower than `slow_upstream_ms`. |
+| `whitelist` | The whitelist resolver, when enabled. |
+| `clients` | Replies by client transport. |
+| `process` | Goroutines and memory in use. |
+| `last ...` | Only from the second report on: the same key rates since the previous report. |
+
+### JSON form
+
+JSON outputs get one `stats` event per report instead of the text lines:
 
 ```json
 {
-  "timestamp": "2025-07-01T14:30:24.000000001Z",
+  "timestamp": "2026-12-13T05:11:38.764438Z",
   "level": "INFO",
-  "type": "dns_query",
+  "type": "stats",
+  "message": "DNSieve statistics (shutdown)",
   "module": "server",
-  "message": "evil.example.com. A -> background-refresh blocked by https://dns.quad9.net/dns-query",
-  "dns": {
-    "request": {
-      "domain": "evil.example.com",
-      "qtype": "A",
-      "qclass": "IN",
-      "edns": {
-        "present": false
-      }
+  "stats": {
+    "reason": "shutdown",
+    "uptime_sec": 273120,
+    "queries": {
+      "total": 125431, "per_second": 0.4, "blocked": 18204, "blocked_pct": 14.5,
+      "by_answer": {"cache": 86598, "upstream": 17825, "blocked_upstream": 15100, "blocked_cache": 2804,
+                    "blocked_name": 0, "blacklist": 300, "whitelist_cache": 0, "whitelist_lookup": 0,
+                    "upstream_failed": 12, "stale": 0, "blocked_stale": 0, "turned_away": 0,
+                    "rejected": 3, "ddr": 0, "local": 0},
+      "by_rcode": {"NOERROR": 123118, "NXDOMAIN": 2301, "SERVFAIL": 12},
+      "by_protocol": {"udp": 120301, "tcp": 210, "dot": 4100, "doh": 820}
     },
-    "upstream": [
-      {
-        "index": 0,
-        "address": "https://dns.quad9.net/dns-query",
-        "port": 443,
-        "protocol": "doh",
-        "duration_ms": 29,
-        "rcode": "NOERROR",
-        "blocked": true,
-        "ede_code": 15,
-        "ede_text": "Blocked (dns.quad9.net)"
-      }
-    ],
-    "decision": {
-      "blocked": true,
-      "block_source": "upstream",
-      "cacheable": true,
-      "all_responded": true,
-      "rcode": "NOERROR"
-    }
+    "cache": {"enabled": true, "hits": 89402, "misses": 33229, "hit_ratio_pct": 72.9, "entries": 9812,
+              "max_entries": 10000, "inserted": 41203, "evicted": 4120, "expired": 22001, "invalidated": 0},
+    "refresh": {"started": 3201, "updated": 3150, "now_blocked": 0, "skipped": 37, "failed": 14, "shared": 0},
+    "upstream": {
+      "fan_outs": 33229, "queries_sent": 66458, "shared": 1204, "saved": 181212,
+      "lookup_limit": 4096, "peak_in_flight": 37, "turned_away": 0,
+      "servers": [
+        {"address": "https://dns.quad9.net/dns-query", "protocol": "doh", "queries": 33229, "answered": 24126,
+         "blocked": 9102, "servfail": 0, "errors": 0, "timeouts": 1, "slow": 310, "avg_ms": 41.2, "max_ms": 1980.4}
+      ]
+    },
+    "latency_ms": {"avg": 18.2, "p50": 0.041, "p95": 61.3, "p99": 140.2, "cache_avg": 0.031,
+                   "upstream_avg": 52.1, "upstream_max": 1980.9},
+    "process": {"goroutines": 42, "heap_mb": 18.4, "sys_mb": 31, "go_version": "go1.27.5"},
+    "since_last_report": {"seconds": 3600, "queries": 1820, "per_second": 0.5, "hit_ratio_pct": 74, "blocked_pct": 12.1}
   }
 }
 ```
+
+`reason` is `shutdown`, `signal` or `interval`. `whitelist` (`queries`,
+`shared`, `errors`, `avg_ms`) is present when the whitelist is enabled, and
+`since_last_report` from the second report on. A server's `name` appears when
+one is configured.
 
 ---
 

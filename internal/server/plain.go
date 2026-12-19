@@ -26,6 +26,18 @@ type plainHandler struct {
 }
 
 func (h *plainHandler) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dns.Msg) {
+	// access_control.allow: a UDP query from another address is dropped
+	// without a reply, so DNSieve reflects nothing toward a spoofed source.
+	// Stream connections from one were already closed at accept. An address
+	// of an unknown kind is dropped too, as the accept path does.
+	addr, addrOK := addrIP(w.RemoteAddr())
+	if !addrOK {
+		return
+	}
+	if !h.handler.acl.allowed(addr) {
+		h.handler.acl.noteRefused(addr, h.handler.logger)
+		return
+	}
 	defer func() {
 		if rec := recover(); rec != nil {
 			h.handler.logger.Errorf("Panic in DNS handler: %v", rec)
@@ -41,6 +53,15 @@ func (h *plainHandler) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dn
 		}
 	}()
 
+	// The rate limit and the header check (see Handler.admit).
+	isTCP := isTransportTCP(w)
+	if resp, ok := h.handler.admit(addr, !isTCP, r); !ok {
+		if resp != nil {
+			h.writeError(w, resp)
+		}
+		return
+	}
+
 	// The DNS library's server does a partial unpack (question only) before
 	// calling ServeDNS. Complete the unpack so that EDNS options (ECS, NSID,
 	// cookies, DO bit, buffer size) are available in r.Pseudo and r.Security.
@@ -49,25 +70,16 @@ func (h *plainHandler) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dn
 	// than resolved as if it had no EDNS (see formErrReply).
 	if err := r.Unpack(); err != nil {
 		h.handler.logger.Debugf("Answering FORMERR to a query that does not parse: %v", err)
-		resp := formErrReply(r.Data)
-		if resp == nil {
-			return
-		}
-		if err := resp.Pack(); err != nil {
-			h.handler.logger.Warnf("Failed to pack FORMERR response: %v", err)
-			return
-		}
-		if _, err := resp.WriteTo(w); err != nil {
-			h.handler.logger.Warnf("Failed to write FORMERR response: %v", err)
+		if resp := formErrReply(dnsmsg.Wire(r)); resp != nil {
+			h.writeError(w, resp)
 		}
 		return
 	}
 
 	// Attach client metadata to the context for structured logging.
 	ip, port := parseRemoteAddr(w.RemoteAddr())
-	ctx = WithClientMeta(ctx, &ClientMeta{IP: ip, Port: port, Protocol: h.protocol})
+	ctx = WithClientMeta(ctx, &ClientMeta{IP: ip, Port: port, Protocol: h.protocol, Addr: addr, UDP: !isTCP})
 
-	isTCP := isTransportTCP(w)
 	transport := edns.TransportUDP
 	switch {
 	case h.protocol == "dot":
@@ -80,7 +92,7 @@ func (h *plainHandler) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dn
 	h.handler.prepareClientResponse(r, resp, transport)
 
 	// Pack once, after the last change to resp: Data left by an earlier Pack
-	// (cache entry, padding measurement) is stale. These bytes are both what
+	// (cache entry, padding measurement) is outdated. These bytes are both what
 	// the UDP size check measures and what WriteTo sends.
 	if err := resp.Pack(); err != nil {
 		h.handler.logger.Warnf("Failed to pack DNS response: %v", err)
@@ -88,12 +100,24 @@ func (h *plainHandler) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dn
 	}
 
 	// RFC 6891/9715: truncate if response exceeds the client's advertised UDP buffer.
-	if !isTCP && len(resp.Data) > edns.UDPResponseLimit(r.UDPSize) {
+	if !isTCP && len(dnsmsg.Wire(resp)) > edns.UDPResponseLimit(r.UDPSize) {
 		resp = edns.MakeTruncatedResponse(r)
 	}
 
 	if _, err := resp.WriteTo(w); err != nil {
 		h.handler.logger.Warnf("Failed to write DNS response: %v", err)
+	}
+}
+
+// writeError sends resp, an error reply made before the query was fully
+// unpacked.
+func (h *plainHandler) writeError(w dns.ResponseWriter, resp *dns.Msg) {
+	if err := resp.Pack(); err != nil {
+		h.handler.logger.Warnf("Failed to pack %s response: %v", dns.RcodeToString[resp.Rcode], err)
+		return
+	}
+	if _, err := resp.WriteTo(w); err != nil {
+		h.handler.logger.Warnf("Failed to write %s response: %v", dns.RcodeToString[resp.Rcode], err)
 	}
 }
 
@@ -108,6 +132,13 @@ func clientIdleTimeout(cfg *config.Config) time.Duration {
 		return time.Duration(sec) * time.Second
 	}
 	return 0 // library default
+}
+
+// limitListener is the dns.Server ListenFunc of the stream listeners: it
+// wraps the listener in the handler's connLimiter (access_control.allow and
+// downstream.limits).
+func (h *Handler) limitListener(s *dns.Server) {
+	s.Listener = h.conns.wrap(s.Listener, nil)
 }
 
 // isTransportTCP returns true if the ResponseWriter is using TCP.
@@ -241,6 +272,7 @@ func servePlainAddresses(ctx context.Context, handler *Handler, addrs []string, 
 			Handler:           ph,
 			MsgAcceptFunc:     acceptMsg,
 			IdleTimeout:       clientIdleTimeout(handler.cfg),
+			ListenFunc:        handler.limitListener,
 			NotifyStartedFunc: func(_ context.Context) { close(tcpReady) },
 		}
 

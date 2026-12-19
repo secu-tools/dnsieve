@@ -6,6 +6,7 @@ package server
 import (
 	"context"
 	"net"
+	"net/netip"
 	"strconv"
 )
 
@@ -20,6 +21,12 @@ type ClientMeta struct {
 	Port int
 	// Protocol is the downstream transport: "plain", "dot", or "doh".
 	Protocol string
+	// Addr is IP parsed once, unmapped; the per-client lookup share keys on
+	// it. Invalid when IP does not parse.
+	Addr netip.Addr
+	// UDP marks a query that came over plain UDP, the one transport whose
+	// source address can be spoofed.
+	UDP bool
 }
 
 // clientMetaKey is the unexported context key for ClientMeta values.

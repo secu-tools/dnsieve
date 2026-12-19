@@ -176,7 +176,7 @@ func TestSmoke_ServiceInstall_DefaultConfig(t *testing.T) {
 		return
 	}
 
-	// Pre-emptive removal of any stale instance from a previous test run.
+	// Pre-emptive removal of any leftover instance from a previous test run.
 	removeService(t, serviceLabel1)
 	t.Cleanup(func() { removeService(t, serviceLabel1) })
 

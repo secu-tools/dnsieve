@@ -13,7 +13,7 @@ import (
 // EDE is off by default: most clients ignore it, and it costs bytes on every
 // blocked reply.
 func TestDefaultConfig_Blocking(t *testing.T) {
-	want := BlockingConfig{Mode: "null", IPv4: "0.0.0.0", IPv6: "::", EDECode: 0, EDEText: dnsmsg.DefaultBlockEDEText}
+	want := BlockingConfig{Mode: "null", IPv4: "0.0.0.0", IPv6: "::", EDECode: 0, EDEText: dnsmsg.DefaultBlockEDEText, AllTypes: true}
 	if got := DefaultConfig().Blocking; got != want {
 		t.Errorf("default [blocking] = %+v, want %+v", got, want)
 	}
@@ -106,11 +106,11 @@ func TestValidateBlocking_Warnings(t *testing.T) {
 }
 
 func TestLoad_BlockingSettings(t *testing.T) {
-	cfg, err := loadConfigString(t, "[blocking]\nmode = \"null\"\nipv4 = \"192.0.2.10\"\nipv6 = \"2001:db8::10\"\nede_code = 16\nede_text = \"Censored ({source})\"\n")
+	cfg, err := loadConfigString(t, "[blocking]\nmode = \"null\"\nipv4 = \"192.0.2.10\"\nipv6 = \"2001:db8::10\"\nede_code = 16\nede_text = \"Censored ({source})\"\nblock_all_types = false\nwait_for_same_name = true\n")
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	want := BlockingConfig{Mode: "null", IPv4: "192.0.2.10", IPv6: "2001:db8::10", EDECode: 16, EDEText: "Censored ({source})"}
+	want := BlockingConfig{Mode: "null", IPv4: "192.0.2.10", IPv6: "2001:db8::10", EDECode: 16, EDEText: "Censored ({source})", WaitForSameName: true}
 	if cfg.Blocking != want {
 		t.Errorf("[blocking] = %+v, want %+v", cfg.Blocking, want)
 	}
@@ -140,5 +140,19 @@ func TestBlockingConfig_Reply(t *testing.T) {
 	}
 	if got := b.Reply(300); got != want {
 		t.Errorf("Reply = %+v, want %+v", got, want)
+	}
+}
+
+// wait_for_same_name with the cache off does nothing, and says so.
+func TestValidateBlocking_WaitNeedsTheCache(t *testing.T) {
+	c := DefaultConfig()
+	c.Blocking.WaitForSameName = true
+	if warns, _ := c.validateBlocking(); len(warns) != 0 {
+		t.Errorf("warnings %v, want none with the cache on", warns)
+	}
+	c.Cache.Enabled = false
+	warns, errs := c.validateBlocking()
+	if len(errs) != 0 || len(warns) != 1 || !strings.Contains(warns[0], "wait_for_same_name") {
+		t.Errorf("warnings %v errors %v, want one about wait_for_same_name", warns, errs)
 	}
 }

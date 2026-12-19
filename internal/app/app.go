@@ -329,23 +329,38 @@ func setupLogging(cfg *config.Config) *logging.Logger {
 	return logr
 }
 
+// endpointTLSInfo describes the TLS settings of upstream server e for the
+// startup log; empty for udp.
+func endpointTLSInfo(cfg *config.Config, e config.UpstreamServer) string {
+	if e.Protocol == "udp" {
+		return ""
+	}
+	t := cfg.UpstreamTLS(e)
+	info := fmt.Sprintf(", tls=%s, verify_cert=%v", tlspolicy.ProfileName(t.Profile), t.Verify())
+	if n := len(t.CertSHA256); n > 0 {
+		info += fmt.Sprintf(", cert_sha256=%d", n)
+	}
+	return info
+}
+
 func logStartupInfo(cfg *config.Config, logr *logging.Logger) {
-	logr.Infof("Upstream servers: %d", len(cfg.Upstream))
+	logr.Infof("Upstreams: %d", len(cfg.Upstream))
 	for i, u := range cfg.Upstream {
 		sig, _ := u.ParseBlockSignals() // already checked by Validate
-		tlsInfo := ""
-		if u.Protocol != "udp" {
-			t := cfg.UpstreamTLS(u)
-			tlsInfo = fmt.Sprintf(", tls=%s, verify_cert=%v", tlspolicy.ProfileName(t.Profile), t.Verify())
-			if n := len(t.CertSHA256); n > 0 {
-				tlsInfo += fmt.Sprintf(", cert_sha256=%d", n)
-			}
-		}
 		name := ""
 		if n := strings.TrimSpace(u.Name); n != "" {
 			name = fmt.Sprintf(", name=%q", n)
 		}
-		logr.Infof("  [%d] %s (%s%s, block_signals=[%s]%s)", i, u.Address, u.Protocol, tlsInfo, sig, name)
+		eps := u.Endpoints()
+		if len(u.Servers) == 0 {
+			e := eps[0]
+			logr.Infof("  [%d] %s (%s%s, block_signals=[%s]%s)", i, e.Address, e.Protocol, endpointTLSInfo(cfg, e), sig, name)
+			continue
+		}
+		logr.Infof("  [%d] %d servers (strategy=%s, block_signals=[%s]%s)", i, len(eps), u.StrategyName(), sig, name)
+		for _, e := range eps {
+			logr.Infof("      %s (%s%s)", e.Address, e.Protocol, endpointTLSInfo(cfg, e))
+		}
 	}
 	if cfg.UpstreamSettings.BootstrapDNS != "" {
 		logr.Infof("Bootstrap DNS: %s", cfg.UpstreamSettings.BootstrapDNS)

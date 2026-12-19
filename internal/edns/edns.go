@@ -330,7 +330,7 @@ func addPadding(msg *dns.Msg, block int) {
 		msg.Data = nil
 		return
 	}
-	size := len(msg.Data)
+	size := len(dnsmsg.Wire(msg)) // the message alone, as RFC 8467 pads it
 	msg.Data = nil
 	// The final invariant is:
 	//   (size + 4 + jitter + paddingData) % block == 0
@@ -635,6 +635,19 @@ func (m *Middleware) addNSIDOption(clientQuery *dns.Msg, out *dns.Msg) {
 	}
 }
 
+// UpstreamVariant returns what, beyond its cache key, makes the upstream
+// query built from query (PrepareUpstreamQuery) differ from another's: ""
+// for none. Only an NSID request forwarded in "forward" mode does; ECS in
+// forward mode is part of the cache key already (ECSCacheKey). Two queries
+// with the same cache key and variant draw the same upstream answer, so one
+// upstream lookup may serve both.
+func (m *Middleware) UpstreamVariant(query *dns.Msg) string {
+	if m.cfg.Privacy.NSID.Mode == "forward" && hasNSID(query) {
+		return "NSID"
+	}
+	return ""
+}
+
 // HandleNSIDSubstitute checks if the client requested NSID and we are in
 // substitute mode. If so, adds our NSID to the response.
 func (m *Middleware) HandleNSIDSubstitute(clientQuery, resp *dns.Msg) {
@@ -817,10 +830,12 @@ func HandleDDR(query *dns.Msg, cfg *config.Config) *dns.Msg {
 		resp.Answer = append(resp.Answer, rec)
 	}
 
+	// With no encrypted listener there is no Designated Resolver to
+	// advertise. RFC 9462 section 4 asks for NODATA, which the locally
+	// served resolver.arpa zone gives (package localzone), with its SOA.
 	if len(resp.Answer) == 0 {
-		resp.Rcode = dns.RcodeNameError
+		return nil
 	}
-
 	return resp
 }
 
