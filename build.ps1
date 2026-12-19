@@ -138,19 +138,24 @@ $BuildDir = "build"
 # It is NOT called for -test, -clean and the other actions: those build
 # nothing, and a run that produces no binary must not consume a version.
 #
-# A named system Mutex keeps concurrent PowerShell builds from taking the same
-# number or corrupting the file.
+# On Windows a named system Mutex keeps concurrent builds from taking the same
+# number. Elsewhere PowerShell only emulates it, so the same steps run without it.
 function Take-BuildNumber {
     if ($SkipBuildNumberBump) { return }
-    $mtx = New-Object System.Threading.Mutex($false, "Global\DnsieveBuildNumber")
+    $mtx = $null
+    if ($env:OS -eq "Windows_NT") {
+        $mtx = New-Object System.Threading.Mutex($false, "Global\DnsieveBuildNumber")
+    }
     try {
-        $null = $mtx.WaitOne()
+        if ($mtx) { $null = $mtx.WaitOne() }
         # Read again under the lock: another build may have taken a number since.
         $script:BuildNumber = Read-BuildNumber
         Set-Content $BuildNumberFile ($script:BuildNumber + 1)
     } finally {
-        $mtx.ReleaseMutex()
-        $mtx.Dispose()
+        if ($mtx) {
+            $mtx.ReleaseMutex()
+            $mtx.Dispose()
+        }
     }
 }
 
