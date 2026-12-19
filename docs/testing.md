@@ -56,7 +56,7 @@ go test -fuzz <FuzzTargetName> -fuzztime=60s ./internal/<package>/
 ```
 
 List the targets in a package with `grep -r "func Fuzz" internal/<package>/`.
-The CI pipeline runs each fuzz target for 30 seconds automatically.
+The CI pipeline runs each fuzz target for 10 seconds automatically.
 
 ## CI Network Reliability: bootstrap_ip_family
 
