@@ -35,7 +35,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
-	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
@@ -94,7 +93,7 @@ func sendUDPDNSQuery(t *testing.T, addr string, q *dns.Msg) *dns.Msg {
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(2 * time.Second)) //nolint:errcheck
 
-	if _, err := conn.Write(q.Data); err != nil {
+	if _, err := conn.Write(dnsmsg.Wire(q)); err != nil {
 		t.Fatalf("sendUDPDNSQuery: write: %v", err)
 	}
 	buf := make([]byte, 4096)
@@ -103,7 +102,7 @@ func sendUDPDNSQuery(t *testing.T, addr string, q *dns.Msg) *dns.Msg {
 		t.Fatalf("sendUDPDNSQuery: read: %v", err)
 	}
 	resp := new(dns.Msg)
-	resp.Data = buf[:n]
+	dnsmsg.SetWire(resp, buf[:n])
 	if err := resp.Unpack(); err != nil {
 		t.Fatalf("sendUDPDNSQuery: unpack: %v", err)
 	}
@@ -114,24 +113,18 @@ func sendUDPDNSQuery(t *testing.T, addr string, q *dns.Msg) *dns.Msg {
 // framing (2-byte big-endian length prefix).
 func sendTCPDNSQuery(t *testing.T, addr string, q *dns.Msg) *dns.Msg {
 	t.Helper()
-	if err := q.Pack(); err != nil {
-		t.Fatalf("sendTCPDNSQuery: pack: %v", err)
-	}
 	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
 	if err != nil {
 		t.Fatalf("sendTCPDNSQuery: dial: %v", err)
 	}
 	defer conn.Close()
-	return exchangeDNSOverTCPConn(t, conn, q.Data)
+	return exchangeDNSOverTCPConn(t, conn, q)
 }
 
 // sendDoTQuery connects over TLS and exchanges a DNS message using RFC 7858
 // 2-byte length framing.
 func sendDoTQuery(t *testing.T, addr string, q *dns.Msg, pool *x509.CertPool) *dns.Msg {
 	t.Helper()
-	if err := q.Pack(); err != nil {
-		t.Fatalf("sendDoTQuery: pack: %v", err)
-	}
 	tlsCfg := &tls.Config{
 		RootCAs:    pool,
 		ServerName: "127.0.0.1",
@@ -144,34 +137,17 @@ func sendDoTQuery(t *testing.T, addr string, q *dns.Msg, pool *x509.CertPool) *d
 		t.Fatalf("sendDoTQuery: TLS dial %s: %v", addr, err)
 	}
 	defer conn.Close()
-	return exchangeDNSOverTCPConn(t, conn, q.Data)
+	return exchangeDNSOverTCPConn(t, conn, q)
 }
 
-// exchangeDNSOverTCPConn writes wire data with a 2-byte big-endian length
-// prefix and reads the length-prefixed response.  Used by TCP and DoT helpers.
-func exchangeDNSOverTCPConn(t *testing.T, conn net.Conn, wire []byte) *dns.Msg {
+// exchangeDNSOverTCPConn sends q on conn with RFC 1035 s4.2.2 length
+// framing and reads the framed response. Used by the TCP and DoT helpers.
+func exchangeDNSOverTCPConn(t *testing.T, conn net.Conn, q *dns.Msg) *dns.Msg {
 	t.Helper()
 	conn.SetDeadline(time.Now().Add(2 * time.Second)) //nolint:errcheck
-
-	frame := make([]byte, 2+len(wire))
-	binary.BigEndian.PutUint16(frame[:2], uint16(len(wire)))
-	copy(frame[2:], wire)
-	if _, err := conn.Write(frame); err != nil {
-		t.Fatalf("exchangeDNSOverTCPConn: write: %v", err)
-	}
-
-	var respLen uint16
-	if err := binary.Read(conn, binary.BigEndian, &respLen); err != nil {
-		t.Fatalf("exchangeDNSOverTCPConn: read length: %v", err)
-	}
-	respData := make([]byte, respLen)
-	if _, err := io.ReadFull(conn, respData); err != nil {
-		t.Fatalf("exchangeDNSOverTCPConn: read body: %v", err)
-	}
-	resp := new(dns.Msg)
-	resp.Data = respData
-	if err := resp.Unpack(); err != nil {
-		t.Fatalf("exchangeDNSOverTCPConn: unpack: %v", err)
+	resp, err := testutil.ExchangeStream(conn, q)
+	if err != nil {
+		t.Fatalf("exchangeDNSOverTCPConn: %v", err)
 	}
 	return resp
 }
@@ -186,7 +162,7 @@ func sendDoHPost(t *testing.T, baseURL string, q *dns.Msg, hc *http.Client) *dns
 		t.Fatalf("sendDoHPost: pack: %v", err)
 	}
 	url := baseURL + "/dns-query"
-	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(q.Data))
+	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(dnsmsg.Wire(q)))
 	if err != nil {
 		t.Fatalf("sendDoHPost: build request: %v", err)
 	}
@@ -206,7 +182,7 @@ func sendDoHPost(t *testing.T, baseURL string, q *dns.Msg, hc *http.Client) *dns
 		t.Fatalf("sendDoHPost: read body: %v", err)
 	}
 	resp := new(dns.Msg)
-	resp.Data = body
+	dnsmsg.SetWire(resp, body)
 	if err := resp.Unpack(); err != nil {
 		t.Fatalf("sendDoHPost: unpack: %v", err)
 	}
@@ -222,7 +198,7 @@ func sendDoHGet(t *testing.T, baseURL string, q *dns.Msg, hc *http.Client) *dns.
 	if err := q.Pack(); err != nil {
 		t.Fatalf("sendDoHGet: pack: %v", err)
 	}
-	encoded := base64.RawURLEncoding.EncodeToString(q.Data)
+	encoded := base64.RawURLEncoding.EncodeToString(dnsmsg.Wire(q))
 	url := fmt.Sprintf("%s/dns-query?dns=%s", baseURL, encoded)
 	req, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
@@ -243,7 +219,7 @@ func sendDoHGet(t *testing.T, baseURL string, q *dns.Msg, hc *http.Client) *dns.
 		t.Fatalf("sendDoHGet: read body: %v", err)
 	}
 	resp := new(dns.Msg)
-	resp.Data = body
+	dnsmsg.SetWire(resp, body)
 	if err := resp.Unpack(); err != nil {
 		t.Fatalf("sendDoHGet: unpack: %v", err)
 	}
@@ -641,7 +617,7 @@ func TestServeDoH_ContentTypeHeader(t *testing.T) {
 		t.Fatalf("pack: %v", err)
 	}
 	url := baseURL + "/dns-query"
-	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(qMsg.Data))
+	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(dnsmsg.Wire(qMsg)))
 	if err != nil {
 		t.Fatalf("build request: %v", err)
 	}

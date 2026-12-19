@@ -22,6 +22,7 @@ import (
 	"codeberg.org/miekg/dns"
 	"codeberg.org/miekg/dns/dnsutil"
 
+	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 	"github.com/secu-tools/dnsieve/internal/testutil"
 )
 
@@ -41,7 +42,7 @@ func packQuery(t *testing.T, name string, qtype uint16) []byte {
 	if err := query.Pack(); err != nil {
 		t.Fatalf("pack query: %v", err)
 	}
-	return query.Data
+	return dnsmsg.Wire(query)
 }
 
 // dohPost sends a DNS wire-format query via HTTP POST and returns the body.
@@ -72,7 +73,7 @@ func dohPost(ctx context.Context, url string, wireQuery []byte) ([]byte, error) 
 func parseResponse(t *testing.T, serverName string, body []byte) *dns.Msg {
 	t.Helper()
 	resp := new(dns.Msg)
-	resp.Data = body
+	dnsmsg.SetWire(resp, body)
 	if err := resp.Unpack(); err != nil {
 		t.Fatalf("unpack from %s: %v", serverName, err)
 	}

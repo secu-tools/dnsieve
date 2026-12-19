@@ -14,6 +14,7 @@ import (
 
 	"codeberg.org/miekg/dns"
 
+	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 	"github.com/secu-tools/dnsieve/internal/logging"
 )
 
@@ -145,8 +146,9 @@ func (c *DoHClient) Query(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
 		return nil, fmt.Errorf("pack DNS query: %w", err)
 	}
 	// Pack allocated this buffer above (Data was nil'd) and queryMsg is a local
-	// that is never read again, so the bytes can be handed over directly.
-	wireQuery := queryMsg.Data
+	// that is never read again, so the bytes can be handed over directly. The
+	// DoH body is the bare message, without the length prefix of Data.
+	wireQuery := dnsmsg.Wire(queryMsg)
 
 	resp, err := c.doPost(ctx, wireQuery)
 	if err != nil {
@@ -167,13 +169,12 @@ func (c *DoHClient) Query(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
 		return nil, fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 65535))
+	body, err := dnsmsg.ReadWire(resp.Body, 65535)
 	if err != nil {
 		return nil, fmt.Errorf("read DoH response: %w", err)
 	}
 
-	dnsResp := new(dns.Msg)
-	dnsResp.Data = body
+	dnsResp := &dns.Msg{Data: body}
 	if err := dnsResp.Unpack(); err != nil {
 		return nil, fmt.Errorf("unpack DoH response: %w", err)
 	}

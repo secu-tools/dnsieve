@@ -16,6 +16,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -254,12 +255,12 @@ func dohPost(t *testing.T, h *Handler, query *dns.Msg) (string, *dns.Msg) {
 	if err := query.Pack(); err != nil {
 		t.Fatalf("pack query: %v", err)
 	}
-	req := httptest.NewRequest(http.MethodPost, "/dns-query", bytes.NewReader(append([]byte(nil), query.Data...)))
+	req := httptest.NewRequest(http.MethodPost, "/dns-query", bytes.NewReader(append([]byte(nil), dnsmsg.Wire(query)...)))
 	req.Header.Set("Content-Type", "application/dns-message")
 	w := httptest.NewRecorder()
 	dohHandler(w, req, h, logging.NewStdoutOnly(logging.DefaultConfig(), "test"))
 	resp := new(dns.Msg)
-	resp.Data = w.Body.Bytes()
+	dnsmsg.SetWire(resp, w.Body.Bytes())
 	if err := resp.Unpack(); err != nil {
 		t.Fatalf("unpack reply: %v", err)
 	}
@@ -346,7 +347,12 @@ func TestReplyInfo_CapsEmptyTTLAtTimeLeft(t *testing.T) {
 }
 
 func TestTTLSetting_Clamps(t *testing.T) {
-	cases := map[int]uint32{-5: 0, 0: 0, 600: 600, config.MaxRecordTTL: config.MaxRecordTTL, config.MaxRecordTTL + 1: config.MaxRecordTTL}
+	cases := map[int]uint32{-5: 0, 0: 0, 600: 600, config.MaxRecordTTL: config.MaxRecordTTL}
+	// Above the maximum only exists where int is wider than 32 bits; on
+	// 32-bit platforms MaxRecordTTL is already the largest int.
+	if above := int64(config.MaxRecordTTL) + 1; above <= math.MaxInt {
+		cases[int(above)] = config.MaxRecordTTL
+	}
 	for in, want := range cases {
 		if got := ttlSetting(in); got != want {
 			t.Errorf("ttlSetting(%d) = %d, want %d", in, got, want)
@@ -402,7 +408,7 @@ func TestClientTTL_WhitelistCacheHitEmptyReplyCappedAtTimeLeft(t *testing.T) {
 	wl := upstream.NewWhitelistResolverFromClient(&mockUpstreamClient{name: "wl", response: empty},
 		&cfg.Whitelist, testDomainList(t, []string{"safe.example.com"}))
 	logger := logging.NewStdoutOnly(logging.DefaultConfig(), "test")
-	resolver := upstream.NewResolverFromClients(nil, 2*time.Second, 50*time.Millisecond, logger)
+	resolver := upstream.NewResolverFromClients(nil, 2*time.Second, logger)
 	h := NewHandler(resolver, wl, nil, c, logger, cfg)
 
 	if _, info := h.handle(context.Background(), query); info.emptyTTL != 600 {

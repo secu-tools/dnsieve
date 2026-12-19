@@ -454,7 +454,7 @@ func TestJSONLogger_BackgroundRefreshFlag(t *testing.T) {
 	l := jsonLogger(&buf)
 	l.SetLevel(LevelDebug)
 
-	ev := NewDNSQueryEvent(LevelDebug, "server", "example.com A -> stale (refresh queued)")
+	ev := NewDNSQueryEvent(LevelDebug, "server", "example.com A -> cached (refresh window, background-refresh queued)")
 	ev.DNS.Cache = &CacheInfo{
 		TTLSec:                     60,
 		TTLRemainingSec:            5,

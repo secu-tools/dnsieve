@@ -479,7 +479,7 @@ func serveUDPPackets(ln net.PacketConn, handler udpHandlerFn) {
 			return
 		}
 		query := new(dns.Msg)
-		query.Data = buf[:n]
+		dnsmsg.SetWire(query, buf[:n])
 		if err := query.Unpack(); err != nil {
 			continue
 		}
@@ -490,7 +490,7 @@ func serveUDPPackets(ln net.PacketConn, handler udpHandlerFn) {
 		if err := resp.Pack(); err != nil {
 			continue
 		}
-		if _, err := ln.WriteTo(resp.Data, addr); err != nil {
+		if _, err := ln.WriteTo(dnsmsg.Wire(resp), addr); err != nil {
 			return
 		}
 	}

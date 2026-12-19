@@ -66,7 +66,8 @@ Serves DNS-over-HTTPS on the `/dns-query` path. Supports:
 - **JSON API** -- `?name=<domain>&type=<type>` with `Accept: application/dns-json` (Google JSON DNS API compatible).
   `?do=` and `?cd=` set the DO and CD bits; `?edns_client_subnet=` is
   handled by the [ECS mode](#ecs-rfc-7871) like a wire client's ECS.
-- **OPTIONS** -- CORS preflight responses
+- **OPTIONS** -- CORS preflight responses; CORS headers are sent only to
+  origins listed in `downstream.doh.cors_allow_origins` (none by default)
 
 Can run in plaintext HTTP mode (`use_plaintext_http = true`) for
 reverse proxy setups.
@@ -100,6 +101,7 @@ without contacting an upstream:
 | Query | Reply |
 |---|---|
 | Not a query (QR=1) | Ignored (DoH: HTTP 400) |
+| More than 8 records after the question (counted from the header) | NOTIMP for an opcode other than QUERY, else FORMERR, before the records are read |
 | Opcode other than QUERY | NOTIMP |
 | Not exactly one question (RFC 9619) | FORMERR |
 | More than one OPT record (RFC 6891 s6.1.1) | FORMERR |
@@ -109,8 +111,15 @@ without contacting an upstream:
 | Header or question that cannot be parsed | No reply (DoH: HTTP 400) |
 
 These replies carry an OPT record with the client's DO bit when the query had
-one. The exception is a query the DNS library cannot parse (two OPT records,
-an unparsable record or ECS option): its FORMERR has no OPT record.
+one. The exceptions are a query the DNS library cannot parse (two OPT records,
+an unparsable record or ECS option) and one refused from its header, whose
+records are never read: their replies have no OPT record.
+
+Before these checks, a query must come from an address in
+`access_control.allow` and be within the client's rate limit
+(`downstream.rate_limit`): over it, a UDP query is dropped or, every Nth
+time, answered with an empty truncated reply; a TCP, DoT or DoH query gets
+REFUSED.
 
 ## EDNS0 Processing
 
@@ -170,7 +179,7 @@ The proxy acts as the DNS cookie originator on behalf of clients:
 > BADCOOKIE (RCODE 23) responses are treated as a server error and excluded
 > from consensus; the proxy does not retry with a fresh cookie. This only
 > matters when an upstream rotates its cookie secret -- the next query drops
-> the stale server cookie and normal operation resumes.
+> the outdated server cookie and normal operation resumes.
 
 ### NSID (RFC 5001)
 - Configurable: strip (default), forward, or substitute with proxy's own ID
@@ -212,17 +221,57 @@ Padding bytes are all zeros (RFC 7830 recommendation).
 ### Extended DNS Errors (RFC 8914)
 - EDE options from upstream responses are forwarded to clients
 - Upstream EDE codes can be block signals (see [Block Detection](#block-detection))
+- Stale answers carry code 3 (Stale Answer), or 19 (Stale NXDOMAIN Answer)
+  for a stale NXDOMAIN (see [Serve-Stale](#serve-stale-rfc-8767))
+
+### Serve-Stale (RFC 8767)
+- With `cache.serve_stale = true` (the default), an expired answer is served when the
+  upstreams fail or are slow, with TTL `stale_ttl`, AD cleared and EDE 3 or 19
+- Cached lifetimes are capped at 7 days (RFC 8767 s4), with serve-stale on
+  or off
+- Details: [caching.md](caching.md#serve-stale-rfc-8767)
 
 ### DNAME (RFC 6672)
 - If an upstream response contains a DNAME but no synthesized CNAME,
   the proxy synthesizes one per RFC 6672
 
+### ANY Queries (RFC 8482)
+- By default an ANY query is answered with one synthesized HINFO record
+  (CPU `RFC8482`, empty OS; RFC 8482 s4.2) and never forwarded;
+  `query_handling.any_queries` can forward them over TCP, DoT and DoH, or
+  always (RFC 8482 s4.4)
+- Details: [configuration](configuration.md#any-queries-any_queries-any_ttl)
+
+### Response Scrubbing
+- Upstream answers lose records that do not belong to the question before
+  they are cached or sent: answer records off the CNAME/DNAME chain,
+  authority records of another zone, unreferenced additional records.
+  DNSSEC signatures and proofs stay with what they cover
+- Details: [configuration](configuration.md#response-scrubbing-scrub_responses)
+
 ### DDR (RFC 9461/9462)
 - When enabled, queries for `_dns.resolver.arpa. SVCB` are answered locally
-  advertising the proxy's encrypted endpoints
+  advertising the proxy's encrypted endpoints; with no encrypted listener,
+  the local zones answer NODATA (RFC 9462 s4)
+- Every other query under `resolver.arpa` gets NODATA from the local zones
+  and is never forwarded (RFC 9462 s6.1, s6.4)
 - DoT SVCB records include `alpn=dot` and `port=<port>` service parameters
 - DoH SVCB records include `alpn=h2`, `port=<port>`, and `dohpath=/dns-query{?dns}`
   service parameters (RFC 9461 s4)
+
+### Local zones (RFC 6303, RFC 6761)
+- Special-use and locally served names are answered locally and never
+  forwarded: `localhost` with the loopback address (RFC 6761 s6.3);
+  `invalid`, `test` (RFC 6761), `local` (RFC 6762 s22.1) and `onion`
+  (RFC 7686) with NXDOMAIN; `home.arpa` (RFC 8375), `service.arpa`
+  (RFC 9665) and the IANA reverse zones (RFC 6303, RFC 7793) as empty zones
+- Empty zone: NXDOMAIN below the apex; SOA, NS or NODATA at the apex; DS at
+  the apex is resolved normally (it is the parent zone's data)
+- Answers are authoritative (AA=1), never authenticated (AD=0), and carry
+  the RFC 6303 s3 SOA (`nobody.invalid.`, MINIMUM 10800) for negative
+  caching (RFC 2308)
+- Class IN only; other classes are resolved normally
+- Configurable per zone; see [configuration](configuration.md#local-zones)
 
 ## Block Detection
 
@@ -255,24 +304,33 @@ The default set, used when `block_signals` is not set:
 4. If some upstreams had errors -> don't cache, return best available
 5. If upstreams disagree on NXDOMAIN -> don't cache (prevents false positives)
 
+A block is returned as soon as the first upstream signals it; the other
+upstreams are not waited for. Any other answer waits for every upstream, up to
+`upstream_settings.timeout_ms`. An upstream that has not answered by then counts
+as an error (rule 4).
+
+An upstream with [several servers](configuration.md#several-servers-for-one-provider-servers-strategy)
+is one participant: its strategy picks the server, the first usable answer
+(not an error, SERVFAIL or other failure rcode) from any of its servers is
+the upstream's answer, and a later answer from another of its servers is
+not used. Failed and slow servers are handed over to the next server within
+the same `timeout_ms`.
+
 ## Blocked Response Format
 
-The response format depends on the configured `blocking.mode`
+The response depends on `blocking.mode`
 (see [configuration.md](configuration.md#blocking-mode)):
 
 | Mode        | Rcode    | Answer                          | Authority                        |
 |-------------|----------|---------------------------------|----------------------------------|
-| `null`      | NOERROR  | 0.0.0.0 (A), :: (AAAA), empty (other types) | None            |
+| `null`      | NOERROR  | `blocking.ipv4` (A, default 0.0.0.0), `blocking.ipv6` (AAAA, default ::), empty (other types) | Synthesized SOA for other types only |
 | `nxdomain`  | NXDOMAIN | Empty                           | Synthesized SOA (RFC 2308 s3)    |
 | `nodata`    | NOERROR  | Empty                           | Synthesized SOA (RFC 2308 s2.2)  |
 | `refused`   | REFUSED  | Empty                           | None                             |
 
-All modes include an **Extended DNS Error** (EDE) option with
-`InfoCode = 15` (Blocked, RFC 8914) whose extra text identifies the upstream
-that detected the block by its `name`, or else its address, e.g.
-`Blocked (https://dns.quad9.net/dns-query)`. The EDE is only
-present when the client sent an OPT record (EDNS0 is required to carry EDE,
-RFC 6891 s7).
+Record TTLs and the SOA MINIMUM are `cache.client_blocked_ttl`.
 
-Records use `cache.client_blocked_ttl`. In `null` mode, types other than
-A/AAAA get NODATA.
+With `blocking.ede_code` set (default 0: none), every blocked reply carries
+that Extended DNS Error (RFC 8914) with `blocking.ede_text`, e.g.
+`Blocked (Quad9)`. EDE needs EDNS, so a client that sent no OPT record gets
+none (RFC 6891 s7).

@@ -26,168 +26,110 @@ providers gives complementary coverage. An optional local blacklist
 
 ## App Privacy
 
-The app communicates only with the IPs and domains you configure. If bootstrap servers are unavailable or not configured, it falls back to your computer's default DNS servers to resolve upstream domains. No telemetry, no callbacks -- feel free to read the code to verify.
+The app communicates only with the IPs and domains you configure. If
+bootstrap servers are unavailable or not configured, it falls back to your
+computer's default DNS servers to resolve upstream domains. No telemetry, no
+callbacks -- feel free to read the code to verify.
 
 ## How It Works
 
-1. Client sends a DNS query to DNSieve (plain DNS, DoT, or DoH)
-2. DDR check: queries for `_dns.resolver.arpa. SVCB` are answered locally
-3. Whitelist check: if matched, resolve via the whitelist resolver immediately
-4. Blacklist check: if matched, return a blocked response immediately
-5. DNSieve checks the cache -- if hit, returns immediately
-6. On cache miss, DNSieve fans out the query to all configured upstream
-   servers concurrently
-7. Results are collected:
-   - If **any** upstream signals **blocked**
-     ([block signals](docs/configuration.md#block-signals-block_signals)),
-     cache the block and return
-     a blocked response to the client.
-     Default mode: NOERROR + 0.0.0.0/:: (configurable: null, nxdomain,
-     nodata, refused)
-   - If **not blocked** and **all** upstreams responded, cache and return
-     the best response (DNSSEC-validated preferred, then highest priority)
-   - If some upstreams had errors, do **not** cache but still return the
-     best available result
-8. Nearly-expired cache entries are refreshed in the background to keep
-   responses fast for frequently queried domains
+1. A client sends a query over plain DNS, DoT or DoH.
+2. Local answers come first: [local zones](docs/configuration.md#local-zones)
+   such as `localhost` and `home.arpa`, the whitelist, the blacklist, then
+   the cache.
+3. On a cache miss, every upstream is asked at once. A block from **any**
+   upstream wins; an allowed answer needs every upstream.
+4. The answer is cached. A popular entry is refreshed in the background
+   before it expires.
+
+The full order is in
+[Query Processing Order](docs/configuration.md#query-processing-order), and
+the block rules in [Block Detection](docs/protocol.md#block-detection).
 
 ## Features
 
-- **Concurrent fan-out** with block-consensus across multiple upstreams
-- **DNS-over-HTTPS** (RFC 8484), **DNS-over-TLS** (RFC 7858), and **plain DNS**
-  for both upstream and downstream
-- **In-memory caching** with upstream TTL respect, background refresh for
-  nearly-expired entries, and configurable minimum TTL
-- **Domain whitelist and blacklist** with file-based lists, glob patterns, and wildcard support (`*.example.com`); hot-reload without restarts
-- **Bootstrap DNS** for resolving DoH/DoT hostnames without system DNS
-- **Speed testing** via `--speed` flag
-- **Service management** via `--install` / `--uninstall` for Windows,
-  Linux (systemd/OpenWRT), and macOS (launchd)
-- **TLS profiles**: post-quantum key exchange preferred; TLS 1.3 to upstreams
-  and TLS 1.2 or 1.3 from clients by default; set per upstream and listener ([TLS profiles](docs/configuration.md#tls-profiles))
-- **Cross-platform** builds for Linux, Windows, macOS, and OpenWRT
-  (amd64/arm64), with IPv4 and IPv6 support
+- Plain DNS, DNS-over-TLS (RFC 7858) and DNS-over-HTTPS (RFC 8484), to
+  upstreams and from clients
+- Several servers per provider with failover and health tracking
+  ([servers](docs/configuration.md#several-servers-for-one-provider-servers-strategy))
+- Cache with background refresh, frequency-aware eviction and serve-stale
+  ([caching](docs/caching.md))
+- Optional whitelist and blacklist files with wildcards and hot reload
+- Abuse protection: client allow list, rate limit, connection and lookup
+  limits ([access control](docs/configuration.md#access-control-access_control))
+- TLS profiles with post-quantum key exchange preferred
+  ([TLS profiles](docs/configuration.md#tls-profiles))
+- Statistics report and JSON query logs ([logging](docs/logging.md))
+- Service install for Windows, Linux (systemd, OpenWRT) and macOS
+- Builds for Linux, Windows, macOS and OpenWRT (amd64/arm64), IPv4 and IPv6
 
 ## Quick Start
 
-```bash
-# Install via go install
-go install github.com/secu-tools/dnsieve@latest
-
-# Or build from source
-go build -o dnsieve ./
-
-# Run (generates config on first launch)
-./dnsieve
-
-# With custom paths
-./dnsieve --cfgfile /etc/dnsieve/config.toml --logdir /var/log/dnsieve/
-```
-
-## Docker
-
-The easiest way to deploy DNSieve is with Docker Compose:
+### Docker
 
 ```bash
 mkdir -p config log
 docker compose -f docker/docker-compose.yml up -d
-# A default config.toml is generated in ./config/ on first run
 ```
 
-The included `docker/docker-compose.yml` pulls the pre-built image from GHCR and
-runs DNSieve with security hardening (dropped capabilities, read-only
-filesystem, non-root user).
+A default `config.toml` is generated in `./config/` on first run. See
+[docs/docker.md](docs/docker.md).
 
-See [docs/docker.md](docs/docker.md) for advanced Docker configuration.
+### Binary
 
-## Configuration
-
-On first run, DNSieve prompts to generate a default config file at the
-platform-appropriate location:
-
-| Platform       | Path                              |
-|----------------|----------------------------------|
-| Linux / macOS  | `/etc/dnsieve/config.toml`       |
-| Windows        | `<exe_dir>\config\config.toml`   |
-
-Override with `--cfgfile /path/to/config.toml`.
-
-See [docs/configuration.md](docs/configuration.md) for the full reference.
-
-## Service Management
+Download a build from
+[Releases](https://github.com/secu-tools/dnsieve/releases), or install with
+Go:
 
 ```bash
-# Install as system service (prompts for optional label)
+go install github.com/secu-tools/dnsieve@latest
+```
+
+Run it. On first launch it offers to write a default config
+([where](docs/files.md)):
+
+```bash
+./dnsieve
+./dnsieve --cfgfile /etc/dnsieve/config.toml --logdir /var/log/dnsieve/
+```
+
+Check your upstreams from where you are:
+
+```bash
+./dnsieve --speed
+```
+
+Install it as a system service (prompts for an optional label):
+
+```bash
 sudo ./dnsieve --install
-
-# With custom paths
-sudo ./dnsieve --install --cfgfile /etc/dnsieve/office.toml
-
-# Uninstall (lists services, prompts which to remove)
 sudo ./dnsieve --uninstall
 ```
 
-Supported platforms: Windows (sc.exe), Linux (systemd/OpenWRT procd),
-macOS (launchd).
+### Next steps
 
-## Building
-
-```bash
-# Linux/macOS
-./build.sh
-
-# Windows
-.\build.ps1
-
-# Just this machine's binary
-./build.sh -native
-```
-
-See [docs/compilation.md](docs/compilation.md) for full build instructions
-including cross-compilation, packaging (.deb/.rpm), and version embedding.
-
-## Speed Testing
-
-```bash
-# Test all configured upstreams
-./dnsieve --speed
-
-# Test with specific domains
-./dnsieve --speed google.com,github.com,example.org
-
-# Pick record types per domain (default is A and AAAA)
-./dnsieve --speed example.com/TXT+NS,isitblocked.org
-```
-
-## Testing
-
-See [docs/testing.md](docs/testing.md) for test instructions including
-unit tests, e2e tests, integration tests, RFC compliance tests, and fuzz testing.
-
-## FAQ
-
-See [docs/faq.md](docs/faq.md) for the full FAQ, including topics such as how
-block-consensus works, using DNSieve with Pi-hole, whitelist configuration,
-DoH/DoT setup, caching behaviour, and provider recommendations.
-
-## Troubleshooting
-
-See [docs/troubleshooting.md](docs/troubleshooting.md) for solutions to common
-problems including port conflicts, permission errors, blocked or unblocked
-domains, Docker networking, TLS certificates, service installation, and config
-validation errors.
+DNSieve listens on port 5353 by default and answers private networks
+only. Point your clients or router at it, then see
+[Configuration](docs/configuration.md#common-changes) for the usual
+changes: port 53, upstreams, DoT/DoH, and blocking.
 
 ## Documentation
 
-- [docs/caching.md](docs/caching.md) -- Caching design details
-- [docs/compilation.md](docs/compilation.md) -- Build instructions
+Setting up and running:
+
 - [docs/configuration.md](docs/configuration.md) -- Configuration reference
-- [docs/docker.md](docs/docker.md) -- Docker deployment guide
+- [docs/docker.md](docs/docker.md) -- Docker deployment
+- [docs/files.md](docs/files.md) -- File locations and the systemd unit
 - [docs/faq.md](docs/faq.md) -- Frequently asked questions
-- [docs/files.md](docs/files.md) -- Project structure and file locations
-- [docs/protocol.md](docs/protocol.md) -- DNS protocol details
-- [docs/testing.md](docs/testing.md) -- Test instructions
-- [docs/troubleshooting.md](docs/troubleshooting.md) -- Troubleshooting guide
+- [docs/troubleshooting.md](docs/troubleshooting.md) -- Common problems
+
+Technical details:
+
+- [docs/protocol.md](docs/protocol.md) -- DNS protocol and RFC behaviour
+- [docs/caching.md](docs/caching.md) -- Cache design
+- [docs/logging.md](docs/logging.md) -- Log formats and the statistics report
+- [docs/compilation.md](docs/compilation.md) -- Building from source
+- [docs/testing.md](docs/testing.md) -- Test suites
 
 ## License
 
@@ -196,4 +138,3 @@ MIT License -- see [LICENSE](LICENSE).
 Copyright (c) 2020-2026 Jack L. (Cpt-JackL) (https://jack-l.com)
 
 GitHub Repository: https://github.com/secu-tools/dnsieve
-

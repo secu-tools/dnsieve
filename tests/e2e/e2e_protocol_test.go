@@ -15,6 +15,7 @@ import (
 	"codeberg.org/miekg/dns"
 
 	"github.com/secu-tools/dnsieve/internal/config"
+	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 	"github.com/secu-tools/dnsieve/internal/testutil"
 )
 
@@ -358,7 +359,7 @@ func TestE2E_DoH_ContentType(t *testing.T) {
 	}
 
 	url := fmt.Sprintf("http://127.0.0.1:%d/dns-query", dohPort)
-	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(query.Data))
+	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(dnsmsg.Wire(query)))
 	if err != nil {
 		t.Fatalf("build request: %v", err)
 	}

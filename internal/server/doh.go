@@ -6,10 +6,10 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"mime"
 	"net"
 	"net/http"
@@ -74,11 +74,11 @@ func serveDoHAddresses(ctx context.Context, handler *Handler, addrs []string, po
 			ReadHeaderTimeout: 5 * time.Second,
 			ReadTimeout:       10 * time.Second,
 			WriteTimeout:      10 * time.Second,
-			IdleTimeout:       120 * time.Second,
+			IdleTimeout:       dohIdleTimeout(cfg),
 			MaxHeaderBytes:    4096,
 		}
 
-		if err := startDOHListenerGoroutine(srv, addr, tcpNet, cfg, logger, runErrCh); err != nil {
+		if err := startDOHListenerGoroutine(srv, addr, tcpNet, cfg, handler.conns, handler.forwarded, logger, runErrCh); err != nil {
 			// Shut down every server that started successfully before
 			// returning the error so no goroutines are leaked.
 			shutCtx, shutCancel := context.WithTimeout(context.Background(), time.Second)
@@ -119,51 +119,56 @@ func serveDoHAddresses(ctx context.Context, handler *Handler, addrs []string, po
 // to errCh; the initial listen error is returned directly so callers get
 // immediate feedback without needing to poll errCh.
 // tcpNet must be "tcp4" or "tcp6" to prevent dual-stack socket conflicts.
-func startDOHListenerGoroutine(srv *http.Server, addr, tcpNet string, cfg *config.Config, logger *logging.Logger, errCh chan<- error) error {
-	if cfg.Downstream.DoH.UsePlaintextHTTP {
-		ln, err := net.Listen(tcpNet, addr)
-		if err != nil {
-			return fmt.Errorf("bind %s: %w", addr, cleanBindErr(err))
+func startDOHListenerGoroutine(srv *http.Server, addr, tcpNet string, cfg *config.Config, limiter *connLimiter, proxies *forwarded, logger *logging.Logger, errCh chan<- error) error {
+	plain := cfg.Downstream.DoH.UsePlaintextHTTP
+	var tlsCfg *tls.Config
+	if !plain {
+		var err error
+		if tlsCfg, err = listenerTLSConfig(cfg, cfg.DoHTLS(), "DoH", true, logger); err != nil {
+			return fmt.Errorf("TLS config: %w", err)
 		}
-		go func() {
-			logger.Infof("DoH (HTTP plaintext) listening on %s", addr)
-			if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
-				errCh <- fmt.Errorf("HTTP %s: %w", addr, err)
-			}
-		}()
-		return nil
+		// RFC 8484 Section 5.2: HTTP/2 is the minimum recommended version,
+		// and DDR advertises "h2". Serving through a pre-wrapped TLS
+		// listener, the server only speaks HTTP/2 when ALPN offers it.
+		tlsCfg.NextProtos = []string{"h2", "http/1.1"}
+		srv.TLSConfig = tlsCfg
 	}
-
-	tlsCfg, err := listenerTLSConfig(cfg, cfg.DoHTLS(), "DoH", true, logger)
-	if err != nil {
-		return fmt.Errorf("TLS config: %w", err)
-	}
-	// RFC 8484 Section 5.2: HTTP/2 is the minimum recommended version, and
-	// DDR advertises "h2". Serving through a pre-wrapped TLS listener, the
-	// server only speaks HTTP/2 when ALPN offers it.
-	tlsCfg.NextProtos = []string{"h2", "http/1.1"}
-	srv.TLSConfig = tlsCfg
 
 	ln, err := net.Listen(tcpNet, addr)
 	if err != nil {
 		return fmt.Errorf("bind %s: %w", addr, cleanBindErr(err))
 	}
+	ln = limiter.wrap(ln, proxies)
+	kind, scheme := "HTTP plaintext", "HTTP"
+	if !plain {
+		ln = tls.NewListener(ln, tlsCfg)
+		kind, scheme = "HTTPS/HTTP2", "HTTPS"
+	}
 	go func() {
-		logger.Infof("DoH (HTTPS/HTTP2) listening on %s", addr)
-		if err := srv.Serve(tls.NewListener(ln, tlsCfg)); err != nil && err != http.ErrServerClosed {
-			errCh <- fmt.Errorf("HTTPS %s: %w", addr, err)
+		logger.Infof("DoH (%s) listening on %s", kind, addr)
+		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+			errCh <- fmt.Errorf("%s %s: %w", scheme, addr, err)
 		}
 	}()
 	return nil
 }
 
-// readDOHWireQuery extracts the raw DNS wire query from a DoH HTTP request.
-// Supports:
+// dohIdleTimeout is how long an idle DoH connection is kept: the same
+// tcp_keepalive.client_timeout_sec the TCP and DoT listeners use.
+func dohIdleTimeout(cfg *config.Config) time.Duration {
+	if d := clientIdleTimeout(cfg); d > 0 {
+		return d
+	}
+	return 120 * time.Second
+}
+
+// readDOHQuery extracts the DNS query from a DoH HTTP request, laid out as
+// Msg.Data holds it: the length, then the message. Supports:
 //   - POST with Content-Type: application/dns-message (RFC 8484)
 //   - GET with ?dns=<base64url> (RFC 8484)
 //   - GET with ?name=<domain>&type=<type> with Accept: application/dns-json
 //     (Google JSON DNS API, widely supported by clients)
-func readDOHWireQuery(r *http.Request) ([]byte, int, string) {
+func readDOHQuery(r *http.Request) ([]byte, int, string) {
 	switch r.Method {
 	case http.MethodPost:
 		// RFC 8484 s6: tolerate valid MIME parameters (e.g. charset=utf-8)
@@ -173,7 +178,7 @@ func readDOHWireQuery(r *http.Request) ([]byte, int, string) {
 		if err != nil || mediaType != "application/dns-message" {
 			return nil, http.StatusUnsupportedMediaType, "Unsupported Media Type. POST must use Content-Type: application/dns-message."
 		}
-		body, err := io.ReadAll(io.LimitReader(r.Body, 65535))
+		body, err := dnsmsg.ReadWire(r.Body, 65535)
 		if err != nil {
 			return nil, http.StatusBadRequest, "Failed to read request body."
 		}
@@ -205,8 +210,9 @@ func isJSONAccept(r *http.Request) bool {
 	return strings.Contains(accept, "application/dns-json")
 }
 
-// buildQueryFromJSONParams constructs a DNS wire query from ?name= and ?type=
-// query parameters (Google JSON DNS API format).
+// buildQueryFromJSONParams constructs a DNS query from ?name= and ?type=
+// query parameters (Google JSON DNS API format), laid out as Msg.Data holds
+// it.
 func buildQueryFromJSONParams(params url.Values) ([]byte, int, string) {
 	name := params.Get("name")
 	if name == "" {
@@ -322,41 +328,72 @@ func dohHandler(w http.ResponseWriter, r *http.Request, handler *Handler, logger
 		}
 	}()
 
-	// CORS headers
-	w.Header().Set("Access-Control-Allow-Origin", "*")
+	// Addresses outside access_control.allow never get here: the listener
+	// closes their connections at accept (see connLimiter). A request a
+	// trusted proxy forwards is checked here, on the client the proxy
+	// names (downstream.doh.forwarded).
+	peerIP, port := parseRemoteAddrString(r.RemoteAddr)
+	peer, _ := netip.ParseAddr(peerIP) // invalid when it does not parse
+	client, ip := peer.Unmap(), peerIP
+	if a, ok := handler.forwarded.client(client, r.Header, logger); ok {
+		// An invalid a: the proxy's header names no readable client.
+		if !a.IsValid() || !handler.acl.allowed(a) {
+			if a.IsValid() {
+				client = a
+			}
+			handler.acl.noteRefused(client, logger)
+			dohError(w, "Forbidden", http.StatusForbidden)
+			return
+		}
+		client, ip, port = a, a.String(), 0
+	}
+
 	// JSON and wire replies share a URL, so shared HTTP caches must key on
 	// Accept (RFC 9110 s12.5.5).
 	w.Header().Set("Vary", "Accept")
+	corsAllowed := setCORSHeaders(w, r, handler.cfg.Downstream.DoH.CORSAllowOrigins)
 
 	if r.Method == http.MethodOptions {
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Accept")
-		w.Header().Set("Access-Control-Max-Age", "86400")
+		if corsAllowed {
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Accept")
+			w.Header().Set("Access-Control-Max-Age", "86400")
+		}
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 
 	wantJSON := isJSONAccept(r)
 
-	wireQuery, statusCode, errMsg := readDOHWireQuery(r)
+	data, statusCode, errMsg := readDOHQuery(r)
 	if statusCode != http.StatusOK {
 		// RFC 8484 s5.1: error responses must not be cached by intermediaries.
-		w.Header().Set("Cache-Control", "no-store")
-		http.Error(w, errMsg, statusCode)
+		dohError(w, errMsg, statusCode)
 		return
 	}
 
-	// Parse the query
-	query := new(dns.Msg)
-	query.Data = wireQuery
+	// Parse the header and question first, as the DNS listeners do, so the
+	// same checks run before the rest is unpacked (acceptMsg, screenQuery).
+	query := &dns.Msg{Data: data, Options: dns.MsgOptionUnpackQuestion}
+	if err := query.Unpack(); err != nil || acceptMsg(query) == dns.MsgIgnore {
+		// An unreadable question, or not a query (QR=1). The DNS listeners
+		// send nothing back; over HTTP the request is malformed.
+		dohError(w, "Invalid DNS message.", http.StatusBadRequest)
+		return
+	}
+	// The rate limit counts DoH with TCP and DoT, so a reply always comes.
+	if resp, ok := handler.admit(client, false, query); !ok {
+		writeDoHReply(w, resp, replyInfo{}, wantJSON, logger)
+		return
+	}
+	query.Options = dns.MsgOptionUnpack
 	if err := query.Unpack(); err != nil {
 		// Unparsable records after a readable question get a FORMERR in a
 		// 2xx reply (RFC 8484 s4.2.1); only an unreadable question or a
 		// response is an HTTP error.
-		resp := formErrReply(wireQuery)
+		resp := formErrReply(dnsmsg.Wire(query))
 		if resp == nil {
-			w.Header().Set("Cache-Control", "no-store")
-			http.Error(w, "Invalid DNS message.", http.StatusBadRequest)
+			dohError(w, "Invalid DNS message.", http.StatusBadRequest)
 			return
 		}
 		logger.Debugf("Answering %s to a DoH query that does not parse: %v", dns.RcodeToString[resp.Rcode], err)
@@ -367,22 +404,38 @@ func dohHandler(w http.ResponseWriter, r *http.Request, handler *Handler, logger
 	// Attach client metadata to the context for structured logging.
 	// HandleQuery stamps the client's ID on the response; upstream queries
 	// carry IDs of their own (and 0 on the DoH wire, RFC 8484 s4.1).
-	ip, port := parseRemoteAddrString(r.RemoteAddr)
-	ctx := WithClientMeta(r.Context(), &ClientMeta{IP: ip, Port: port, Protocol: "doh"})
+	ctx := WithClientMeta(r.Context(), &ClientMeta{IP: ip, Port: port, Protocol: "doh", Addr: client})
 
-	// The same request check the plain and DoT listeners make (acceptMsg);
-	// the rest are rejectQuery's, in handle, on every transport.
-	if acceptMsg(query) == dns.MsgIgnore {
-		// Not a query (QR=1). The DNS listeners send nothing back; over
-		// HTTP the request is malformed.
-		w.Header().Set("Cache-Control", "no-store")
-		http.Error(w, "Invalid DNS message.", http.StatusBadRequest)
-		return
-	}
+	// The remaining request checks are rejectQuery's, in handle, on every
+	// transport.
 	resp, info := handler.handle(ctx, query)
 
 	handler.prepareClientResponse(query, resp, edns.TransportHTTPS)
 	writeDoHReply(w, resp, info, wantJSON, logger)
+}
+
+// setCORSHeaders lets a browser script on the request's origin read the
+// reply when downstream.doh.cors_allow_origins lists that origin (or "*"),
+// and reports whether it did. With no list, no CORS header is sent, so web
+// pages cannot read answers from a DoH listener on the client's network.
+// Access-Control-Allow-Private-Network is never sent.
+func setCORSHeaders(w http.ResponseWriter, r *http.Request, allowed []string) bool {
+	if len(allowed) == 0 {
+		return false
+	}
+	w.Header().Add("Vary", "Origin")
+	origin := r.Header.Get("Origin")
+	for _, a := range allowed {
+		if a == "*" {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			return true
+		}
+		if origin != "" && strings.EqualFold(strings.TrimSuffix(a, "/"), origin) {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			return true
+		}
+	}
+	return false
 }
 
 // writeDoHReply sends resp as a DNS JSON or RFC 8484 wire reply.
@@ -394,30 +447,39 @@ func writeDoHReply(w http.ResponseWriter, resp *dns.Msg, info replyInfo, wantJSO
 
 	if err := resp.Pack(); err != nil {
 		logger.Warnf("Failed to pack DNS response: %v", err)
-		w.Header().Set("Cache-Control", "no-store")
-		http.Error(w, "Internal error.", http.StatusInternalServerError)
+		dohError(w, "Internal error.", http.StatusInternalServerError)
 		return
 	}
 
 	w.Header().Set("Content-Type", "application/dns-message")
 	setCacheControl(w, resp, info)
 	w.WriteHeader(http.StatusOK)
-	if _, err := w.Write(resp.Data); err != nil {
+	if _, err := w.Write(dnsmsg.Wire(resp)); err != nil {
 		logger.Debugf("Failed to write DoH response: %v", err)
 	}
 }
 
 // decodeBase64URL decodes the RFC 8484 ?dns= parameter (base64url, unpadded
 // per RFC 8484 s6). Complete "="/"==" padding is tolerated; partial or excess
-// padding, CR and LF are rejected.
+// padding, CR and LF are rejected. The message is decoded straight into a
+// buffer laid out as Msg.Data (the length in front), with no further copy;
+// as with dnsmsg.SetWire, a length past 65535 is stored modulo 2^16, which
+// Unpack ignores.
 func decodeBase64URL(s string) ([]byte, error) {
 	if strings.ContainsAny(s, "\r\n") {
 		return nil, errors.New("base64url: line break in input")
 	}
+	enc := base64.RawURLEncoding
 	if strings.HasSuffix(s, "=") {
-		return base64.URLEncoding.DecodeString(s)
+		enc = base64.URLEncoding
 	}
-	return base64.RawURLEncoding.DecodeString(s)
+	d := make([]byte, dns.MsgPrefixSize+enc.DecodedLen(len(s)))
+	n, err := enc.Decode(d[dns.MsgPrefixSize:], []byte(s))
+	if err != nil {
+		return nil, err
+	}
+	binary.BigEndian.PutUint16(d, uint16(n)) //nolint:gosec // see above
+	return d[:dns.MsgPrefixSize+n], nil
 }
 
 // setCacheControl applies the RFC 8484 s5.1 Cache-Control policy: answers
@@ -531,4 +593,11 @@ func rrDataString(rr dns.RR) string {
 		return s
 	}
 	return strings.Join(parts[4:], " ")
+}
+
+// dohError sends an HTTP error, which shared caches must not store
+// (RFC 8484 s5.1).
+func dohError(w http.ResponseWriter, msg string, code int) {
+	w.Header().Set("Cache-Control", "no-store")
+	http.Error(w, msg, code)
 }

@@ -15,6 +15,10 @@ const TypeGeneral = "general"
 // carry all available per-query detail.
 const TypeDNSQuery = "dns_query"
 
+// TypeStats is used for the statistics report (see Logger.LogReport). Its
+// Stats field carries the whole report.
+const TypeStats = "stats"
+
 // Event is the top-level structure for all structured JSON log lines.
 // Fields that do not apply to a given event type are omitted (nil pointers
 // or zero values are dropped by json.Marshal with omitempty).
@@ -33,6 +37,10 @@ type Event struct {
 	// DNS is populated only when Type == TypeDNSQuery. It groups all
 	// per-query structured detail so that general events remain compact.
 	DNS *DNSInfo `json:"dns,omitempty"`
+
+	// Stats is populated only when Type == TypeStats: the statistics report
+	// (stats.Report).
+	Stats any `json:"stats,omitempty"`
 }
 
 // DNSInfo groups all structured fields for a single DNS query resolution
@@ -125,11 +133,15 @@ type ClientEDNS struct {
 	PaddingRequested bool `json:"padding_requested,omitempty"`
 }
 
-// UpstreamInfo describes one upstream server's result for a fan-out query.
+// UpstreamInfo describes one upstream's result for a fan-out query. For an
+// upstream with several servers, Address, Port and Protocol name the server
+// that gave the result, and Servers lists every server asked.
 type UpstreamInfo struct {
 	// Index is the zero-based priority position of this upstream in the
 	// configured upstream list (lower = higher priority).
 	Index int `json:"index"`
+	// Name is the upstream's configured name; empty when none is set.
+	Name string `json:"name,omitempty"`
 	// Address is the upstream server address without the port component.
 	// For DoH this is the full URL (explicit port removed if it was the scheme
 	// default), e.g. "https://dns.quad9.net/dns-query". For DoT and plain DNS
@@ -181,6 +193,30 @@ type UpstreamInfo struct {
 	// Error contains the upstream error message when the query failed.
 	// Empty on success.
 	Error string `json:"error,omitempty"`
+	// Servers lists, for an upstream with several servers, each server
+	// asked for this query, in the order they finished, then any still
+	// being asked when the result was chosen. Absent for an upstream with
+	// one server.
+	Servers []ServerAttemptInfo `json:"servers,omitempty"`
+}
+
+// ServerAttemptInfo describes one server query of an upstream with several
+// servers.
+type ServerAttemptInfo struct {
+	// Address and Port are as in UpstreamInfo.
+	Address  string `json:"address"`
+	Port     int    `json:"port,omitempty"`
+	Protocol string `json:"protocol,omitempty"`
+	// DurationMS is the server's round-trip time; absent while Pending.
+	DurationMS int64 `json:"duration_ms,omitempty"`
+	// RCode is the server's response code; empty on an error.
+	RCode   string `json:"rcode,omitempty"`
+	Blocked bool   `json:"blocked,omitempty"`
+	// Error is the error of a failed query.
+	Error string `json:"error,omitempty"`
+	// Pending is true when the server had not answered by the time
+	// another server's answer was chosen. Its late answer is not used.
+	Pending bool `json:"pending,omitempty"`
 }
 
 // DecisionInfo describes the resolution decision made by DNSieve and returned
@@ -191,6 +227,8 @@ type DecisionInfo struct {
 	// server or by the local blacklist.
 	Blocked bool `json:"blocked"`
 	// BlockSource is "upstream" when a remote server signalled the block,
+	// "name" when an upstream block of another record type of the name was
+	// applied (blocking.block_all_types, blocking.wait_for_same_name),
 	// "blacklist" when the local blacklist triggered it, or "whitelist"
 	// for whitelist-resolver paths. Empty when Blocked is false.
 	BlockSource string `json:"block_source,omitempty"`
@@ -202,6 +240,13 @@ type DecisionInfo struct {
 	// RCode is the DNS response code string returned to the client, e.g.
 	// "NOERROR", "NXDOMAIN", "SERVFAIL".
 	RCode string `json:"rcode,omitempty"`
+	// Shared is true when this query did not ask the upstreams itself: an
+	// identical query was already waiting for them, and this one was given a
+	// copy of its answer. Upstream then lists that query's results.
+	Shared bool `json:"shared,omitempty"`
+	// TurnedAway is true when no upstream was asked because the upstream
+	// lookup limit (upstream_settings.max_concurrent_lookups) was reached.
+	TurnedAway bool `json:"turned_away,omitempty"`
 }
 
 // CacheInfo describes a response that was served from the local cache without
@@ -229,6 +274,14 @@ type CacheInfo struct {
 	// DNSSEC is true when the cached entry carries DNSSEC data (RRSIG
 	// records or AD=1). The client's own DO bit is ClientInfo.DOBit.
 	DNSSEC bool `json:"dnssec,omitempty"`
+	// Stale is true when the entry had expired and was served as a stale
+	// answer (RFC 8767, cache.serve_stale). TTLRemainingSec is then 0.
+	Stale bool `json:"stale,omitempty"`
+	// StaleSec is how many seconds ago a stale entry expired.
+	StaleSec int64 `json:"stale_sec,omitempty"`
+	// StaleReason says why a stale answer was served: "upstreams failed",
+	// "client response timer" or "recent failure".
+	StaleReason string `json:"stale_reason,omitempty"`
 }
 
 // NewGeneralEvent returns an Event of TypeGeneral with the timestamp set to

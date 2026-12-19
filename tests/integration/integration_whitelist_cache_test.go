@@ -116,7 +116,7 @@ func startMockServer(
 		wlRes = upstream.NewWhitelistResolverFromClient(wlClient, &cfg.Whitelist, wlList)
 	}
 
-	resolver := upstream.NewResolverFromClients([]upstream.Client{upClient}, 2*time.Second, 50*time.Millisecond, logger)
+	resolver := upstream.NewResolverFromClients([]upstream.Client{upClient}, 2*time.Second, logger)
 	handler := server.NewHandler(resolver, wlRes, nil, c, logger, cfg)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -193,7 +193,7 @@ func startMockServerWithCache(
 		wlRes = upstream.NewWhitelistResolverFromClient(wlClient, &cfg.Whitelist, wlList)
 	}
 
-	resolver := upstream.NewResolverFromClients([]upstream.Client{upClient}, 2*time.Second, 50*time.Millisecond, logger)
+	resolver := upstream.NewResolverFromClients([]upstream.Client{upClient}, 2*time.Second, logger)
 	handler := server.NewHandler(resolver, wlRes, nil, c, logger, cfg)
 
 	ctx, cancel := context.WithCancel(context.Background())

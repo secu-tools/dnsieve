@@ -154,8 +154,7 @@ func serveUDPTruncated(conn net.PacketConn) {
 			return
 		}
 		q := new(dns.Msg)
-		q.Data = make([]byte, n)
-		copy(q.Data, buf[:n])
+		dnsmsg.SetWire(q, buf[:n])
 		if err := q.Unpack(); err != nil {
 			continue
 		}
@@ -164,7 +163,7 @@ func serveUDPTruncated(conn net.PacketConn) {
 		if err := resp.Pack(); err != nil {
 			continue
 		}
-		conn.WriteTo(resp.Data, remoteAddr) //nolint:errcheck
+		conn.WriteTo(dnsmsg.Wire(resp), remoteAddr) //nolint:errcheck
 	}
 }
 
@@ -181,7 +180,7 @@ func serveTCPFullResponse(c net.Conn) {
 		return
 	}
 	q := new(dns.Msg)
-	q.Data = buf
+	dnsmsg.SetWire(q, buf)
 	if err := q.Unpack(); err != nil {
 		return
 	}
@@ -193,10 +192,7 @@ func serveTCPFullResponse(c net.Conn) {
 	if err := resp.Pack(); err != nil {
 		return
 	}
-	out := make([]byte, 2+len(resp.Data))
-	binary.BigEndian.PutUint16(out, uint16(len(resp.Data)))
-	copy(out[2:], resp.Data)
-	c.Write(out) //nolint:errcheck
+	c.Write(resp.Data) //nolint:errcheck // Pack frames the message with its length
 }
 
 // startMockUDPTCPDNSServerPair starts a paired UDP + TCP server on the same

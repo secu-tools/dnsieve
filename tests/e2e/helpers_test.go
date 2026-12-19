@@ -15,7 +15,6 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/base64"
-	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
@@ -31,6 +30,7 @@ import (
 
 	"github.com/secu-tools/dnsieve/internal/cache"
 	"github.com/secu-tools/dnsieve/internal/config"
+	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 	"github.com/secu-tools/dnsieve/internal/edns"
 	"github.com/secu-tools/dnsieve/internal/logging"
 	"github.com/secu-tools/dnsieve/internal/server"
@@ -162,7 +162,6 @@ func plainConfig(port int) *config.Config {
 	cfg.Downstream.DoT.Enabled = false
 	cfg.Downstream.DoH.Enabled = false
 	cfg.UpstreamSettings.TimeoutMS = 5000
-	cfg.UpstreamSettings.MinWaitMS = 200
 	cfg.UpstreamSettings.BootstrapIPFamily = "ipv4"
 	return cfg
 }
@@ -463,7 +462,7 @@ func queryDoHPost(t *testing.T, baseURL, name string, qtype uint16, httpClient *
 			t.Fatalf("pack query: %v", err)
 		}
 
-		req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(query.Data))
+		req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(dnsmsg.Wire(query)))
 		if err != nil {
 			t.Fatalf("create DoH POST request: %v", err)
 		}
@@ -495,7 +494,7 @@ func queryDoHPost(t *testing.T, baseURL, name string, qtype uint16, httpClient *
 					t.Fatalf("read DoH POST body: %v", readErr)
 				}
 				msg := new(dns.Msg)
-				msg.Data = body
+				dnsmsg.SetWire(msg, body)
 				if err := msg.Unpack(); err != nil {
 					t.Fatalf("unpack DoH POST response: %v", err)
 				}
@@ -531,7 +530,7 @@ func queryDoHGet(t *testing.T, baseURL, name string, qtype uint16, httpClient *h
 			t.Fatalf("pack query: %v", err)
 		}
 
-		encoded := base64.RawURLEncoding.EncodeToString(query.Data)
+		encoded := base64.RawURLEncoding.EncodeToString(dnsmsg.Wire(query))
 		url := fmt.Sprintf("%s/dns-query?dns=%s", baseURL, encoded)
 
 		req, err := http.NewRequest(http.MethodGet, url, nil)
@@ -560,7 +559,7 @@ func queryDoHGet(t *testing.T, baseURL, name string, qtype uint16, httpClient *h
 					t.Fatalf("read DoH GET body: %v", readErr)
 				}
 				msg := new(dns.Msg)
-				msg.Data = body
+				dnsmsg.SetWire(msg, body)
 				if err := msg.Unpack(); err != nil {
 					t.Fatalf("unpack DoH GET response: %v", err)
 				}
@@ -603,35 +602,8 @@ func exchangeDoTOnce(t *testing.T, addr string, query *dns.Msg, tlsCfg *tls.Conf
 	}
 	defer conn.Close()
 
-	if err := query.Pack(); err != nil {
-		t.Fatalf("pack DoT query: %v", err)
-	}
-
-	msg := make([]byte, 2+len(query.Data))
-	binary.BigEndian.PutUint16(msg[:2], uint16(len(query.Data)))
-	copy(msg[2:], query.Data)
-
 	conn.SetDeadline(time.Now().Add(20 * time.Second)) //nolint:errcheck
-	if _, err := conn.Write(msg); err != nil {
-		return nil, err
-	}
-
-	var respLen uint16
-	if err := binary.Read(conn, binary.BigEndian, &respLen); err != nil {
-		return nil, err
-	}
-
-	respData := make([]byte, respLen)
-	if _, err := io.ReadFull(conn, respData); err != nil {
-		return nil, err
-	}
-
-	resp := new(dns.Msg)
-	resp.Data = respData
-	if err := resp.Unpack(); err != nil {
-		t.Fatalf("DoT unpack: %v", err)
-	}
-	return resp, nil
+	return testutil.ExchangeStream(conn, query)
 }
 
 // queryDoT sends a DNS query over DoT and returns the response.

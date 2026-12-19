@@ -349,9 +349,9 @@ func TestMakeCachedResponse_WireFormatIDMatchesQuery(t *testing.T) {
 	}
 
 	// The stored bytes carry the first client's ID. Data must be cleared so
-	// that WriteTo packs the updated fields instead of sending stale bytes.
+	// that WriteTo packs the updated fields instead of sending outdated bytes.
 	if len(cached.Data) != 0 {
-		t.Fatalf("Data must be cleared, got %d stale bytes", len(cached.Data))
+		t.Fatalf("Data must be cleared, got %d outdated bytes", len(cached.Data))
 	}
 	if err := cached.Pack(); err != nil {
 		t.Fatalf("Pack: %v", err)
@@ -701,29 +701,6 @@ func TestFlush_ClearsRefreshingState(t *testing.T) {
 	}
 }
 
-func TestCloneMsg_RoundTrip(t *testing.T) {
-	original := makeQuery("clone.example.com", dns.TypeA)
-	clone := cloneMsg(original)
-	if clone == nil {
-		t.Fatal("cloneMsg returned nil")
-	}
-	if clone == original {
-		t.Fatal("cloneMsg returned same pointer")
-	}
-	if len(clone.Question) == 0 {
-		t.Fatal("cloned message has no questions")
-	}
-	if clone.Question[0].Header().Name != original.Question[0].Header().Name {
-		t.Error("cloned message has wrong question name")
-	}
-}
-
-func TestCloneMsg_nil(t *testing.T) {
-	if cloneMsg(nil) != nil {
-		t.Error("cloneMsg(nil) should return nil")
-	}
-}
-
 // doQuery builds a DO=1 query the way one arrives off the wire. Msg.Unpack
 // decomposes the OPT record into the message-level UDPSize and Security
 // fields, so a hand-appended *dns.OPT in Pseudo is a shape no client can send
@@ -1034,9 +1011,9 @@ func TestComputeTTL_MultipleRecords(t *testing.T) {
 // Eviction tests
 // =============================================================================
 
-// TestEvictOldest_PrefersExpired verifies that eviction first removes expired
-// entries before falling back to earliest-expiring.
-func TestEvictOldest_PrefersExpired(t *testing.T) {
+// TestEvict_PrefersExpired verifies that eviction first removes expired
+// entries before falling back to W-TinyLFU.
+func TestEvict_PrefersExpired(t *testing.T) {
 	c := New(3, 1, 1, 0)
 
 	// Insert 3 entries with very short TTLs
@@ -1352,60 +1329,66 @@ func TestCacheKeyFoldsASCIIOnly(t *testing.T) {
 	}
 }
 
-// TestEviction_HeapTracksReplaceAndInvalidate verifies that the expiry heap
-// stays in step with the entry map: replacing a key moves its expiry instead
-// of adding a second slot, replacing never evicts, and invalidated keys are
-// never chosen for eviction.
-func TestEviction_HeapTracksReplaceAndInvalidate(t *testing.T) {
-	c := New(3, 3600, 1, 0)
+// TestEviction_ReplaceAndInvalidateStayInStep verifies that the expiry heap
+// and the W-TinyLFU lists stay in step with the entry map: replacing a key
+// keeps its single heap slot and list position and never evicts, and
+// invalidated keys are never chosen for eviction.
+func TestEviction_ReplaceAndInvalidateStayInStep(t *testing.T) {
+	c := New(3, 3600, 1, 0) // window 1, protected 1
 	qa, qb, qc, qd := makeQuery("a.example.", dns.TypeA), makeQuery("b.example.", dns.TypeA),
 		makeQuery("c.example.", dns.TypeA), makeQuery("d.example.", dns.TypeA)
 
 	c.Put(qa, makeResp(qa, 100), false, false)
 	c.Put(qb, makeResp(qb, 200), false, false)
-	c.Put(qc, makeResp(qc, 300), false, false)
+	c.Put(qc, makeResp(qc, 300), false, false) // window c; probation b a
 
-	// Replacing a key at capacity must not evict anything, and must move "a"
-	// from the earliest expiry to the latest.
+	// Replacing a key at capacity must not evict anything, nor count as a
+	// request for it.
 	c.Put(qa, makeResp(qa, 900), false, false)
 	if c.Len() != 3 {
 		t.Fatalf("Len after replace = %d, want 3", c.Len())
 	}
-	if len(c.expiry) != c.Len() {
-		t.Fatalf("heap size %d != entry count %d after replace", len(c.expiry), c.Len())
-	}
+	checkQueue(t, c)
 
-	// "b" now has the earliest expiry and must be the one evicted.
+	// d pushes c out of the window. c and a were each asked for once: a tie
+	// keeps a, the entry already in the main area.
 	c.Put(qd, makeResp(qd, 400), false, false)
-	if e, _ := c.Get(qb); e != nil {
-		t.Error("b should have been evicted (earliest expiry)")
+	if cached(c, qc) {
+		t.Error("c should have lost to a (tie)")
 	}
-	for _, q := range []*dns.Msg{qa, qc, qd} {
-		if e, _ := c.Get(q); e == nil {
+	for _, q := range []*dns.Msg{qa, qb, qd} {
+		if !cached(c, q) {
 			t.Errorf("%s should still be cached", q.Question[0].Header().Name)
 		}
 	}
+	checkQueue(t, c)
 
-	// Invalidate "c", then fill up again: the next eviction must not pick a
-	// slot that no longer has an entry.
-	if n := c.InvalidateIf(func(name string, _ *Entry) bool { return name == "c.example." }); n != 1 {
+	// Invalidate b, then fill up again: the next eviction must not pick an
+	// entry that is no longer in the cache.
+	if n := c.InvalidateIf(func(name string, _ *Entry) bool { return name == "b.example." }); n != 1 {
 		t.Fatalf("InvalidateIf removed %d, want 1", n)
 	}
-	if len(c.expiry) != c.Len() {
-		t.Fatalf("heap size %d != entry count %d after invalidate", len(c.expiry), c.Len())
+	checkQueue(t, c)
+	c.Put(qc, makeResp(qc, 600), false, false) // c asked for twice; no eviction needed
+	c.Get(qa)                                  // a served: protected at the next Put
+	c.Put(qb, makeResp(qb, 500), false, false) // c leaves the window: 2 beats d's 1
+	if cached(c, qd) {
+		t.Error("d should have been evicted (asked for less often than c)")
 	}
-	c.Put(qb, makeResp(qb, 500), false, false)
-	c.Put(qc, makeResp(qc, 600), false, false) // at capacity: evicts d (400)
-	if e, _ := c.Get(qd); e != nil {
-		t.Error("d should have been evicted (earliest remaining expiry)")
+	for _, q := range []*dns.Msg{qa, qb, qc} {
+		if !cached(c, q) {
+			t.Errorf("%s should still be cached", q.Question[0].Header().Name)
+		}
 	}
-	if c.Len() != 3 || len(c.expiry) != 3 {
-		t.Errorf("Len=%d heap=%d, want 3 and 3", c.Len(), len(c.expiry))
+	if r := region(c, qa); r != regionProtected {
+		t.Errorf("a in region %d after a hit, want protected", r)
 	}
+	checkQueue(t, c)
 
 	c.Flush()
-	if c.Len() != 0 || len(c.expiry) != 0 {
-		t.Errorf("after Flush: Len=%d heap=%d, want 0 and 0", c.Len(), len(c.expiry))
+	checkQueue(t, c)
+	if c.Len() != 0 || len(c.expiry) != 0 || c.lfu.window.head != nil || c.lfu.probation.head != nil || c.lfu.protected.head != nil {
+		t.Errorf("after Flush: Len=%d heap=%d, want all empty", c.Len(), len(c.expiry))
 	}
 }
 

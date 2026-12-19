@@ -132,13 +132,28 @@ func parseTarget(entry, ipFamily string) (Target, error) {
 // hostname check would reject, such as _dmarc.example.com, still work.
 func queryName(name string) (string, error) {
 	if strings.IndexFunc(name, func(r rune) bool { return r >= utf8.RuneSelf }) < 0 {
+		if hasEmptyLabel(name) {
+			return "", fmt.Errorf("empty label in domain %q", name)
+		}
 		return name, nil
 	}
+	// IDNA mapping drops ignorable code points (variation selectors, soft
+	// hyphens), so a label made only of them converts to an empty one.
 	ascii, ok := dnsmsg.LookupASCII(name)
-	if !ok {
+	if !ok || hasEmptyLabel(ascii) {
 		return "", fmt.Errorf("invalid internationalized domain %q", name)
 	}
 	return ascii, nil
+}
+
+// hasEmptyLabel reports whether name, less one trailing dot, is empty or
+// has an empty label. The root, ".", has none.
+func hasEmptyLabel(name string) bool {
+	if name == "." {
+		return false
+	}
+	name = strings.TrimSuffix(name, ".")
+	return name == "" || slices.Contains(strings.Split(name, "."), "")
 }
 
 // parseQueryType parses a record type name (case-insensitive) or the

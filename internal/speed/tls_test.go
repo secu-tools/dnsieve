@@ -36,7 +36,8 @@ func dohServer(t *testing.T, srvTLS *tls.Config) string {
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body bytes.Buffer
 		_, _ = body.ReadFrom(r.Body)
-		q := &dns.Msg{Data: body.Bytes()}
+		q := new(dns.Msg)
+		dnsmsg.SetWire(q, body.Bytes())
 		if err := q.Unpack(); err != nil {
 			http.Error(w, "bad query", http.StatusBadRequest)
 			return
@@ -47,7 +48,7 @@ func dohServer(t *testing.T, srvTLS *tls.Config) string {
 			return
 		}
 		w.Header().Set("Content-Type", "application/dns-message")
-		_, _ = w.Write(resp.Data)
+		_, _ = w.Write(dnsmsg.Wire(resp))
 	}))
 	srv.TLS = srvTLS
 	srv.StartTLS()

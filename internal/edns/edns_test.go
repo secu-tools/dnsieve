@@ -637,12 +637,10 @@ func TestDDR_Enabled_NoListeners(t *testing.T) {
 	cfg.Downstream.DoH.Enabled = false
 
 	q := dnsutil.SetQuestion(new(dns.Msg), "_dns.resolver.arpa.", dns.TypeSVCB)
-	resp := HandleDDR(q, cfg)
-	if resp == nil {
-		t.Fatal("DDR should return a response when enabled")
-	}
-	if resp.Rcode != dns.RcodeNameError {
-		t.Errorf("DDR with no encrypted listeners should return NXDOMAIN, got %s", dns.RcodeToString[resp.Rcode])
+	// Nothing to advertise: the local resolver.arpa zone answers NODATA
+	// (RFC 9462 section 4), see package localzone.
+	if resp := HandleDDR(q, cfg); resp != nil {
+		t.Errorf("DDR with no encrypted listeners should leave the query to the local zone, got %v", resp)
 	}
 }
 
@@ -1414,7 +1412,7 @@ func TestUDPResponseLimit_NonEDNS_UsesDefault512(t *testing.T) {
 	if err := resp.Pack(); err != nil {
 		t.Fatalf("pack: %v", err)
 	}
-	size := len(resp.Data)
+	size := len(dnsmsg.Wire(resp))
 
 	// clientUDPSize == 0 -> non-EDNS -> 512-byte limit.
 	if size <= UDPResponseLimit(0) {
@@ -1520,7 +1518,7 @@ func TestPadding_UpstreamPadding_BlockSize128(t *testing.T) {
 	if err := out.Pack(); err != nil {
 		t.Fatalf("pack upstream query: %v", err)
 	}
-	size := len(out.Data)
+	size := len(dnsmsg.Wire(out))
 	if size%128 != 0 {
 		t.Errorf("padded upstream query size = %d, not a multiple of 128", size)
 	}
@@ -1637,7 +1635,7 @@ func TestPadding_ClientResponseBlockSize468(t *testing.T) {
 	if err := resp.Pack(); err != nil {
 		t.Fatalf("pack response: %v", err)
 	}
-	size := len(resp.Data)
+	size := len(dnsmsg.Wire(resp))
 	if size%468 != 0 {
 		t.Errorf("padded response size = %d, not a multiple of 468", size)
 	}
@@ -1701,7 +1699,7 @@ func TestPadding_UpstreamPadding_MultipleBlockSizes(t *testing.T) {
 		if err := out.Pack(); err != nil {
 			t.Fatalf("pack %s %s: %v", tc.name, dns.TypeToString[tc.qtype], err)
 		}
-		size := len(out.Data)
+		size := len(dnsmsg.Wire(out))
 		if size%128 != 0 {
 			t.Errorf("query %s %s: padded size = %d, not a multiple of 128",
 				tc.name, dns.TypeToString[tc.qtype], size)
@@ -1729,7 +1727,7 @@ func TestPadding_ClientResponse_MultipleBlockSizes(t *testing.T) {
 		if err := resp.Pack(); err != nil {
 			t.Fatalf("pack response with %d answers: %v", answerCount, err)
 		}
-		size := len(resp.Data)
+		size := len(dnsmsg.Wire(resp))
 		if size%468 != 0 {
 			t.Errorf("response with %d answers: padded size = %d, not a multiple of 468",
 				answerCount, size)
@@ -1770,7 +1768,7 @@ func TestPadding_UpstreamPadding_IsNonDeterministic(t *testing.T) {
 		if err := out.Pack(); err != nil {
 			t.Fatalf("pack (iteration %d): %v", i, err)
 		}
-		sizes[len(out.Data)] = true
+		sizes[len(dnsmsg.Wire(out))] = true
 	}
 	if len(sizes) < 2 {
 		t.Errorf("RFC 8467 s3: upstream padding should be non-deterministic, got only %d distinct size(s) in 100 iterations", len(sizes))
@@ -1791,7 +1789,7 @@ func TestPadding_ClientResponse_IsNonDeterministic(t *testing.T) {
 		if err := resp.Pack(); err != nil {
 			t.Fatalf("pack (iteration %d): %v", i, err)
 		}
-		sizes[len(resp.Data)] = true
+		sizes[len(dnsmsg.Wire(resp))] = true
 		// Reset for next iteration
 	}
 	if len(sizes) < 2 {
@@ -1917,7 +1915,8 @@ func ecsQueryFromHex(t *testing.T, ecs string) (*dns.Msg, error) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := &dns.Msg{Data: raw}
+	m := new(dns.Msg)
+	dnsmsg.SetWire(m, raw)
 	return m, m.Unpack()
 }
 
@@ -1969,7 +1968,8 @@ func TestOPTRecordCount(t *testing.T) {
 	}
 	raw, _ := hex.DecodeString("123401000001000100000001076578616d706c6503636f6d0000010001" +
 		"00002904d0000080000000" + "00002904d0000080000000")
-	m := &dns.Msg{Data: raw}
+	m := new(dns.Msg)
+	dnsmsg.SetWire(m, raw)
 	if err := m.Unpack(); err != nil {
 		t.Fatal(err)
 	}

@@ -2,9 +2,9 @@
 
 ### DNSieve fails to start: "config file not found"
 
-DNSieve looks for `config.toml` at `/etc/dnsieve/config.toml` (Linux/macOS) or
-`<exe_dir>\config\config.toml` (Windows). If it is missing, DNSieve prompts to
-generate a default file. Accept the prompt, review the generated file, and restart:
+DNSieve looks for `config.toml` at the [default location](files.md#config-files)
+or the `--cfgfile` path. If it is missing, DNSieve offers to generate a
+default file. Accept, review the file, and restart:
 
 ```bash
 ./dnsieve
@@ -12,7 +12,22 @@ generate a default file. Accept the prompt, review the generated file, and resta
 # Would you like to generate a default config file? [Y/n] Y
 ```
 
-Use `--cfgfile /path/to/config.toml` to specify a custom path.
+---
+
+### Some clients get no answer
+
+DNSieve answers only addresses in `access_control.allow`, which by default
+are loopback and private networks. Others get no reply (UDP) or a closed
+connection, and the log shows:
+
+```
+WARN  | ... Refused 3 client(s) outside access_control.allow in the last 10s (last: 100.64.1.7)
+```
+
+Add the client's network, for example `"100.64.0.0/10"` for Tailscale, to
+[`access_control.allow`](configuration.md#access-control-access_control).
+Behind a reverse proxy, also see
+[DoH Behind a Reverse Proxy](configuration.md#doh-behind-a-reverse-proxy).
 
 ---
 
@@ -81,13 +96,8 @@ sudo setcap cap_net_bind_service=+ep /usr/local/bin/dnsieve
 `AmbientCapabilities=CAP_NET_BIND_SERVICE`; ensure the binary has the capability
 set as above.
 
-**Docker:** Uncomment `cap_add: NET_BIND_SERVICE` in
-`docker/docker-compose.yml` and update the port mappings:
-```yaml
-ports:
-  - "53:5353/udp"
-  - "53:5353/tcp"
-```
+**Docker:** Map host port 53 to the container's 5353; no capability is
+needed ([Default Ports](docker.md#default-ports)).
 
 **Windows:** Run as Administrator or install as a service (services run with
 elevated privileges automatically).
@@ -103,12 +113,13 @@ elevated privileges automatically).
    ```
    If the upstream itself does not block the domain, DNSieve cannot block it either.
 
-2. **Check `min_wait_ms`.** If `min_wait_ms` is set lower than the time it takes
-   your blocking upstream to respond, the non-blocking upstream's answer may be
-   accepted first. Increase `min_wait_ms` to at least 200-300 ms:
+2. **Check `timeout_ms`.** A blocking upstream that answers after
+   `timeout_ms` is skipped, and the other upstreams' allowed answer is served.
+   The log shows `Upstream[N] ... timed out resolving ...` when this happens.
+   Raise the timeout above that upstream's response time:
    ```toml
    [upstream_settings]
-   min_wait_ms = 300
+   timeout_ms = 2000
    ```
 
 3. **Check the cache.** If you recently queried the domain before DNSieve was
@@ -196,13 +207,8 @@ intelligence.
    docker inspect dnsieve | grep -A 10 Health
    ```
 
-2. **Confirm port mapping.** The default compose maps `5353:5353`. If your clients
-   use port 53, update the mapping:
-   ```yaml
-   ports:
-     - "53:5353/udp"
-     - "53:5353/tcp"
-   ```
+2. **Confirm port mapping.** The default compose maps `5353:5353`. For
+   clients on port 53, see [Default Ports](docker.md#default-ports).
 
 3. **Check the config volume.** The container auto-generates a default
    `config.toml` on first run, but only if it can write to the mounted
@@ -286,7 +292,7 @@ shows its new fingerprint; check it is expected before adding it.
 **TLS handshake failure** -- The peer and the [TLS profile](configuration.md#tls-profiles)
 share no version or key exchange. The upstream default, `modern`, refuses TLS
 1.2: use `legacy` for that upstream. `pqc` fails with servers that have no
-post-quantum key exchange, such as Quad9. `dnsieve --speed` shows what each
+post-quantum key exchange. `dnsieve --speed` shows what each
 upstream negotiates, and debug logging shows every handshake.
 
 **Generating a self-signed certificate for testing:**
@@ -385,6 +391,22 @@ the config file path is accessible to that account.
 
 ---
 
+### "Upstream lookup limit reached" warning
+
+Many different uncached names arrived at once, so DNSieve turned away new
+lookups with SERVFAIL (or a stale answer) until some finished. Cached answers
+kept working. See [lookup limit](configuration.md#lookup-limit-max_concurrent_lookups).
+
+1. **Find the source.** A sudden flood of random names usually comes from one
+   device: malware, a scanner, or a misbehaving app. [JSON logging](logging.md)
+   records the client IP of every query.
+2. **Check the upstreams.** Slow or failing upstreams keep lookups open longer,
+   so they pile up. See [DNS resolution is slow](#dns-resolution-is-slow--high-latency).
+3. **Raise the limit** only if the traffic is legitimate. The
+   [statistics report](logging.md#statistics-report) shows the peak in flight.
+
+---
+
 ### Log file not created or wrong location
 
 DNSieve writes logs to `/var/log/dnsieve/` (Linux/macOS) or `<exe_dir>\log\`
@@ -430,7 +452,8 @@ For full details on TTL handling, eviction, and background refresh see
 ### Config validation errors on startup
 
 DNSieve validates the config before starting, and before `--speed`, and prints
-each error to stderr with `ERROR |` prefix. Common errors and fixes:
+each error to stderr with `ERROR |` prefix
+([Validation](configuration.md#validation)). Common errors and fixes:
 
 | Error message | Fix |
 |---|---|
@@ -440,7 +463,6 @@ each error to stderr with `ERROR |` prefix. Common errors and fixes:
 | `listen_addresses must contain at least one address` | Add an address to the empty `listen_addresses` array |
 | `tls cert_file and key_file are required` | Set both `cert_file` and `key_file` under `[downstream.tls]` |
 | `cache renew_percent=... is invalid` | Set a value between 0 and 99 |
-| `upstream min_wait_ms >= timeout_ms` | Ensure `min_wait_ms` is less than `timeout_ms` |
 
 Run `./dnsieve --version` to confirm the binary is correctly built and the version
 string matches what you expect.

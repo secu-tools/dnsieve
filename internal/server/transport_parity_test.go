@@ -68,6 +68,10 @@ var parityCases = []parityCase{
 	// (formErrReply) - on every transport alike.
 	{"ECS SOURCE /33", parityQuery(0x01, 1, 0, 1, parityQuestion+parityOPT(0, "0008000900012100cb00710001")), dns.RcodeFormatError, false},
 	{"two OPT records in the additional section", parityQuery(0x01, 1, 0, 2, parityQuestion+parityOPT(0, "")+parityOPT(0, "")), dns.RcodeFormatError, false},
+	// More records than any query carries are refused from the header
+	// (screenQuery), before the rest is read, so again no OPT record.
+	{"query claiming 65535 answer records", parityQuery(0x01, 1, 0xffff, 1, parityQuestion+parityOPT(0, "")), dns.RcodeFormatError, false},
+	{"NOTIFY claiming 65535 answer records", parityQuery(0x21, 1, 0xffff, 1, parityQuestion+parityOPT(0, "")), dns.RcodeNotImplemented, false},
 }
 
 // parityListeners starts every listener on one handler and returns an
@@ -230,8 +234,8 @@ func TestTransportParity_TransportSpecificOptions(t *testing.T) {
 			t.Errorf("%s: padded = %v, want %v", tr, padded, want[tr].padded)
 		}
 		if padded {
-			if err := r.Pack(); err == nil && len(r.Data)%468 != 0 {
-				t.Errorf("%s: padded reply of %d octets, want a multiple of 468 (RFC 8467 s4.1)", tr, len(r.Data))
+			if err := r.Pack(); err == nil && len(dnsmsg.Wire(r))%468 != 0 {
+				t.Errorf("%s: padded reply of %d octets, want a multiple of 468 (RFC 8467 s4.1)", tr, len(dnsmsg.Wire(r)))
 			}
 		}
 	}

@@ -20,6 +20,7 @@ import (
 	"codeberg.org/miekg/dns"
 	"codeberg.org/miekg/dns/dnsutil"
 
+	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 	"github.com/secu-tools/dnsieve/internal/logging"
 )
 
@@ -45,9 +46,16 @@ func twoOPTQuery() []byte { return rawQuery(0x01, 2) }
 // truncatedRecordQuery declares one additional record but holds only half of it.
 func truncatedRecordQuery() []byte { return rawQuery(0x01, 1)[:len(rawQuery(0x01, 0))+5] }
 
+// wireMsg returns a message holding the bare wire bytes b, ready to Unpack.
+func wireMsg(b []byte) *dns.Msg {
+	m := new(dns.Msg)
+	dnsmsg.SetWire(m, b)
+	return m
+}
+
 func parseReply(t *testing.T, data []byte) *dns.Msg {
 	t.Helper()
-	m := &dns.Msg{Data: data}
+	m := wireMsg(data)
 	if err := m.Unpack(); err != nil {
 		t.Fatalf("reply does not parse: %v", err)
 	}
@@ -87,7 +95,7 @@ func TestFormErrReply(t *testing.T) {
 		if err := resp.Pack(); err != nil {
 			t.Fatal(err)
 		}
-		checkFormErr(t, resp.Data)
+		checkFormErr(t, dnsmsg.Wire(resp))
 	})
 	t.Run("truncated additional record", func(t *testing.T) {
 		resp := formErrReply(truncatedRecordQuery())
@@ -97,7 +105,7 @@ func TestFormErrReply(t *testing.T) {
 		if err := resp.Pack(); err != nil {
 			t.Fatal(err)
 		}
-		checkFormErr(t, resp.Data)
+		checkFormErr(t, dnsmsg.Wire(resp))
 	})
 	t.Run("unknown opcode stays NOTIMP", func(t *testing.T) {
 		resp := formErrReply(rawQuery(0x03<<3|0x01, 2)) // opcode 3 is unassigned
@@ -116,7 +124,7 @@ func TestFormErrReply(t *testing.T) {
 		}
 	})
 	t.Run("a query that parses is not affected", func(t *testing.T) {
-		q := &dns.Msg{Data: rawQuery(0x01, 1)}
+		q := wireMsg(rawQuery(0x01, 1))
 		if err := q.Unpack(); err != nil {
 			t.Fatalf("one OPT record should parse: %v", err)
 		}
@@ -279,12 +287,12 @@ func mustHex(t *testing.T, s string) []byte {
 
 func TestRecordTables_LibraryAgrees(t *testing.T) {
 	for _, c := range unreadableQueries {
-		if err := (&dns.Msg{Data: mustHex(t, c[1])}).Unpack(); err == nil {
+		if err := wireMsg(mustHex(t, c[1])).Unpack(); err == nil {
 			t.Errorf("%s: parses, want an unpack error (the worker answers it FORMERR)", c[0])
 		}
 	}
 	for _, c := range readableQueries {
-		if err := (&dns.Msg{Data: mustHex(t, c[1])}).Unpack(); err != nil {
+		if err := wireMsg(mustHex(t, c[1])).Unpack(); err != nil {
 			t.Errorf("%s: %v, want it to parse (the worker forwards it)", c[0], err)
 		}
 	}

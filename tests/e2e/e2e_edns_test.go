@@ -12,6 +12,7 @@ import (
 	"codeberg.org/miekg/dns"
 
 	"github.com/secu-tools/dnsieve/internal/config"
+	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 	"github.com/secu-tools/dnsieve/internal/testutil"
 )
 
@@ -277,7 +278,7 @@ func TestE2E_EDNS_Padding_ResponsePadded_DoT(t *testing.T) {
 	if err := resp.Pack(); err != nil {
 		t.Fatalf("pack response: %v", err)
 	}
-	if size := len(resp.Data); size%468 != 0 {
+	if size := len(dnsmsg.Wire(resp)); size%468 != 0 {
 		t.Errorf("RFC 8467: padded response size = %d, not a multiple of 468 bytes", size)
 	}
 }

@@ -58,6 +58,8 @@ func TestProviders_TLSPolicy_PQCWorks(t *testing.T) {
 		{"dot", "security.cloudflare-dns.com:853"},
 		{"doh", "https://dns.google/dns-query"},
 		{"doh", "https://dns.adguard-dns.com/dns-query"},
+		{"doh", "https://dns.quad9.net/dns-query"},
+		{"dot", "dns.quad9.net:853"},
 	} {
 		t.Run(tc.addr, func(t *testing.T) {
 			c := livePolicyClient(t, tc.proto, tc.addr, "pqc")
@@ -66,31 +68,6 @@ func TestProviders_TLSPolicy_PQCWorks(t *testing.T) {
 			}
 			if !strings.Contains(c.NegotiatedTLS(), "MLKEM") {
 				t.Errorf("negotiated %q, want a post-quantum hybrid", c.NegotiatedTLS())
-			}
-		})
-	}
-}
-
-// Quad9 did not support post-quantum key exchange when this was written:
-// pqc fails cleanly at the handshake and modern falls back to classical.
-// If pqc starts working, Quad9 has added it; update this test and the docs.
-func TestProviders_TLSPolicy_Quad9Classical(t *testing.T) {
-	for _, tc := range []struct{ proto, addr string }{
-		{"doh", "https://dns.quad9.net/dns-query"},
-		{"dot", "dns.quad9.net:853"},
-	} {
-		t.Run(tc.proto, func(t *testing.T) {
-			if err := liveQuery(livePolicyClient(t, tc.proto, tc.addr, "pqc")); err == nil {
-				t.Fatal("pqc query to Quad9 succeeded; Quad9 now supports post-quantum key exchange")
-			} else if !strings.Contains(err.Error(), "handshake") {
-				t.Errorf("pqc error %q, want a TLS handshake failure", err)
-			}
-			c := livePolicyClient(t, tc.proto, tc.addr, "modern")
-			if err := liveQuery(c); err != nil {
-				t.Fatalf("modern query: %v", err)
-			}
-			if got := c.NegotiatedTLS(); !strings.HasPrefix(got, "v1.3, ") || strings.Contains(got, "MLKEM") {
-				t.Errorf("modern negotiated %q, want classical TLS 1.3", got)
 			}
 		})
 	}

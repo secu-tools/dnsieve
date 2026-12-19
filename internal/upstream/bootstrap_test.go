@@ -104,8 +104,7 @@ func startMockBootstrapServer(t *testing.T, replyIP string, srvFail bool) string
 			}
 
 			q := new(dns.Msg)
-			q.Data = make([]byte, n)
-			copy(q.Data, buf[:n])
+			dnsmsg.SetWire(q, buf[:n])
 			if err := q.Unpack(); err != nil {
 				continue
 			}
@@ -131,7 +130,7 @@ func startMockBootstrapServer(t *testing.T, replyIP string, srvFail bool) string
 			if err := resp.Pack(); err != nil {
 				continue
 			}
-			conn.WriteTo(resp.Data, addr)
+			conn.WriteTo(dnsmsg.Wire(resp), addr)
 		}
 	}()
 
@@ -521,7 +520,7 @@ func startCustomBootstrapServer(t *testing.T, handler func(*dns.Msg) *dns.Msg) (
 				return
 			}
 			msg := new(dns.Msg)
-			msg.Data = buf[:n]
+			dnsmsg.SetWire(msg, buf[:n])
 			if err := msg.Unpack(); err != nil {
 				continue
 			}
@@ -529,7 +528,7 @@ func startCustomBootstrapServer(t *testing.T, handler func(*dns.Msg) *dns.Msg) (
 			if err := resp.Pack(); err != nil {
 				continue
 			}
-			pc.WriteTo(resp.Data, raddr)
+			pc.WriteTo(dnsmsg.Wire(resp), raddr)
 		}
 	}()
 
@@ -559,8 +558,7 @@ func startMockBootstrapServerAAAA(t *testing.T, replyIPv6 string) string {
 				return
 			}
 			q := new(dns.Msg)
-			q.Data = make([]byte, n)
-			copy(q.Data, buf[:n])
+			dnsmsg.SetWire(q, buf[:n])
 			if err := q.Unpack(); err != nil {
 				continue
 			}
@@ -586,7 +584,7 @@ func startMockBootstrapServerAAAA(t *testing.T, replyIPv6 string) string {
 			if err := resp.Pack(); err != nil {
 				continue
 			}
-			conn.WriteTo(resp.Data, addr)
+			conn.WriteTo(dnsmsg.Wire(resp), addr)
 		}
 	}()
 
@@ -628,8 +626,7 @@ func startMockBootstrapServerAOnly(t *testing.T, replyIP string) string {
 				return
 			}
 			q := new(dns.Msg)
-			q.Data = make([]byte, n)
-			copy(q.Data, buf[:n])
+			dnsmsg.SetWire(q, buf[:n])
 			if err := q.Unpack(); err != nil {
 				continue
 			}
@@ -652,7 +649,7 @@ func startMockBootstrapServerAOnly(t *testing.T, replyIP string) string {
 			if err := resp.Pack(); err != nil {
 				continue
 			}
-			conn.WriteTo(resp.Data, addr)
+			conn.WriteTo(dnsmsg.Wire(resp), addr)
 		}
 	}()
 
@@ -737,7 +734,7 @@ func startMockBootstrapForRecord(t *testing.T, rcode uint16, ip string) (addr st
 				return
 			}
 			req := new(dns.Msg)
-			req.Data = buf[:n]
+			dnsmsg.SetWire(req, buf[:n])
 			if unpackErr := req.Unpack(); unpackErr != nil {
 				continue
 			}
@@ -759,7 +756,7 @@ func startMockBootstrapForRecord(t *testing.T, rcode uint16, ip string) (addr st
 			if packErr := resp.Pack(); packErr != nil {
 				continue
 			}
-			_, _ = pc.WriteTo(resp.Data, remote)
+			_, _ = pc.WriteTo(dnsmsg.Wire(resp), remote)
 		}
 	}()
 	cleanup = func() {

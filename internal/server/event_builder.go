@@ -162,6 +162,8 @@ func buildUpstreamInfos(results []*upstream.Result, slowThreshold time.Duration)
 			Index:      res.Index,
 			Protocol:   res.Protocol,
 			DurationMS: res.DurationMS,
+			Name:       res.Name,
+			Servers:    buildServerAttempts(res),
 		}
 		addr, port := splitClientAddress(res.Client, res.Protocol)
 		info.Address = addr
@@ -197,6 +199,31 @@ func buildUpstreamInfos(results []*upstream.Result, slowThreshold time.Duration)
 	return infos
 }
 
+// buildServerAttempts lists the server queries of an upstream with several
+// servers (Result.Attempts and Result.Pending); nil for one server.
+func buildServerAttempts(res *upstream.Result) []logging.ServerAttemptInfo {
+	if len(res.Attempts) == 0 && len(res.Pending) == 0 {
+		return nil
+	}
+	out := make([]logging.ServerAttemptInfo, 0, len(res.Attempts)+len(res.Pending))
+	for _, a := range res.Attempts {
+		addr, port := splitClientAddress(a.Client, a.Protocol)
+		si := logging.ServerAttemptInfo{Address: addr, Port: port, Protocol: a.Protocol, DurationMS: a.DurationMS}
+		if a.Err != nil {
+			si.Error = a.Err.Error()
+		} else if a.Msg != nil {
+			si.RCode = rcodeString(uint16(a.Inspect.Rcode))
+			si.Blocked = a.Inspect.Blocked
+		}
+		out = append(out, si)
+	}
+	for _, p := range res.Pending {
+		addr, port := splitClientAddress(p.Address, p.Protocol)
+		out = append(out, logging.ServerAttemptInfo{Address: addr, Port: port, Protocol: p.Protocol, Pending: true})
+	}
+	return out
+}
+
 // buildDecisionInfo builds a DecisionInfo from a FanOutResult.
 // rcode is the DNS response code string returned to the client.
 // cached indicates whether the result was stored in the cache.
@@ -215,9 +242,15 @@ func buildDecisionInfo(result *upstream.FanOutResult, rcode string, cached bool)
 
 // buildBlacklistDecisionInfo builds a DecisionInfo for a local blacklist block.
 func buildBlacklistDecisionInfo(rcode string) *logging.DecisionInfo {
+	return buildBlockDecisionInfo("blacklist", rcode)
+}
+
+// buildBlockDecisionInfo builds a DecisionInfo for a block DNSieve made
+// itself, from source (see logging.DecisionInfo.BlockSource).
+func buildBlockDecisionInfo(source, rcode string) *logging.DecisionInfo {
 	return &logging.DecisionInfo{
 		Blocked:     true,
-		BlockSource: "blacklist",
+		BlockSource: source,
 		Cacheable:   false,
 		RCode:       rcode,
 	}

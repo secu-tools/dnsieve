@@ -18,6 +18,7 @@ import (
 	"codeberg.org/miekg/dns/dnsutil"
 
 	"github.com/secu-tools/dnsieve/internal/config"
+	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 	"github.com/secu-tools/dnsieve/internal/logging"
 	"github.com/secu-tools/dnsieve/internal/testutil"
 	"github.com/secu-tools/dnsieve/internal/tlspolicy"
@@ -53,7 +54,8 @@ func startPolicyDoHServer(t *testing.T, tweak func(*tls.Config)) string {
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body bytes.Buffer
 		_, _ = body.ReadFrom(r.Body)
-		q := &dns.Msg{Data: body.Bytes()}
+		q := new(dns.Msg)
+		dnsmsg.SetWire(q, body.Bytes())
 		if err := q.Unpack(); err != nil {
 			http.Error(w, "bad query", http.StatusBadRequest)
 			return
@@ -64,7 +66,7 @@ func startPolicyDoHServer(t *testing.T, tweak func(*tls.Config)) string {
 			return
 		}
 		w.Header().Set("Content-Type", "application/dns-message")
-		_, _ = w.Write(resp.Data)
+		_, _ = w.Write(dnsmsg.Wire(resp))
 	}))
 	srv.EnableHTTP2 = true
 	srv.TLS = &tls.Config{Certificates: []tls.Certificate{testutil.SelfSignedCert(t).TLS}}
@@ -177,18 +179,18 @@ func TestUpstreamTLSPolicy_NewResolverUsesConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	if got := r.clients[0].(*DoTClient).tlsConfig.CurvePreferences; len(got) != 3 {
+	if got := r.ups[0].servers[0].client.(*DoTClient).tlsConfig.CurvePreferences; len(got) != 3 {
 		t.Errorf("upstream[0] groups %v, want the 3 post-quantum hybrids", got)
 	}
-	b := r.clients[1].(*DoTClient)
+	b := r.ups[1].servers[0].client.(*DoTClient)
 	if b.tlsConfig.MinVersion != tls.VersionTLS12 || !b.tlsConfig.InsecureSkipVerify || len(b.tls.pins) != 1 || b.tls.pins[0] != [32]byte{1} {
 		t.Errorf("upstream[1]: min version %x, skip verify %v, pins %x; want legacy, unverified, pinned",
 			b.tlsConfig.MinVersion, b.tlsConfig.InsecureSkipVerify, b.tls.pins)
 	}
-	if r.clients[0].(*DoTClient).tlsConfig.InsecureSkipVerify || clientTLSConfig(r.clients[2].(*DoHClient)).InsecureSkipVerify {
+	if r.ups[0].servers[0].client.(*DoTClient).tlsConfig.InsecureSkipVerify || clientTLSConfig(r.ups[2].servers[0].client.(*DoHClient)).InsecureSkipVerify {
 		t.Error("verification off for an upstream that did not turn it off")
 	}
-	if got := clientTLSConfig(r.clients[2].(*DoHClient)).MinVersion; got != tls.VersionTLS12 {
+	if got := clientTLSConfig(r.ups[2].servers[0].client.(*DoHClient)).MinVersion; got != tls.VersionTLS12 {
 		t.Errorf("upstream[2] min version %x, want TLS 1.2 (legacy)", got)
 	}
 

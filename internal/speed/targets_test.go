@@ -59,6 +59,8 @@ func TestParseTargets_Valid(t *testing.T) {
 			[]Target{{"1.0.0.127.in-addr.arpa", []uint16{dns.TypePTR}}}},
 		{"trailing dot kept", []string{"example.com./NS"}, "auto",
 			[]Target{{"example.com.", []uint16{dns.TypeNS}}}},
+		{"root", []string{"./NS"}, "auto",
+			[]Target{{".", []uint16{dns.TypeNS}}}},
 		{"mixed entries", []string{"example.com/TXT+NS", "isitblocked.org"}, "auto",
 			[]Target{
 				{"example.com", []uint16{dns.TypeTXT, dns.TypeNS}},
@@ -105,6 +107,13 @@ func TestParseTargets_Invalid(t *testing.T) {
 		{"NS", "looks like a record type"},
 		{"txt", "looks like a record type"},
 		{"bad\u00ad\u200d.example", "invalid internationalized domain"},
+		// Ignorable code points map to nothing, leaving an empty name or label.
+		{"\U000E01B5", "invalid internationalized domain"},
+		{"\U000E01B5/TXT", "invalid internationalized domain"},
+		{"\U000E01B5.example", "invalid internationalized domain"},
+		{"a.\u00ad.example", "invalid internationalized domain"},
+		{"a..example", "empty label"},
+		{".example", "empty label"},
 		{"example.com/TXT+", "empty record type"},
 		{"example.com/+TXT", "empty record type"},
 		{"example.com/TXT++NS", "empty record type"},

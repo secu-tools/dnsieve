@@ -80,7 +80,7 @@ func FuzzHandleQuery(f *testing.F) {
 		clients := []upstream.Client{
 			&mockUpstreamClient{name: "fuzz-mock", response: mockResp},
 		}
-		resolver := upstream.NewResolverFromClients(clients, 2*time.Second, 50*time.Millisecond, logger)
+		resolver := upstream.NewResolverFromClients(clients, 2*time.Second, logger)
 
 		handler := NewHandler(resolver, nil, nil, c, logger, cfg)
 
@@ -129,7 +129,7 @@ func FuzzHandleQueryDomainNames(f *testing.F) {
 		clients := []upstream.Client{
 			&mockUpstreamClient{name: "fuzz-mock", response: mockResp},
 		}
-		resolver := upstream.NewResolverFromClients(clients, 2*time.Second, 50*time.Millisecond, logger)
+		resolver := upstream.NewResolverFromClients(clients, 2*time.Second, logger)
 		handler := NewHandler(resolver, nil, nil, c, logger, cfg)
 
 		resp := handler.HandleQuery(t.Context(), query)
@@ -187,7 +187,7 @@ func FuzzHandleQueryWithCacheRefresh(f *testing.F) {
 		clients := []upstream.Client{
 			&mockUpstreamClient{name: "fuzz-refresh-mock", response: mockResp},
 		}
-		resolver := upstream.NewResolverFromClients(clients, 2*time.Second, 50*time.Millisecond, logger)
+		resolver := upstream.NewResolverFromClients(clients, 2*time.Second, logger)
 		handler := NewHandler(resolver, nil, nil, c, logger, cfg)
 
 		// First query populates cache
@@ -263,7 +263,7 @@ func FuzzHandleQueryIPv6(f *testing.F) {
 		clients := []upstream.Client{
 			&mockUpstreamClient{name: "fuzz-ipv6-mock", response: mockResp},
 		}
-		resolver := upstream.NewResolverFromClients(clients, 2*time.Second, 50*time.Millisecond, logger)
+		resolver := upstream.NewResolverFromClients(clients, 2*time.Second, logger)
 		handler := NewHandler(resolver, nil, nil, c, logger, cfg)
 
 		resp := handler.HandleQuery(t.Context(), msg)

@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -45,15 +46,28 @@ func Query(name string, qtype uint16) *dns.Msg {
 	return q
 }
 
+// EDECodes returns the info codes of the Extended DNS Errors (RFC 8914) msg
+// carries, in order.
+func EDECodes(msg *dns.Msg) []uint16 {
+	var out []uint16
+	for _, rr := range msg.Pseudo {
+		if e, ok := rr.(*dns.EDE); ok {
+			out = append(out, e.InfoCode)
+		}
+	}
+	return out
+}
+
+// HasEDE reports whether msg carries an Extended DNS Error with info code
+// code.
+func HasEDE(msg *dns.Msg, code uint16) bool {
+	return slices.Contains(EDECodes(msg), code)
+}
+
 // HasEDEBlocked reports whether msg carries an Extended DNS Error with info
 // code 15 (Blocked, RFC 8914).
 func HasEDEBlocked(msg *dns.Msg) bool {
-	for _, rr := range msg.Pseudo {
-		if ede, ok := rr.(*dns.EDE); ok && ede.InfoCode == dns.ExtendedErrorBlocked {
-			return true
-		}
-	}
-	return false
+	return HasEDE(msg, dns.ExtendedErrorBlocked)
 }
 
 var (

@@ -219,7 +219,7 @@ func TestHandleQuery_BlockEDEUsesUpstreamName(t *testing.T) {
 	for _, tt := range tests {
 		resolver := upstream.NewResolverFromClientsWithOptions([]upstream.Client{
 			&mockUpstreamClient{name: tt.client, response: refusedResp(q)},
-		}, []upstream.UpstreamOptions{{Name: tt.name}}, nil, 2*time.Second, 50*time.Millisecond, logger)
+		}, []upstream.UpstreamOptions{{Name: tt.name}}, nil, 2*time.Second, logger)
 		h := NewHandler(resolver, nil, nil, cache.New(100, 3600, 5, 0), logger, cfg)
 		if got := blockEDEText(h.HandleQuery(context.Background(), q)); got != tt.want {
 			t.Errorf("client %q name %q: EDE text=%q, want %q", tt.client, tt.name, got, tt.want)

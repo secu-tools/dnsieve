@@ -127,17 +127,19 @@ func (c *Config) validateClientTLS() (warnings []string, errors []string) {
 	global, w, e := checkPolicy("upstream_settings.tls", gs.Settings)
 	add(w, e)
 	errors = append(errors, checkPins("upstream_settings.tls", gs)...)
-	for i, u := range c.Upstream {
-		label := fmt.Sprintf("upstream[%d] %s", i, u.Address)
-		if u.Protocol == "udp" {
-			if u.TLS != nil {
-				errors = append(errors, label+": tls cannot be set on a udp upstream")
+	for i := range c.Upstream {
+		for j, u := range c.Upstream[i].Endpoints() {
+			label := endpointLabel(i, j, &c.Upstream[i])
+			if u.Protocol == "udp" {
+				if u.TLS != nil {
+					errors = append(errors, label+": tls cannot be set on a udp upstream")
+				}
+				continue
 			}
-			continue
+			eff := c.UpstreamTLS(u)
+			insecure(client(label+": tls", u.TLS, eff, global), label)
+			add(checkConnection(u.Protocol, u.Address, eff, label))
 		}
-		eff := c.UpstreamTLS(u)
-		insecure(client(label+": tls", u.TLS, eff, global), label)
-		add(checkConnection(u.Protocol, u.Address, eff, label))
 	}
 
 	if c.Whitelist.ResolverProtocol == "udp" {

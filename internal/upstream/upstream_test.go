@@ -117,7 +117,7 @@ func newTestResolverWithClients(clients []Client) *Resolver {
 }
 
 func newTestResolverWithLogger(clients []Client, logger *logging.Logger) *Resolver {
-	r := NewResolverFromClients(clients, 2*time.Second, 50*time.Millisecond, logger)
+	r := NewResolverFromClients(clients, 2*time.Second, logger)
 	r.slowThreshold = 0
 	return r
 }
@@ -129,7 +129,6 @@ func TestNewResolver_ValidConfig(t *testing.T) {
 		},
 		UpstreamSettings: config.UpstreamSettings{
 			TimeoutMS: 2000,
-			MinWaitMS: 200,
 		},
 		Logging: config.LoggingConfig{LogLevelStdout: "info"},
 	}
@@ -139,8 +138,8 @@ func TestNewResolver_ValidConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if len(r.clients) != 1 {
-		t.Errorf("expected 1 client, got %d", len(r.clients))
+	if len(r.ups) != 1 || len(r.ups[0].servers) != 1 {
+		t.Errorf("expected 1 upstream with 1 server, got %d", len(r.ups))
 	}
 }
 
@@ -151,7 +150,6 @@ func TestNewResolver_UnsupportedProtocol(t *testing.T) {
 		},
 		UpstreamSettings: config.UpstreamSettings{
 			TimeoutMS: 2000,
-			MinWaitMS: 200,
 		},
 		Logging: config.LoggingConfig{LogLevelStdout: "info"},
 	}
@@ -344,7 +342,6 @@ func TestResolve_SlowBlockDetection(t *testing.T) {
 	}
 
 	r := newTestResolverWithClients(clients)
-	r.minWait = 200 * time.Millisecond // Give enough time for slow server
 	result := r.Resolve(context.Background(), query)
 
 	if !result.Blocked {
@@ -398,7 +395,6 @@ func TestResolve_SlowUpstreamWarning(t *testing.T) {
 	var buf bytes.Buffer
 	logger := logging.NewWriterLogger(&buf, logging.Config{StdoutMode: "info", Synchronous: true}, "test")
 	r := newTestResolverWithLogger(clients, logger)
-	r.minWait = 5 * time.Millisecond
 	r.slowThreshold = 50 * time.Millisecond
 
 	r.Resolve(context.Background(), query)
@@ -442,7 +438,7 @@ func TestResolve_UpstreamTimeoutWarning(t *testing.T) {
 
 	var buf bytes.Buffer
 	logger := logging.NewWriterLogger(&buf, logging.Config{StdoutMode: "info", Synchronous: true}, "test")
-	r := NewResolverFromClients(clients, 50*time.Millisecond, 10*time.Millisecond, logger)
+	r := NewResolverFromClients(clients, 50*time.Millisecond, logger)
 	r.slowThreshold = 0
 
 	r.Resolve(context.Background(), query)
@@ -464,7 +460,6 @@ func TestResolve_SlowUpstreamWarningInJSONMode(t *testing.T) {
 	var buf bytes.Buffer
 	logger := logging.NewWriterLogger(&buf, logging.Config{StdoutMode: "json", Synchronous: true}, "test")
 	r := newTestResolverWithLogger(clients, logger)
-	r.minWait = 5 * time.Millisecond
 	r.slowThreshold = 50 * time.Millisecond
 
 	r.Resolve(context.Background(), query)
@@ -1380,7 +1375,6 @@ func TestResolve_SlowUpstreamWarning_NoDoubleDot(t *testing.T) {
 	var buf bytes.Buffer
 	logger := logging.NewWriterLogger(&buf, logging.Config{StdoutMode: "info", Synchronous: true}, "test")
 	r := newTestResolverWithLogger(clients, logger)
-	r.minWait = 5 * time.Millisecond
 	r.slowThreshold = 50 * time.Millisecond
 
 	r.Resolve(context.Background(), query)
@@ -1412,7 +1406,6 @@ func TestResolve_SlowUpstreamWarning_IDN_UsesPunycode(t *testing.T) {
 	var buf bytes.Buffer
 	logger := logging.NewWriterLogger(&buf, logging.Config{StdoutMode: "info", Synchronous: true}, "test")
 	r := newTestResolverWithLogger(clients, logger)
-	r.minWait = 5 * time.Millisecond
 	r.slowThreshold = 50 * time.Millisecond
 
 	r.Resolve(context.Background(), q)
@@ -1699,7 +1692,7 @@ func TestResolveCancelsDetachedContextWithoutWaitAll(t *testing.T) {
 	slow := &slowCapturingClient{done: make(chan struct{})}
 	r := NewResolverFromClients(
 		[]Client{&blockedAnswerClient{}, slow},
-		10*time.Second, 10*time.Millisecond,
+		10*time.Second,
 		logging.NewStdoutOnly(logging.DefaultConfig(), "test"),
 	)
 

@@ -13,6 +13,8 @@ import (
 
 	"codeberg.org/miekg/dns"
 	"codeberg.org/miekg/dns/dnsutil"
+
+	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 )
 
 // -- RFC 7830 / RFC 8467: EDNS(0) Padding --
@@ -35,7 +37,7 @@ func TestRFC7830_Padding_QueryAccepted(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	wireResp, err := dohPost(ctx, "https://cloudflare-dns.com", query.Data)
+	wireResp, err := dohPost(ctx, "https://cloudflare-dns.com", dnsmsg.Wire(query))
 	if err != nil {
 		t.Skipf("DoH unreachable (network): %v", err)
 	}
@@ -62,7 +64,7 @@ func TestRFC7830_Padding_128ByteBlockQuery(t *testing.T) {
 	if err := query.Pack(); err != nil {
 		t.Fatalf("pack base query: %v", err)
 	}
-	size := len(query.Data)
+	size := len(dnsmsg.Wire(query))
 	query.Data = nil
 
 	const block = 128
@@ -75,14 +77,14 @@ func TestRFC7830_Padding_128ByteBlockQuery(t *testing.T) {
 	if err := query.Pack(); err != nil {
 		t.Fatalf("pack padded query: %v", err)
 	}
-	if len(query.Data)%block != 0 {
-		t.Fatalf("pre-send check: padded query size = %d, not a multiple of %d", len(query.Data), block)
+	if len(dnsmsg.Wire(query))%block != 0 {
+		t.Fatalf("pre-send check: padded query size = %d, not a multiple of %d", len(dnsmsg.Wire(query)), block)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	wireResp, err := dohPost(ctx, "https://cloudflare-dns.com", query.Data)
+	wireResp, err := dohPost(ctx, "https://cloudflare-dns.com", dnsmsg.Wire(query))
 	if err != nil {
 		t.Skipf("DoH unreachable (network): %v", err)
 	}
@@ -92,7 +94,7 @@ func TestRFC7830_Padding_128ByteBlockQuery(t *testing.T) {
 		t.Errorf("RFC 8467: 128-byte block query returned rcode=%s", dns.RcodeToString[resp.Rcode])
 	}
 	t.Logf("RFC 8467 s4.1: 128-byte block padded query accepted, size=%d answers=%d",
-		len(query.Data), len(resp.Answer))
+		len(dnsmsg.Wire(query)), len(resp.Answer))
 }
 
 // TestRFC7830_Padding_OptionCode verifies that the PADDING option code is 12
@@ -122,7 +124,7 @@ func TestRFC7830_Padding_ResponseFromCloudflare(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	wireResp, err := dohPost(ctx, "https://1.1.1.1", query.Data)
+	wireResp, err := dohPost(ctx, "https://1.1.1.1", dnsmsg.Wire(query))
 	if err != nil {
 		t.Skipf("DoH unreachable (network): %v", err)
 	}
@@ -156,7 +158,7 @@ func TestRFC8467_Padding_Quad9(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	wireResp, err := dohPost(ctx, "https://dns.quad9.net", query.Data)
+	wireResp, err := dohPost(ctx, "https://dns.quad9.net", dnsmsg.Wire(query))
 	if err != nil {
 		t.Skipf("DoH unreachable (network): %v", err)
 	}
