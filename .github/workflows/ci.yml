@@ -5,7 +5,7 @@ run-name: ${{ github.workflow }} - ${{ github.event.head_commit.message }}
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, dev]
   pull_request:
     branches: [main, master]
   workflow_dispatch:
