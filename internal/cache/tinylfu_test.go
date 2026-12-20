@@ -106,6 +106,18 @@ func expire(c *Cache, q *dns.Msg) {
 	heap.Fix(&c.expiry, e.slot.index)
 }
 
+// age makes q's entry look d older than it is, so a test can bring it near
+// its expiry without sleeping, which can overshoot on a slow machine.
+func age(c *Cache, q *dns.Msg, d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e := c.entries[c.key(q)]
+	e.InsertedAt = e.InsertedAt.Add(-d)
+	e.ExpiresAt = e.ExpiresAt.Add(-d)
+	e.slot.expiresAt = e.ExpiresAt
+	heap.Fix(&c.expiry, e.slot.index)
+}
+
 func names(prefix string, n int) []*dns.Msg {
 	qs := make([]*dns.Msg, n)
 	for i := range qs {

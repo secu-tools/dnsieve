@@ -406,9 +406,9 @@ func TestGet_RefreshTriggeredForBlockedEntry(t *testing.T) {
 	// Blocked entries must also trigger background refresh so that upstream
 	// block-status changes (domain unblocked or newly blocked) are detected
 	// proactively rather than waiting for TTL expiry.
-	// blockedTTL=1s, renewPercent=90 => threshold=0.9s.
-	// After 0.95s sleep only ~0.05s remains, which is < threshold.
-	c := New(100, 1, 1, 90)
+	// blockedTTL=300s, renewPercent=90 => threshold=270s.
+	// Aged by 200s, 100s remains, which is < threshold.
+	c := New(100, 300, 1, 90)
 
 	triggered := make(chan struct{}, 1)
 	c.SetRefreshFunc(func(_ *dns.Msg) {
@@ -420,9 +420,9 @@ func TestGet_RefreshTriggeredForBlockedEntry(t *testing.T) {
 
 	query := makeQuery("blocked.example.com", dns.TypeA)
 	resp := makeResp(query, 300)
-	c.Put(query, resp, true, false) // blocked=true; TTL comes from blockedTTL=1s
+	c.Put(query, resp, true, false) // blocked=true; TTL comes from blockedTTL=300s
 
-	time.Sleep(950 * time.Millisecond) // ~0.05s remaining, below 0.9s threshold
+	age(c, query, 200*time.Second)
 	c.Get(query)
 
 	select {
@@ -442,7 +442,7 @@ func TestGet_RefreshBoolReturnValues(t *testing.T) {
 	c.SetRefreshFunc(func(_ *dns.Msg) { done <- struct{}{} })
 
 	query := makeQuery("bool-check.example.com", dns.TypeA)
-	resp := makeResp(query, 2) // 2s TTL, threshold = 1.8s
+	resp := makeResp(query, 300) // 300s TTL, threshold = 270s
 	c.Put(query, resp, false, false)
 
 	// Immediately after insertion: well above threshold, no refresh.
@@ -452,10 +452,10 @@ func TestGet_RefreshBoolReturnValues(t *testing.T) {
 	}
 
 	// Past threshold: should return true.
-	time.Sleep(1900 * time.Millisecond)
+	age(c, query, 200*time.Second)
 	_, triggered = c.Get(query)
 	if !triggered {
-		t.Error("expected true when refresh was launched")
+		t.Fatal("expected true when refresh was launched") // nothing would ever send on done
 	}
 	<-done // drain goroutine
 }
@@ -469,9 +469,9 @@ func TestGet_RefreshAlreadyInFlightReturnsFalse(t *testing.T) {
 	c.SetRefreshFunc(func(_ *dns.Msg) { <-blocker })
 
 	query := makeQuery("inflight.example.com", dns.TypeA)
-	resp := makeResp(query, 1)
+	resp := makeResp(query, 300)
 	c.Put(query, resp, false, false)
-	time.Sleep(600 * time.Millisecond) // past threshold
+	age(c, query, 200*time.Second) // past threshold
 
 	// First Get launches the goroutine.
 	_, first := c.Get(query)
