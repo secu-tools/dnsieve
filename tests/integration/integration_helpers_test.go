@@ -39,6 +39,25 @@ func startTestServer(t *testing.T, cfg *config.Config) (int, context.CancelFunc)
 	return startTestServerFamilies(t, cfg, []string{"auto", "ipv4", "ipv6"})
 }
 
+// liveConfig is the default config with the upstreams these tests query:
+// Quad9 and Cloudflare Security over DoH.
+func liveConfig() *config.Config {
+	cfg := config.DefaultConfig()
+	cfg.Upstream = []config.UpstreamServer{
+		{
+			Address:      "https://dns.quad9.net/dns-query",
+			Protocol:     "doh",
+			BlockSignals: []string{"ede:15", "ede:16", "ede:17", "nxdomain_no_soa"},
+		},
+		{
+			Address:      "https://security.cloudflare-dns.com/dns-query",
+			Protocol:     "doh",
+			BlockSignals: []string{"ede:15", "ede:16", "ede:17", "null_ip", "refused"},
+		},
+	}
+	return cfg
+}
+
 // startBlockTestServer is startTestServer for tests that need the blocking
 // upstream to answer. "auto" is skipped: on a host where one address family
 // has no route, each dial can pick the dead family, so the probe can pass on

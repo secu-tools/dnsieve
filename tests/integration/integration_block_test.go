@@ -11,7 +11,6 @@ import (
 
 	"codeberg.org/miekg/dns"
 
-	"github.com/secu-tools/dnsieve/internal/config"
 	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 	"github.com/secu-tools/dnsieve/internal/testutil"
 )
@@ -55,7 +54,7 @@ func isBlockedNull(resp *dns.Msg) bool {
 }
 
 func TestIntegration_BlockedDomain_IPv4(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := liveConfig()
 	port, cancel := startBlockTestServer(t, cfg)
 	defer cancel()
 
@@ -72,7 +71,7 @@ func TestIntegration_BlockedDomain_IPv4(t *testing.T) {
 }
 
 func TestIntegration_BlockedDomain_IPv6(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := liveConfig()
 	port, cancel := startBlockTestServer(t, cfg)
 	defer cancel()
 
@@ -89,7 +88,7 @@ func TestIntegration_BlockedDomain_IPv6(t *testing.T) {
 }
 
 func TestIntegration_BlockedNeverLeaked(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := liveConfig()
 	port, cancel := startBlockTestServer(t, cfg)
 	defer cancel()
 
@@ -111,7 +110,7 @@ func TestIntegration_BlockedNeverLeaked(t *testing.T) {
 }
 
 func TestIntegration_BlockedDomain_EDE(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := liveConfig()
 	port, cancel := startBlockTestServer(t, cfg)
 	defer cancel()
 
@@ -131,7 +130,7 @@ func TestIntegration_BlockedDomain_EDE(t *testing.T) {
 }
 
 func TestIntegration_BlockedDomain_NXDomainMode(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := liveConfig()
 	cfg.Blocking.Mode = dnsmsg.BlockingModeNXDomain
 	port, cancel := startBlockTestServer(t, cfg)
 	defer cancel()
@@ -151,7 +150,7 @@ func TestIntegration_BlockedDomain_NXDomainMode(t *testing.T) {
 }
 
 func TestIntegration_BlockedDomain_NODATAMode(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := liveConfig()
 	cfg.Blocking.Mode = dnsmsg.BlockingModeNODATA
 	port, cancel := startBlockTestServer(t, cfg)
 	defer cancel()
@@ -171,7 +170,7 @@ func TestIntegration_BlockedDomain_NODATAMode(t *testing.T) {
 }
 
 func TestIntegration_BlockedDomain_RefusedMode(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := liveConfig()
 	cfg.Blocking.Mode = dnsmsg.BlockingModeRefused
 	port, cancel := startBlockTestServer(t, cfg)
 	defer cancel()

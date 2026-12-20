@@ -148,6 +148,25 @@ func waitForPort(t *testing.T, network, addr string) {
 	}
 }
 
+// liveConfig is the default config with the upstreams these tests query:
+// Quad9 and Cloudflare Security over DoH.
+func liveConfig() *config.Config {
+	cfg := config.DefaultConfig()
+	cfg.Upstream = []config.UpstreamServer{
+		{
+			Address:      "https://dns.quad9.net/dns-query",
+			Protocol:     "doh",
+			BlockSignals: []string{"ede:15", "ede:16", "ede:17", "nxdomain_no_soa"},
+		},
+		{
+			Address:      "https://security.cloudflare-dns.com/dns-query",
+			Protocol:     "doh",
+			BlockSignals: []string{"ede:15", "ede:16", "ede:17", "null_ip", "refused"},
+		},
+	}
+	return cfg
+}
+
 // plainConfig returns a minimal plain-DNS-only config for tests.
 // bootstrap_ip_family is set to "ipv4" so that tests that use startServer
 // directly behave deterministically on IPv4-only CI runners: the bootstrap
@@ -155,7 +174,7 @@ func waitForPort(t *testing.T, network, addr string) {
 // the non-deterministic IPv6-first behaviour of "auto" from causing spurious
 // SERVFAIL responses when IPv6 connectivity is absent.
 func plainConfig(port int) *config.Config {
-	cfg := config.DefaultConfig()
+	cfg := liveConfig()
 	// The test upstream answers 0.0.0.0 itself; EDE 15 marks DNSieve's own
 	// block reply, which isBlockedResponse looks for.
 	cfg.Blocking.EDECode = 15
@@ -826,7 +845,7 @@ func parsePrefix(subnet string) (prefixInfo, error) {
 // "auto" could non-deterministically receive IPv6 addresses and fail on
 // IPv4-only CI runners.
 func dotOnlyConfig(port int, cert *testutil.Cert) *config.Config {
-	cfg := config.DefaultConfig()
+	cfg := liveConfig()
 	cfg.Blocking.EDECode = 15 // see plainConfig
 	cfg.Downstream.Plain.Enabled = false
 	cfg.Downstream.DoH.Enabled = false

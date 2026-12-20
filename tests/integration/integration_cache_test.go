@@ -10,12 +10,10 @@ import (
 	"time"
 
 	"codeberg.org/miekg/dns"
-
-	"github.com/secu-tools/dnsieve/internal/config"
 )
 
 func TestIntegration_CacheHit(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := liveConfig()
 	cfg.Cache.Enabled = true
 	port, cancel := startTestServer(t, cfg)
 	defer cancel()

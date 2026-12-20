@@ -17,12 +17,10 @@ import (
 	"testing"
 
 	"codeberg.org/miekg/dns"
-
-	"github.com/secu-tools/dnsieve/internal/config"
 )
 
 func TestIntegration_BasicQuery(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := liveConfig()
 	port, cancel := startTestServer(t, cfg)
 	defer cancel()
 
@@ -36,7 +34,7 @@ func TestIntegration_BasicQuery(t *testing.T) {
 }
 
 func TestIntegration_IPv4Answer(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := liveConfig()
 	port, cancel := startTestServer(t, cfg)
 	defer cancel()
 
@@ -61,7 +59,7 @@ func TestIntegration_IPv4Answer(t *testing.T) {
 }
 
 func TestIntegration_AAAA(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := liveConfig()
 	port, cancel := startTestServer(t, cfg)
 	defer cancel()
 
@@ -72,7 +70,7 @@ func TestIntegration_AAAA(t *testing.T) {
 }
 
 func TestIntegration_IPv6Answer(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := liveConfig()
 	port, cancel := startTestServer(t, cfg)
 	defer cancel()
 
@@ -93,7 +91,7 @@ func TestIntegration_IPv6Answer(t *testing.T) {
 }
 
 func TestIntegration_NXDOMAIN(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := liveConfig()
 	port, cancel := startTestServer(t, cfg)
 	defer cancel()
 
@@ -109,7 +107,7 @@ func TestIntegration_NXDOMAIN(t *testing.T) {
 // return NXDOMAIN; any valid DNS response code (no crash, no timeout) is
 // considered a pass.
 func TestIntegration_IDN_ACELabel_A(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := liveConfig()
 	port, cancel := startTestServer(t, cfg)
 	defer cancel()
 
@@ -129,7 +127,7 @@ func TestIntegration_IDN_ACELabel_A(t *testing.T) {
 // TestIntegration_IDN_ACELabel_AAAA verifies that AAAA queries for ACE-labelled
 // domains are also handled gracefully.
 func TestIntegration_IDN_ACELabel_AAAA(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := liveConfig()
 	port, cancel := startTestServer(t, cfg)
 	defer cancel()
 
@@ -144,7 +142,7 @@ func TestIntegration_IDN_ACELabel_AAAA(t *testing.T) {
 // containing a Unicode label ("bücher.example.com") matches the corresponding
 // ACE-form DNS query that the proxy receives over the wire.
 func TestIntegration_IDN_Whitelist_UnicodeEntry(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := liveConfig()
 	cfg.Whitelist.Enabled = true
 	// "bücher.example.com" is a German IDN domain (bücher = books).
 	// Its ACE/Punycode form (xn--bcher-kva.example.com) is what a DNS client

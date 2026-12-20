@@ -363,8 +363,8 @@ enabled = true
 	}
 }
 
-// The commented-out tls examples in the generated config are valid once
-// uncommented.
+// The tls examples in the generated config, once uncommented, and those in
+// docs/configuration.md are valid.
 func TestTLSPolicy_TemplateExamples(t *testing.T) {
 	content := DefaultConfigContent()
 	for _, ex := range []string{
@@ -388,11 +388,11 @@ func TestTLSPolicy_TemplateExamples(t *testing.T) {
 		t.Errorf("examples not applied: dot=%q doh=%q whitelist=%q", cfg.DoTTLS().Profile, cfg.DoHTLS().Profile, cfg.WhitelistTLS().Profile)
 	}
 
-	// The per-upstream tls lines in the upstream examples load as written.
+	// The per-upstream tls lines in docs/configuration.md load as written.
 	var lines []string
-	for _, l := range strings.Split(DefaultConfigContent(), "\n") {
-		if strings.HasPrefix(l, "# tls = {") {
-			lines = append(lines, strings.TrimPrefix(l, "# "))
+	for _, l := range strings.Split(configurationDoc(t), "\n") {
+		if strings.HasPrefix(l, "tls = {") {
+			lines = append(lines, l)
 		}
 	}
 	if len(lines) != 2 {

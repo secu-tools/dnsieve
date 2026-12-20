@@ -66,13 +66,17 @@ func TestCheckSpeedConfig(t *testing.T) {
 		}}
 		return cfg
 	}
+	valid := config.DefaultConfig()
+	valid.Upstream = []config.UpstreamServer{{Address: "https://dns.example/dns-query", Protocol: "doh"}}
 	tests := []struct {
 		name   string
 		cfg    *config.Config
 		wantOK bool
 		want   string
 	}{
-		{"default config", config.DefaultConfig(), true, ""},
+		{"valid config", valid, true, ""},
+		{"no upstream", config.DefaultConfig(), false,
+			"ERROR | no upstream DNS servers configured; add at least one [[upstream]] entry\n"},
 		{"error stops the test", httpUpstream(true), false,
 			"ERROR | upstream[0] http://dns.example/dns-query: http:// needs verify_certificates = false\n"},
 		{"warning is shown", httpUpstream(false), true,

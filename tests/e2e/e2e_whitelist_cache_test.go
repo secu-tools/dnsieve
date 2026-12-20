@@ -87,7 +87,7 @@ func TestE2E_Whitelist_Cache_MinTTL(t *testing.T) {
 // bypasses blocking upstreams AND is subsequently cached correctly so that
 // future queries do not return blocked responses.
 func TestE2E_Whitelist_Cache_Bypass_Blocked(t *testing.T) {
-	// Use a domain that we know is blocked by the default upstreams.
+	// Use a domain that we know is blocked by the liveConfig upstreams.
 	knownBlocked := knownBlockedDomain
 
 	port := findFreePort(t)

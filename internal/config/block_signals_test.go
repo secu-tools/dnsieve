@@ -198,29 +198,33 @@ func TestUpstreamServer_ParseBlockSignals(t *testing.T) {
 	}
 }
 
-// Every block_signals example in the generated config file, commented out or
-// not, must be valid, so the documentation cannot drift from the parser.
-func TestDefaultConfigContent_BlockSignalExamplesParse(t *testing.T) {
-	found := 0
-	for _, line := range strings.Split(DefaultConfigContent(), "\n") {
-		trimmed := strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(line), "#"))
-		if !strings.HasPrefix(trimmed, "block_signals =") {
-			continue
+// Every block_signals example in the generated config file and in
+// docs/configuration.md must be valid, so the documentation cannot drift from
+// the parser.
+func TestBlockSignalExamplesParse(t *testing.T) {
+	for name, content := range map[string]string{
+		"generated config": DefaultConfigContent(), "docs/configuration.md": configurationDoc(t),
+	} {
+		found := 0
+		for _, line := range strings.Split(content, "\n") {
+			if !strings.HasPrefix(line, "block_signals =") {
+				continue
+			}
+			found++
+			var v struct {
+				BlockSignals []string `toml:"block_signals"`
+			}
+			if _, err := toml.Decode(line, &v); err != nil {
+				t.Errorf("%s: %q is not valid TOML: %v", name, line, err)
+				continue
+			}
+			if _, err := dnsmsg.ParseBlockSignals(v.BlockSignals); err != nil {
+				t.Errorf("%s: %q: %v", name, line, err)
+			}
 		}
-		found++
-		var v struct {
-			BlockSignals []string `toml:"block_signals"`
+		if found < 2 {
+			t.Errorf("%s: found %d block_signals lines, want at least 2", name, found)
 		}
-		if _, err := toml.Decode(trimmed, &v); err != nil {
-			t.Errorf("example %q is not valid TOML: %v", trimmed, err)
-			continue
-		}
-		if _, err := dnsmsg.ParseBlockSignals(v.BlockSignals); err != nil {
-			t.Errorf("example %q: %v", trimmed, err)
-		}
-	}
-	if found < 3 {
-		t.Errorf("found %d block_signals examples in the config template, want at least 3", found)
 	}
 }
 
@@ -235,26 +239,34 @@ func TestDefaultConfigContent_LoadsWithBlockSignalDocs(t *testing.T) {
 	}
 }
 
-// The default upstreams and the generated config set the same explicit
-// block_signals rather than relying on "default".
-func TestDefaultUpstreams_ExplicitBlockSignals(t *testing.T) {
+// The generated config sets Quad9 and Cloudflare Security, each as one
+// upstream reached over DoH, then DoT, with explicit block_signals rather
+// than relying on "default".
+func TestDefaultConfigContent_Upstreams(t *testing.T) {
 	gen, err := loadConfigString(t, uncommentedDefaultConfig())
 	if err != nil {
 		t.Fatalf("load generated config: %v", err)
 	}
-	def := DefaultConfig().Upstream
-	if len(gen.Upstream) != len(def) {
-		t.Fatalf("generated config has %d upstreams, DefaultConfig %d", len(gen.Upstream), len(def))
+	want := []struct{ name, doh, dot string }{
+		{"Quad9", "https://dns.quad9.net/dns-query", "dns.quad9.net:853"},
+		{"Cloudflare Security", "https://security.cloudflare-dns.com/dns-query", "security.cloudflare-dns.com:853"},
 	}
-	for i, u := range def {
-		if len(u.BlockSignals) == 0 || slices.Contains(u.BlockSignals, "default") {
-			t.Errorf("DefaultConfig upstream %s has no explicit block_signals: %v", u.Address, u.BlockSignals)
+	if len(gen.Upstream) != len(want) {
+		t.Fatalf("generated config has %d upstreams, want %d", len(gen.Upstream), len(want))
+	}
+	for i, w := range want {
+		u := gen.Upstream[i]
+		if u.Name != w.name || u.StrategyName() != StrategyFailover {
+			t.Errorf("upstream %d: name %q strategy %q, want %q failover", i, u.Name, u.StrategyName(), w.name)
 		}
-		if g := gen.Upstream[i]; g.Address != u.Address || !slices.Equal(g.BlockSignals, u.BlockSignals) {
-			t.Errorf("generated upstream %d = %s %v, DefaultConfig = %s %v", i, g.Address, g.BlockSignals, u.Address, u.BlockSignals)
+		if s := u.Servers; len(s) != 2 || s[0].Address != w.doh || s[0].Protocol != "doh" || s[1].Address != w.dot || s[1].Protocol != "dot" {
+			t.Errorf("%s: servers %+v, want %s then %s", w.name, s, w.doh, w.dot)
+		}
+		if len(u.BlockSignals) == 0 || slices.Contains(u.BlockSignals, "default") {
+			t.Errorf("%s has no explicit block_signals: %v", w.name, u.BlockSignals)
 		}
 		if _, err := u.ParseBlockSignals(); err != nil {
-			t.Errorf("%s: %v", u.Address, err)
+			t.Errorf("%s: %v", w.name, err)
 		}
 	}
 }

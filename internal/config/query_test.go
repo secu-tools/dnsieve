@@ -13,7 +13,7 @@ import (
 // validateErrs returns the errors and warnings Validate gives the default
 // config after mutate.
 func validateErrs(mutate func(*Config)) (warnings, errs []string) {
-	cfg := DefaultConfig()
+	cfg := validConfig()
 	mutate(cfg)
 	return cfg.Validate()
 }
@@ -155,6 +155,10 @@ func TestGeneratedFile_QuerySettings(t *testing.T) {
 // Settings a file gives replace the defaults, lists included.
 func TestLoad_QuerySettings(t *testing.T) {
 	cfg, err := loadConfigString(t, `
+[[upstream]]
+address = "9.9.9.9:53"
+protocol = "udp"
+
 [downstream.doh.forwarded]
 enabled = true
 header = "forwarded"

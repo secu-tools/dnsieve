@@ -556,21 +556,10 @@ type Config struct {
 	path string
 }
 
-// DefaultConfig returns a Config with sensible defaults.
+// DefaultConfig returns a Config with sensible defaults. It has no upstreams:
+// the config file must set them.
 func DefaultConfig() *Config {
 	return &Config{
-		Upstream: []UpstreamServer{
-			{
-				Address:      "https://dns.quad9.net/dns-query",
-				Protocol:     "doh",
-				BlockSignals: []string{"ede:15", "ede:16", "ede:17", "nxdomain_no_soa"},
-			},
-			{
-				Address:      "https://security.cloudflare-dns.com/dns-query",
-				Protocol:     "doh",
-				BlockSignals: []string{"ede:15", "ede:16", "ede:17", "null_ip", "refused"},
-			},
-		},
 		UpstreamSettings: UpstreamSettings{
 			TimeoutMS:            2000,
 			BootstrapDNS:         "9.9.9.9:53,149.112.112.112:53",
@@ -733,18 +722,9 @@ func Load(cfgFile string) (*Config, string, error) {
 		return nil, path, fmt.Errorf("read config %s: %w", path, err)
 	}
 
-	// A file's [[upstream]] list replaces the default one. Decoding into
-	// the defaults would lay each of the file's upstreams over a default
-	// upstream, which keeps every key the file leaves out (the default's
-	// block_signals, or its address next to servers).
-	defaultUpstreams := cfg.Upstream
-	cfg.Upstream = nil
 	md, err := toml.NewDecoder(bytes.NewReader(data)).Decode(cfg)
 	if err != nil {
 		return nil, path, fmt.Errorf("parse config %s: %w", path, err)
-	}
-	if !md.IsDefined("upstream") {
-		cfg.Upstream = defaultUpstreams
 	}
 	cfg.deprecated = deprecatedKeysSet(md.Undecoded())
 	cfg.unknown = unknownKeys(md.Undecoded())
@@ -1528,72 +1508,29 @@ func DefaultConfigContent() string {
 # Upstream DNS Servers
 # =============================================================================
 # All upstreams are asked at once; if any of them blocks a name, the client
-# gets the blocked reply. protocol: "doh", "dot" or "udp" (unencrypted).
-# More than 3 upstreams may slow lookups down.
+# gets the blocked reply. More than 3 may slow lookups down.
+# protocol: "doh", "dot" or "udp" (unencrypted).
 #
-# block_signals: the replies from this upstream that mean "blocked", e.g.
-# null_ip, nxdomain_no_soa, refused, ede:17, ip:<addr|cidr>, cname:<domain>.
-# Omitted = "default". Join with "+" to require all.
-# Full list: docs/configuration.md#block-signals-block_signals
-# See what an upstream sends with: dnsieve --speed <domain>
-#
-# tls overrides [upstream_settings.tls] for one upstream, e.g.
-#   tls = { profile = "pqc" }
-#
-# The two upstreams below are used while this file sets none. Setting any
-# [[upstream]] replaces both, so uncomment the ones to keep as well.
+# Other providers and advanced settings:
+# docs/configuration.md#upstream-dns-servers
 
-#[[upstream]]
-#address = "https://dns.quad9.net/dns-query"
-#protocol = "doh"
-#block_signals = ["ede:15", "ede:16", "ede:17", "nxdomain_no_soa"]
+[[upstream]]
+name = "Quad9"
+#strategy = "failover"
+block_signals = ["ede:15", "ede:16", "ede:17", "nxdomain_no_soa"]
+servers = [
+  { address = "https://dns.quad9.net/dns-query", protocol = "doh" },
+  { address = "dns.quad9.net:853", protocol = "dot" },
+]
 
-#[[upstream]]
-#address = "https://security.cloudflare-dns.com/dns-query"
-#protocol = "doh"
-#block_signals = ["ede:15", "ede:16", "ede:17", "null_ip", "refused"]
-
-# Examples of additional upstreams:
-# [[upstream]]
-# address = "https://dns.adguard-dns.com/dns-query"
-# protocol = "doh"
-# block_signals = ["ede:15", "ede:16", "ede:17", "null_ip"]
-# tls = { profile = "pqc" }   # post-quantum key exchange or no connection
-#
-# [[upstream]]
-# address = "dns.quad9.net:853"
-# protocol = "dot"
-# block_signals = ["ede:15", "ede:16", "ede:17", "nxdomain_no_soa"]
-#
-# [[upstream]]
-# address = "abc123.dns.nextdns.io:853"
-# protocol = "dot"
-# block_signals = ["ede:15", "ede:16", "ede:17", "null_ip"]
-# name = "NextDNS"   # shown to clients instead of the address (which has your ID)
-#
-# [[upstream]]
-# address = "9.9.9.9:53"
-# protocol = "udp"
-#
-# Several servers of one provider, counted as one upstream; each query goes
-# to one of them. strategy: failover, round_robin, random or fastest. Group
-# only servers with the same filtering.
-# See docs/configuration.md#several-servers-for-one-provider-servers-strategy
-# [[upstream]]
-# name = "Cloudflare"
-# strategy = "failover"
-# block_signals = ["ede:15", "ede:16", "ede:17", "null_ip", "refused"]
-# servers = [
-#   { address = "https://security.cloudflare-dns.com/dns-query", protocol = "doh" },
-#   { address = "security.cloudflare-dns.com:853", protocol = "dot" },
-# ]
-#
-# A server with a self-signed certificate: match its SHA-256 fingerprint
-# instead (openssl x509 -in cert.pem -noout -fingerprint -sha256).
-# [[upstream]]
-# address = "https://192.168.1.10/dns-query"
-# protocol = "doh"
-# tls = { verify_certificates = false, cert_sha256 = ["EA:0F:F2:E6:F1:BF:1A:82:2D:2E:F2:06:85:E5:7C:7E:84:0E:FE:2A:4E:C8:C7:0B:55:18:71:8B:0A:73:D0:41"] }
+[[upstream]]
+name = "Cloudflare Security"
+#strategy = "failover"
+block_signals = ["ede:15", "ede:16", "ede:17", "null_ip", "refused"]
+servers = [
+  { address = "https://security.cloudflare-dns.com/dns-query", protocol = "doh" },
+  { address = "security.cloudflare-dns.com:853", protocol = "dot" },
+]
 
 
 # =============================================================================

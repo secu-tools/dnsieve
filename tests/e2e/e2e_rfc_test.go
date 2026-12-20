@@ -13,7 +13,6 @@ import (
 
 	"codeberg.org/miekg/dns"
 
-	"github.com/secu-tools/dnsieve/internal/config"
 	"github.com/secu-tools/dnsieve/internal/testutil"
 )
 
@@ -39,7 +38,7 @@ func TestE2E_DDR_Enabled(t *testing.T) {
 	plainPort := findFreePort(t)
 	dohPort := findFreePort(t)
 
-	cfg := config.DefaultConfig()
+	cfg := liveConfig()
 	cfg.Downstream.Plain.Enabled = true
 	cfg.Downstream.Plain.ListenAddresses = []string{"127.0.0.1"}
 	cfg.Downstream.Plain.Port = plainPort
@@ -69,7 +68,7 @@ func TestE2E_DDR_WrongType(t *testing.T) {
 	plainPort := findFreePort(t)
 	dohPort := findFreePort(t)
 
-	cfg := config.DefaultConfig()
+	cfg := liveConfig()
 	cfg.Downstream.Plain.Enabled = true
 	cfg.Downstream.Plain.ListenAddresses = []string{"127.0.0.1"}
 	cfg.Downstream.Plain.Port = plainPort

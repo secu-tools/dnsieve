@@ -10,11 +10,19 @@ import (
 	"testing"
 )
 
+// validConfig is DefaultConfig with the one thing a config file must add to
+// it: an upstream.
+func validConfig() *Config {
+	cfg := DefaultConfig()
+	cfg.Upstream = []UpstreamServer{{Address: "https://a.example/dns-query", Protocol: "doh"}}
+	return cfg
+}
+
 func TestDefaultConfig(t *testing.T) {
 	cfg := DefaultConfig()
 
-	if len(cfg.Upstream) != 2 {
-		t.Errorf("expected 2 default upstream servers, got %d", len(cfg.Upstream))
+	if len(cfg.Upstream) != 0 {
+		t.Errorf("expected no default upstream, got %d", len(cfg.Upstream))
 	}
 
 	if cfg.UpstreamSettings.TimeoutMS != 2000 {
@@ -272,7 +280,7 @@ func TestDefaultConfig_SlowUpstreamMS(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestValidate_OK(t *testing.T) {
-	cfg := DefaultConfig()
+	cfg := validConfig()
 	warns, errs := cfg.Validate()
 	for _, e := range errs {
 		t.Errorf("unexpected error: %s", e)
@@ -283,7 +291,6 @@ func TestValidate_OK(t *testing.T) {
 
 func TestValidate_NoUpstream(t *testing.T) {
 	cfg := DefaultConfig()
-	cfg.Upstream = nil
 	_, errs := cfg.Validate()
 	found := false
 	for _, e := range errs {
@@ -944,7 +951,7 @@ func TestValidate_SubstituteSubnetWarnings(t *testing.T) {
 		{"fd00::/56", "not publicly routable"},
 		{"not-a-subnet", "not a valid CIDR prefix"},
 	} {
-		cfg := DefaultConfig()
+		cfg := validConfig()
 		cfg.Privacy.ECS.Mode = "substitute"
 		cfg.Privacy.ECS.Subnet = tc.subnet
 		warns, errs := cfg.Validate()

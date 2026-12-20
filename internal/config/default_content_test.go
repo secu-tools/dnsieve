@@ -4,6 +4,7 @@
 package config
 
 import (
+	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -11,6 +12,17 @@ import (
 
 	"github.com/BurntSushi/toml"
 )
+
+// configurationDoc returns docs/configuration.md. Line endings are normalized:
+// git checks the file out with CRLF on Windows.
+func configurationDoc(t *testing.T) string {
+	t.Helper()
+	b, err := os.ReadFile("../../docs/configuration.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.ReplaceAll(string(b), "\r\n", "\n")
+}
 
 // commentedSetting matches a setting the generated config comments out: no
 // space after the "#", which notes and examples have.
@@ -48,8 +60,8 @@ func settingsTOML(t *testing.T, cfg *Config) string {
 
 // The generated config gives the defaults both as written and with every
 // commented-out setting uncommented, so no "#key = value" line can drift from
-// DefaultConfig. Only bootstrap_ip_family differs: "ipv4" in the file, "auto"
-// without it.
+// DefaultConfig. Only two things differ: bootstrap_ip_family is "ipv4" in the
+// file and "auto" without it, and the upstreams are only in the file.
 func TestDefaultConfigContent_CommentedSettingsAreDefaults(t *testing.T) {
 	def := DefaultConfig()
 	if got := def.UpstreamSettings.BootstrapIPFamily; got != "auto" {
@@ -71,17 +83,22 @@ func TestDefaultConfigContent_CommentedSettingsAreDefaults(t *testing.T) {
 			t.Errorf("%s: unknown settings %v", name, cfg.unknown)
 		}
 		cfg.UpstreamSettings.BootstrapIPFamily = "auto"
+		cfg.Upstream = nil
 		if got := settingsTOML(t, cfg); got != want {
 			t.Errorf("%s: settings differ from DefaultConfig\ngot:\n%s\nwant:\n%s", name, got, want)
 		}
 	}
 }
 
-// Only a setting that differs from its default is active in the generated
-// config.
+// Outside the upstreams, only a setting that differs from its default is
+// active in the generated config.
 func TestDefaultConfigContent_OnlyNonDefaultsActive(t *testing.T) {
 	var active []string
-	for _, l := range strings.Split(DefaultConfigContent(), "\n") {
+	_, settings, ok := strings.Cut(DefaultConfigContent(), "\n[upstream_settings]\n")
+	if !ok {
+		t.Fatal("no [upstream_settings] in the generated config")
+	}
+	for _, l := range strings.Split(settings, "\n") {
 		if l != "" && !strings.HasPrefix(l, "#") && !strings.HasPrefix(l, "[") {
 			active = append(active, l)
 		}

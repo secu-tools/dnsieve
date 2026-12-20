@@ -43,13 +43,33 @@ provider; it can be reached on
 > upstreams: DNSieve prefers a DNSSEC-validated response (RRSIG or AD=1)
 > over unsigned ones when selecting which answer to return.
 
+At least one `[[upstream]]` is required; DNSieve has none built in. The
+generated config sets Quad9 and Cloudflare Security, each over DoH with DoT
+as failover:
+
+```toml
+[[upstream]]
+name = "Quad9"
+block_signals = ["ede:15", "ede:16", "ede:17", "nxdomain_no_soa"]
+servers = [
+  { address = "https://dns.quad9.net/dns-query", protocol = "doh" },
+  { address = "dns.quad9.net:853", protocol = "dot" },
+]
+
+[[upstream]]
+name = "Cloudflare Security"
+block_signals = ["ede:15", "ede:16", "ede:17", "null_ip", "refused"]
+servers = [
+  { address = "https://security.cloudflare-dns.com/dns-query", protocol = "doh" },
+  { address = "security.cloudflare-dns.com:853", protocol = "dot" },
+]
+```
+
+A provider with a single server can be written without `servers`:
+
 ```toml
 [[upstream]]
 address = "https://dns.quad9.net/dns-query"
-protocol = "doh"
-
-[[upstream]]
-address = "https://security.cloudflare-dns.com/dns-query"
 protocol = "doh"
 ```
 
@@ -223,6 +243,12 @@ The query log names the server that answered and lists every server asked
 [[upstream]]
 address = "https://freedns.controld.com/p2"
 protocol = "doh"
+
+# AdGuard DNS (ads and trackers)
+[[upstream]]
+address = "https://dns.adguard-dns.com/dns-query"
+protocol = "doh"
+block_signals = ["ede:15", "ede:16", "ede:17", "null_ip"]
 
 # DoT example
 [[upstream]]

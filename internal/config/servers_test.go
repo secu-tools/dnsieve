@@ -186,34 +186,9 @@ func TestServers_Validate(t *testing.T) {
 	}
 }
 
-// The commented example in the generated config is valid once uncommented.
-func TestServers_TemplateExampleIsValid(t *testing.T) {
-	tmpl := DefaultConfigContent()
-	start := strings.Index(tmpl, "# [[upstream]]\n# name = \"Cloudflare\"")
-	if start < 0 {
-		t.Fatal("servers example not found in the template")
-	}
-	end := strings.Index(tmpl[start:], "# ]\n")
-	if end < 0 {
-		t.Fatal("end of the servers example not found")
-	}
-	var b strings.Builder
-	for _, line := range strings.Split(tmpl[start:start+end+len("# ]")], "\n") {
-		b.WriteString(strings.TrimPrefix(strings.TrimPrefix(line, "#"), " "))
-		b.WriteByte('\n')
-	}
-	cfg := loadTOML(t, b.String())
-	if len(cfg.Upstream) != 1 || len(cfg.Upstream[0].Servers) != 2 {
-		t.Fatalf("example parsed to %+v", cfg.Upstream)
-	}
-	if _, errs := cfg.Validate(); len(errs) > 0 {
-		t.Errorf("example invalid: %v", errs)
-	}
-}
-
-// A file's [[upstream]] list replaces the default upstreams: an upstream
-// that leaves a key out does not get a default upstream's value for it.
-func TestLoad_UpstreamsReplaceDefaults(t *testing.T) {
+// The upstreams are those of the file, with no values filled in for the keys
+// one leaves out. There are no default upstreams.
+func TestLoad_Upstreams(t *testing.T) {
 	cfg := loadTOML(t, `
 [[upstream]]
 address = "9.9.9.9:53"
@@ -230,16 +205,16 @@ servers = [{ address = "a.example:853", protocol = "dot" }]
 		t.Errorf("omitted block_signals must stay unset (the documented default), got %v", cfg.Upstream[0].BlockSignals)
 	}
 	if u := cfg.Upstream[1]; u.Address != "" || u.Protocol != "" || u.BlockSignals != nil {
-		t.Errorf("default upstream values leaked: %+v", u)
+		t.Errorf("unset keys have values: %+v", u)
 	}
 	if _, errs := cfg.Validate(); len(errs) > 0 {
 		t.Errorf("errors: %v", errs)
 	}
 
-	// No [[upstream]] in the file: the defaults stay.
+	// No [[upstream]] in the file is an error.
 	cfg = loadTOML(t, "[cache]\nenabled = true\n")
-	if len(cfg.Upstream) != len(DefaultConfig().Upstream) {
-		t.Errorf("a file without upstreams keeps the defaults, got %d", len(cfg.Upstream))
+	if _, errs := cfg.Validate(); len(cfg.Upstream) != 0 || !hasMsg(errs, "no upstream DNS servers configured") {
+		t.Errorf("a file without upstreams: %d upstreams, errors %v", len(cfg.Upstream), errs)
 	}
 }
 
