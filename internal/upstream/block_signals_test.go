@@ -269,7 +269,7 @@ func TestNewResolver_UpstreamNames(t *testing.T) {
 
 func TestUpstreamOptions_WithDefaults(t *testing.T) {
 	got := UpstreamOptions{}.withDefaults()
-	if got.Signals != dnsmsg.DefaultBlockSignals() || got.Name != "" || got.Strategy != config.StrategyFailover {
+	if got.Signals != dnsmsg.DefaultBlockSignals() || got.Name != "" || got.Strategy != config.StrategyFastest {
 		t.Errorf("defaults: %+v", got)
 	}
 	none := dnsmsg.NoBlockSignals()

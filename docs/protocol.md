@@ -310,7 +310,7 @@ upstreams are not waited for. Any other answer waits for every upstream, up to
 as an error (rule 4).
 
 An upstream with [several servers](configuration.md#several-servers-for-one-provider-servers-strategy)
-is one participant: its strategy picks the server, the first usable answer
+is one participant: its strategy picks the servers to ask, the first usable answer
 (not an error, SERVFAIL or other failure rcode) from any of its servers is
 the upstream's answer, and a later answer from another of its servers is
 not used. Failed and slow servers are handed over to the next server within

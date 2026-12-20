@@ -95,8 +95,16 @@ func TestReportTotals(t *testing.T) {
 		Cache: func() CacheInfo {
 			return CacheInfo{Enabled: true, Entries: 40, MaxEntries: 100, Inserted: 30, Evicted: 2, Expired: 8, RefreshesStarted: 2}
 		},
-		Servers: func() []ServerInfo {
-			return []ServerInfo{{Address: "https://dns.example/dns-query", Protocol: "doh", Queries: 30, Answered: 25, Blocked: 5, AvgMS: 41.2, MaxMS: 300}}
+		Upstreams: func() []UpstreamInfo {
+			return []UpstreamInfo{
+				{Name: "P", Strategy: "fastest", Lookups: 10, Queries: 20, Answered: 9, Blocked: 1, Servers: []ServerInfo{
+					{Name: "P", Address: "a:853", Protocol: "dot", Queries: 10},
+					{Name: "P", Address: "b:853", Protocol: "dot", Queries: 10},
+				}},
+				{Lookups: 10, Queries: 10, Answered: 10, Servers: []ServerInfo{
+					{UpstreamIndex: 1, Address: "https://dns.example/dns-query", Protocol: "doh", Queries: 10, Answered: 10},
+				}},
+			}
 		},
 	})
 	rep := r.Build("signal")
@@ -118,6 +126,9 @@ func TestReportTotals(t *testing.T) {
 	if rep.Upstream.Saved != 132 || rep.Upstream.Shared != 1 || rep.Upstream.QueriesSent != 30 {
 		t.Errorf("upstream %+v", rep.Upstream)
 	}
+	if u := rep.Upstream; len(u.Upstreams) != 2 || len(u.Servers) != 3 || u.Servers[2].UpstreamIndex != 1 {
+		t.Errorf("want 2 upstreams and their 3 servers in order: %+v", u)
+	}
 	if rep.Refresh.Started != 2 || rep.Refresh.Updated != 1 || rep.Refresh.Failed != 1 {
 		t.Errorf("refresh %+v", rep.Refresh)
 	}
@@ -133,7 +144,7 @@ func TestReportTotals(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{`"hit_ratio_pct":68.4`, `"blocked_pct":15`, `"latency_ms"`, `"servers"`, `"by_answer"`} {
+	for _, key := range []string{`"hit_ratio_pct":68.4`, `"blocked_pct":15`, `"latency_ms"`, `"servers":[{"upstream_index":0,"name":"P","address":"a:853"`, `"upstreams":[{"name":"P","strategy":"fastest","lookups":10,"queries":20,`, `{"lookups":10,"queries":10,`, `"by_answer"`} {
 		if !strings.Contains(string(b), key) {
 			t.Errorf("JSON lacks %s: %s", key, b)
 		}
@@ -159,8 +170,17 @@ func TestLinesLayout(t *testing.T) {
 	c.RecordProtocol(ProtoDoH)
 	rep := NewReporter(c, Sources{
 		Cache: func() CacheInfo { return CacheInfo{Enabled: true, Entries: 1, MaxEntries: 10000} },
-		Servers: func() []ServerInfo {
-			return []ServerInfo{{Name: "quad9", Address: "https://dns.quad9.net/dns-query", Protocol: "doh", Queries: 1, Answered: 1, AvgMS: 38, MaxMS: 38}}
+		Upstreams: func() []UpstreamInfo {
+			return []UpstreamInfo{
+				{Name: "quad9", Lookups: 1, Queries: 1, Answered: 1, Servers: []ServerInfo{
+					{Name: "quad9", Address: "https://dns.quad9.net/dns-query", Protocol: "doh", Queries: 1, Answered: 1, AvgMS: 38, MaxMS: 38},
+				}},
+				{Name: "CF", Strategy: "adaptive", Lookups: 1200, Queries: 1260, Answered: 1190, Blocked: 7, ServFail: 1, Errors: 1, Timeouts: 1, AvgMS: 20, MaxMS: 90, Servers: []ServerInfo{
+					{Name: "CF", Address: "https://cf.example/dns-query", Protocol: "doh", Queries: 1200, Blocked: 7, AvgMS: 19, MaxMS: 90, Slow: 2},
+					{Name: "CF", Address: "cf.example:853", Protocol: "dot", Queries: 60, Timeouts: 3, AvgMS: 44, MaxMS: 80},
+				}},
+				{Strategy: "fastest", Servers: []ServerInfo{{Address: "a:853", Protocol: "dot"}, {Address: "b:853", Protocol: "dot"}, {Address: "c:853", Protocol: "dot"}}},
+			}
 		},
 	}).Build("shutdown")
 	lines := Lines(rep)
@@ -176,11 +196,16 @@ func TestLinesLayout(t *testing.T) {
 	text := strings.Join(lines, "\n")
 	for _, want := range []string{
 		"===== DNSieve statistics (shutdown, uptime",
-		"stats queries  : 2 total",
-		"stats cache    : hit ratio 50.0% (1 hits, 1 misses) | entries 1/10,000",
-		"stats server 1 : quad9 https://dns.quad9.net/dns-query (doh) | 1 queries | avg 38 ms, max 38 ms",
-		"stats clients  : udp 1 | doh 1",
-		"stats process  : goroutines",
+		"stats queries    : 2 total",
+		"stats cache      : hit ratio 50.0% (1 hits, 1 misses) | entries 1/10,000",
+		"stats upstream 1 : quad9 https://dns.quad9.net/dns-query (doh) | 1 queries | avg 38 ms, max 38 ms\nstats upstream 2 : " +
+			"CF (adaptive) | 1,200 lookups, 1,260 queries | avg 20 ms, max 90 ms | blocked 7 | servfail 1 | errors 1 | timeouts 1\n" +
+			"stats server 2.1 : CF https://cf.example/dns-query (doh) | 1,200 queries | avg 19 ms, max 90 ms | blocked 7 | slow 2\n" +
+			"stats server 2.2 : CF cf.example:853 (dot) | 60 queries | avg 44 ms, max 80 ms | timeouts 3\n" +
+			"stats upstream 3 : a:853 and 2 more (fastest) | 0 lookups, 0 queries",
+		"stats server 3.3 : c:853 (dot)",
+		"stats clients    : udp 1 | doh 1",
+		"stats process    : goroutines",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("report lacks %q:\n%s", want, text)

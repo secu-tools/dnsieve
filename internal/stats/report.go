@@ -32,9 +32,34 @@ type CacheInfo struct {
 	RefreshesStarted uint64
 }
 
-// ServerInfo is one upstream server's side of a report, supplied by the
-// upstream resolver.
+// UpstreamInfo is one upstream's side of a report, supplied by the upstream
+// resolver. It counts lookups, each once, by the answer the upstream gave;
+// its servers count the queries these took.
+type UpstreamInfo struct {
+	Name string `json:"name,omitempty"`
+	// Strategy is empty for an upstream with a single server.
+	Strategy string `json:"strategy,omitempty"`
+	// Lookups counts the lookups sent to the upstream, and Queries the
+	// queries to its servers. The rest split the lookups by result.
+	Lookups  uint64 `json:"lookups"`
+	Queries  uint64 `json:"queries"`
+	Answered uint64 `json:"answered"`
+	Blocked  uint64 `json:"blocked"`
+	ServFail uint64 `json:"servfail"`
+	Errors   uint64 `json:"errors"`
+	Timeouts uint64 `json:"timeouts"`
+	// AvgMS and MaxMS are the time until the upstream's answer was known.
+	AvgMS float64 `json:"avg_ms"`
+	MaxMS float64 `json:"max_ms"`
+	// Servers are listed apart in the JSON form (UpstreamStats.Servers).
+	Servers []ServerInfo `json:"-"`
+}
+
+// ServerInfo is one upstream server's side of a report.
 type ServerInfo struct {
+	// UpstreamIndex is the zero-based index of the server's upstream.
+	UpstreamIndex int `json:"upstream_index"`
+
 	Name     string `json:"name,omitempty"`
 	Address  string `json:"address"`
 	Protocol string `json:"protocol"`
@@ -54,8 +79,9 @@ type ServerInfo struct {
 // Sources supplies the parts of a report the Collector does not hold.
 // Every field is optional.
 type Sources struct {
-	Cache   func() CacheInfo
-	Servers func() []ServerInfo
+	Cache func() CacheInfo
+	// Upstreams returns the upstreams in priority order.
+	Upstreams func() []UpstreamInfo
 	// Whitelist reports whether the whitelist resolver is configured.
 	Whitelist bool
 	// LookupLimit is upstream_settings.max_concurrent_lookups (0 = none).
@@ -163,10 +189,13 @@ type UpstreamStats struct {
 	// PeakInFlight the most lookups in flight at once, and TurnedAway the
 	// lookups not started because the limit was reached (client misses,
 	// refreshes and whitelist queries).
-	LookupLimit  int          `json:"lookup_limit"`
-	PeakInFlight uint64       `json:"peak_in_flight"`
-	TurnedAway   uint64       `json:"turned_away"`
-	Servers      []ServerInfo `json:"servers"`
+	LookupLimit  int    `json:"lookup_limit"`
+	PeakInFlight uint64 `json:"peak_in_flight"`
+	TurnedAway   uint64 `json:"turned_away"`
+	// Upstreams has one entry per upstream, and Servers one per server of
+	// all of them, both in priority order.
+	Upstreams []UpstreamInfo `json:"upstreams"`
+	Servers   []ServerInfo   `json:"servers"`
 }
 
 // WhitelistStats describes the whitelist resolver.
@@ -329,11 +358,12 @@ func (r *Reporter) Build(reason string) Report {
 		PeakInFlight: c.peakLookups.Load(),
 		TurnedAway:   c.turnedAway.Load(),
 	}
-	if r.src.Servers != nil {
-		rep.Upstream.Servers = r.src.Servers()
+	if r.src.Upstreams != nil {
+		rep.Upstream.Upstreams = r.src.Upstreams()
 	}
-	for _, s := range rep.Upstream.Servers {
-		rep.Upstream.QueriesSent += s.Queries
+	for _, u := range rep.Upstream.Upstreams {
+		rep.Upstream.QueriesSent += u.Queries
+		rep.Upstream.Servers = append(rep.Upstream.Servers, u.Servers...)
 	}
 	if r.src.Whitelist {
 		wq := c.wlQueries.Load()
@@ -400,7 +430,7 @@ func peakText(u UpstreamStats) string {
 }
 
 // labelWidth aligns the labels of the text report.
-const labelWidth = 9
+const labelWidth = 11
 
 // Lines renders a report as text, one log line each. Docker and journald
 // store every output line as its own record, so each line stands alone: it
@@ -486,20 +516,18 @@ func Lines(r Report) []string {
 		"cache avg "+msText(l.CacheAvgMS),
 		"upstream avg "+msText(l.UpstreamAvgMS)+", max "+msText(l.UpstreamMaxMS))
 
-	for i, s := range u.Servers {
-		name := s.Address
-		if s.Name != "" && s.Name != s.Address {
-			name = s.Name + " " + s.Address
+	for i, up := range u.Upstreams {
+		label := fmt.Sprintf("upstream %d", i+1)
+		// With a single server, its line says everything the upstream's
+		// would.
+		if len(up.Servers) == 1 {
+			add(label, serverParts(up.Servers[0])...)
+			continue
 		}
-		add(fmt.Sprintf("server %d", i+1),
-			fmt.Sprintf("%s (%s)", name, s.Protocol),
-			Count(s.Queries)+" queries",
-			"avg "+msText(s.AvgMS)+", max "+msText(s.MaxMS),
-			nonZero("blocked", s.Blocked),
-			nonZero("servfail", s.ServFail),
-			nonZero("errors", s.Errors),
-			nonZero("timeouts", s.Timeouts),
-			nonZero("slow", s.Slow))
+		add(label, upstreamParts(up)...)
+		for k, s := range up.Servers {
+			add(fmt.Sprintf("server %d.%d", i+1, k+1), serverParts(s)...)
+		}
 	}
 	if w := r.Whitelist; w != nil && (w.Queries > 0 || w.Shared > 0) {
 		add("whitelist",
@@ -533,6 +561,42 @@ func Lines(r Report) []string {
 			"blocked "+pctText(iv.BlockedPct))
 	}
 	return lines
+}
+
+// upstreamParts is the line of an upstream with several servers.
+func upstreamParts(u UpstreamInfo) []string {
+	name := u.Name
+	if name == "" && len(u.Servers) > 0 {
+		name = fmt.Sprintf("%s and %d more", u.Servers[0].Address, len(u.Servers)-1)
+	}
+	return []string{
+		fmt.Sprintf("%s (%s)", name, u.Strategy),
+		fmt.Sprintf("%s lookups, %s queries", Count(u.Lookups), Count(u.Queries)),
+		"avg " + msText(u.AvgMS) + ", max " + msText(u.MaxMS),
+		nonZero("blocked", u.Blocked),
+		nonZero("servfail", u.ServFail),
+		nonZero("errors", u.Errors),
+		nonZero("timeouts", u.Timeouts),
+	}
+}
+
+// serverParts is the line of one server. It names the server's upstream, as
+// each line stands alone.
+func serverParts(s ServerInfo) []string {
+	name := s.Address
+	if s.Name != "" && s.Name != s.Address {
+		name = s.Name + " " + s.Address
+	}
+	return []string{
+		fmt.Sprintf("%s (%s)", name, s.Protocol),
+		Count(s.Queries) + " queries",
+		"avg " + msText(s.AvgMS) + ", max " + msText(s.MaxMS),
+		nonZero("blocked", s.Blocked),
+		nonZero("servfail", s.ServFail),
+		nonZero("errors", s.Errors),
+		nonZero("timeouts", s.Timeouts),
+		nonZero("slow", s.Slow),
+	}
 }
 
 // blocked is the number of queries answered with a block.

@@ -395,8 +395,8 @@ func TestTLSPolicy_TemplateExamples(t *testing.T) {
 			lines = append(lines, l)
 		}
 	}
-	if len(lines) != 2 {
-		t.Fatalf("upstream tls examples %q, want the pqc and the pinned one", lines)
+	if all := strings.Join(lines, "\n"); !strings.Contains(all, `profile = "pqc"`) || !strings.Contains(all, "cert_sha256") {
+		t.Fatalf("upstream tls examples %q, want a pqc and a pinned one", lines)
 	}
 	for _, l := range lines {
 		cfg := tlsCfg(t, "[[upstream]]\naddress = \"b.example:853\"\nprotocol = \"dot\"\n"+l+"\n")

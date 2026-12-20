@@ -286,3 +286,69 @@ enabled = false
 		t.Errorf("fastest asks every server: doh=%d dot=%d, want 3 each", dohCalls.Load(), dotCalls.Load())
 	}
 }
+
+// adaptive asks both servers once, then only the one that was faster, and
+// moves to the other when that one fails.
+func TestServers_AdaptiveEndToEnd(t *testing.T) {
+	cd := testutil.SelfSignedCert(t)
+	dohURL, dohCalls, dohFailing := startDoH(t, cd, "192.0.2.1")
+	var dotCalls atomic.Int64
+	dot := testutil.StartDoTServer(t, &tls.Config{Certificates: []tls.Certificate{cd.TLS}}, func(q *dns.Msg) *dns.Msg {
+		dotCalls.Add(1)
+		time.Sleep(300 * time.Millisecond)
+		return answerFor(q, "192.0.2.2")
+	}, nil)
+	port := findFreePort(t)
+	port, warns := serveConfigFile(t, fmt.Sprintf(`
+[[upstream]]
+strategy = "adaptive"
+tls = { verify_certificates = false, cert_sha256 = [%q] }
+servers = [
+  { address = %q, protocol = "dot" },
+  { address = %q, protocol = "doh" },
+]
+
+[upstream_settings]
+timeout_ms = 3000
+bootstrap_dns = ""
+
+[downstream.plain]
+enabled = true
+listen_addresses = ["127.0.0.1"]
+port = %d
+
+[cache]
+enabled = false
+`, pinOf(cd), dot, dohURL, port))
+	for _, w := range warns {
+		if strings.Contains(w, "strategy") {
+			t.Errorf("unexpected warning %q", w)
+		}
+	}
+
+	if r, _ := ask(t, port, "first.example."); firstA(r) != "192.0.2.1" {
+		t.Fatalf("first query: %v, want the faster DoH server's answer", r)
+	}
+	time.Sleep(600 * time.Millisecond) // the DoT server answers too
+	for i := range 10 {
+		if r, _ := ask(t, port, fmt.Sprintf("n%d.example.", i)); firstA(r) != "192.0.2.1" {
+			t.Fatalf("query %d: %v", i, r)
+		}
+	}
+	// The DoT server may be asked once more as a hedge on a busy machine.
+	if dohCalls.Load() != 11 || dotCalls.Load() > 3 {
+		t.Errorf("doh=%d dot=%d, want 11 and about 1", dohCalls.Load(), dotCalls.Load())
+	}
+
+	// A block from the server in use is the upstream's block.
+	if r, _ := ask(t, port, "x.ads.example."); firstA(r) != "0.0.0.0" {
+		t.Errorf("blocked name: %v", r)
+	}
+
+	dohFailing.Store(true)
+	for i := range 3 {
+		if r, _ := ask(t, port, fmt.Sprintf("m%d.example.", i)); r.Rcode != dns.RcodeSuccess || firstA(r) != "192.0.2.2" {
+			t.Fatalf("query %d after DoH failed: %v, want DoT's answer", i, r)
+		}
+	}
+}

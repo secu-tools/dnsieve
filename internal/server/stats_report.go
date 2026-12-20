@@ -32,7 +32,7 @@ func newStatsReporter(h *Handler, c *cache.Cache, cfg *config.Config, logger *lo
 		LookupLimit: cfg.UpstreamSettings.MaxConcurrentLookups,
 	}
 	if h.resolver != nil {
-		src.Servers = h.resolver.Stats
+		src.Upstreams = h.resolver.Stats
 	}
 	return &statsReporter{r: stats.NewReporter(h.stats, src), logger: logger}
 }

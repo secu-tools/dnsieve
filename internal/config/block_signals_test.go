@@ -240,8 +240,8 @@ func TestDefaultConfigContent_LoadsWithBlockSignalDocs(t *testing.T) {
 }
 
 // The generated config sets Quad9 and Cloudflare Security, each as one
-// upstream reached over DoH, then DoT, with explicit block_signals rather
-// than relying on "default".
+// upstream with a DoH and a DoT server, the default strategy, post-quantum TLS
+// and explicit block_signals rather than relying on "default".
 func TestDefaultConfigContent_Upstreams(t *testing.T) {
 	gen, err := loadConfigString(t, uncommentedDefaultConfig())
 	if err != nil {
@@ -256,11 +256,16 @@ func TestDefaultConfigContent_Upstreams(t *testing.T) {
 	}
 	for i, w := range want {
 		u := gen.Upstream[i]
-		if u.Name != w.name || u.StrategyName() != StrategyFailover {
-			t.Errorf("upstream %d: name %q strategy %q, want %q failover", i, u.Name, u.StrategyName(), w.name)
+		if u.Name != w.name || u.StrategyName() != DefaultStrategy {
+			t.Errorf("upstream %d: name %q strategy %q, want %q %q", i, u.Name, u.StrategyName(), w.name, DefaultStrategy)
 		}
 		if s := u.Servers; len(s) != 2 || s[0].Address != w.doh || s[0].Protocol != "doh" || s[1].Address != w.dot || s[1].Protocol != "dot" {
 			t.Errorf("%s: servers %+v, want %s then %s", w.name, s, w.doh, w.dot)
+		}
+		for _, e := range u.Endpoints() {
+			if tls := gen.UpstreamTLS(e); tls.Profile != "pqc" || !tls.Verify() {
+				t.Errorf("%s %s: tls %+v, want pqc with verification", w.name, e.Address, tls)
+			}
 		}
 		if len(u.BlockSignals) == 0 || slices.Contains(u.BlockSignals, "default") {
 			t.Errorf("%s has no explicit block_signals: %v", w.name, u.BlockSignals)

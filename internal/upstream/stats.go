@@ -12,10 +12,10 @@ import (
 	"github.com/secu-tools/dnsieve/internal/stats"
 )
 
-// serverCounters are one upstream's counters for the statistics report.
-// Every query ends in exactly one of answered, blocked, servfail, errors and
+// queryCounters count the queries to one server, or the lookups sent to one
+// upstream, for the statistics report. Every one ends in exactly one of answered, blocked, servfail, errors and
 // timeouts, so their sum is the query count.
-type serverCounters struct {
+type queryCounters struct {
 	answered atomic.Uint64
 	blocked  atomic.Uint64
 	servfail atomic.Uint64
@@ -28,7 +28,7 @@ type serverCounters struct {
 
 // record counts one query and how it ended; slow reports a reply slower
 // than logging.slow_upstream_ms.
-func (s *serverCounters) record(res *Result, elapsed time.Duration, slow bool) {
+func (s *queryCounters) record(res *Result, elapsed time.Duration, slow bool) {
 	switch {
 	case res.Err != nil:
 		// A cancelled query was cut short with the fan-out: no reply in time.
@@ -62,16 +62,42 @@ func (r *Resolver) Upstreams() int {
 	return r.perFanOut
 }
 
-// Stats returns each server's counters, in priority order: the servers of
-// the first upstream, then of the next.
-func (r *Resolver) Stats() []stats.ServerInfo {
-	var out []stats.ServerInfo
-	for _, u := range r.ups {
+// Stats returns the counters of each upstream and its servers, in priority
+// order.
+func (r *Resolver) Stats() []stats.UpstreamInfo {
+	out := make([]stats.UpstreamInfo, len(r.ups))
+	for i, u := range r.ups {
+		out[i] = upstreamInfo(u)
 		for _, srv := range u.servers {
-			out = append(out, serverInfo(u, srv))
+			s := serverInfo(u, srv)
+			s.UpstreamIndex = i
+			out[i].Queries += s.Queries
+			out[i].Servers = append(out[i].Servers, s)
 		}
 	}
 	return out
+}
+
+// upstreamInfo reports the counters of upstream u itself, which count each
+// lookup once, by the answer used, however many of its servers were asked.
+func upstreamInfo(u *upstreamSet) stats.UpstreamInfo {
+	c := &u.stats
+	info := stats.UpstreamInfo{
+		Name:     u.opts.Name,
+		Answered: c.answered.Load(),
+		Blocked:  c.blocked.Load(),
+		ServFail: c.servfail.Load(),
+		Errors:   c.errors.Load(),
+		Timeouts: c.timeouts.Load(),
+		MaxMS:    stats.MS(time.Duration(c.maxNS.Load())),
+	}
+	if len(u.servers) > 1 {
+		info.Strategy = u.opts.Strategy
+	}
+	replies := info.Answered + info.Blocked + info.ServFail
+	info.Lookups = replies + info.Errors + info.Timeouts
+	info.AvgMS = stats.AvgMS(c.totalNS.Load(), replies)
+	return info
 }
 
 // serverInfo reports the counters of server srv of upstream u.

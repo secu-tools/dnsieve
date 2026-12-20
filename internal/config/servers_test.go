@@ -97,7 +97,7 @@ protocol = "doh"
 	}
 
 	single := cfg.Upstream[1].Endpoints()
-	if len(single) != 1 || single[0].Address != "https://dns.quad9.net/dns-query" || cfg.Upstream[1].StrategyName() != StrategyFailover {
+	if len(single) != 1 || single[0].Address != "https://dns.quad9.net/dns-query" || cfg.Upstream[1].StrategyName() != StrategyFastest {
 		t.Errorf("a single-server upstream is its own endpoint: %+v", single)
 	}
 }
@@ -267,4 +267,29 @@ func TestDefaultConfig_NoOtherDefaultTableArrays(t *testing.T) {
 		}
 	}
 	walk("", reflect.ValueOf(DefaultConfig()))
+}
+
+// Every strategy loads from a file and is valid; without one the upstream
+// uses fastest.
+func TestLoad_Strategies(t *testing.T) {
+	for _, st := range []string{"", StrategyFastest, StrategyAdaptive, StrategyFailover, StrategyRoundRobin, StrategyRandom} {
+		line, want := "", StrategyFastest
+		if st != "" {
+			line, want = `strategy = "`+st+`"`, st
+		}
+		cfg := loadTOML(t, `
+[[upstream]]
+`+line+`
+servers = [
+  { address = "a.example:853", protocol = "dot" },
+  { address = "b.example:853", protocol = "dot" },
+]
+`)
+		if warns, errs := cfg.Validate(); len(errs) != 0 || hasMsg(warns, "strategy") {
+			t.Errorf("strategy %q: errors %v warnings %v", st, errs, warns)
+		}
+		if got := cfg.Upstream[0].StrategyName(); got != want {
+			t.Errorf("strategy %q: StrategyName() = %q, want %q", st, got, want)
+		}
+	}
 }

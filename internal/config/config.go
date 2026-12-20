@@ -50,7 +50,7 @@ type UpstreamServer struct {
 	// and Protocol. Name, BlockSignals and Strategy apply to all of them.
 	Servers []UpstreamEndpoint `toml:"servers,omitempty"`
 	// Strategy picks which of Servers answers a query (Strategy* values).
-	// Empty means StrategyFailover.
+	// Empty means DefaultStrategy.
 	Strategy string `toml:"strategy,omitempty"`
 }
 
@@ -72,6 +72,12 @@ const (
 	StrategyRandom = "random"
 	// StrategyFastest asks every healthy server and takes the first answer.
 	StrategyFastest = "fastest"
+	// StrategyAdaptive asks the healthy server that has been answering
+	// fastest, and now and then another one to compare.
+	StrategyAdaptive = "adaptive"
+
+	// DefaultStrategy is used when strategy is not set.
+	DefaultStrategy = StrategyFastest
 )
 
 // maxUpstreamServers bounds the servers of one upstream.
@@ -80,7 +86,7 @@ const maxUpstreamServers = 16
 // StrategyName returns the upstream's strategy, with the default filled in.
 func (u *UpstreamServer) StrategyName() string {
 	if u.Strategy == "" {
-		return StrategyFailover
+		return DefaultStrategy
 	}
 	return u.Strategy
 }
@@ -976,9 +982,9 @@ func (c *Config) validateUpstreams() (warnings []string, errors []string) {
 			}
 		}
 		switch u.Strategy {
-		case "", StrategyFailover, StrategyRoundRobin, StrategyRandom, StrategyFastest:
+		case "", StrategyFailover, StrategyRoundRobin, StrategyRandom, StrategyFastest, StrategyAdaptive:
 		default:
-			errors = append(errors, fmt.Sprintf("%s: unsupported strategy %q (use failover, round_robin, random, or fastest)", label, u.Strategy))
+			errors = append(errors, fmt.Sprintf("%s: unsupported strategy %q (use fastest, adaptive, failover, round_robin, or random)", label, u.Strategy))
 		}
 		if u.Strategy != "" && len(u.Servers) < 2 {
 			warnings = append(warnings, label+": strategy has no effect with a single server")
@@ -1507,16 +1513,23 @@ func DefaultConfigContent() string {
 # =============================================================================
 # Upstream DNS Servers
 # =============================================================================
-# All upstreams are asked at once; if any of them blocks a name, the client
-# gets the blocked reply. More than 3 may slow lookups down.
-# protocol: "doh", "dot" or "udp" (unencrypted).
+# [[upstream]]: one provider. Every provider is asked on each lookup, and if
+# any of them blocks a name, the client gets the blocked reply. More than 3
+# may slow lookups down.
+#
+# servers: addresses of that same provider, with the same filtering. The first
+# usable answer from any of them is the provider's answer.
+#   strategy: "fastest" (ask all at once), "adaptive" (ask the one that has been
+#     fastest), "failover", "round_robin" or "random"
+#   protocol: "doh", "dot" or "udp" (unencrypted)
 #
 # Other providers and advanced settings:
 # docs/configuration.md#upstream-dns-servers
 
 [[upstream]]
 name = "Quad9"
-#strategy = "failover"
+#strategy = "fastest"
+tls = { profile = "pqc" }
 block_signals = ["ede:15", "ede:16", "ede:17", "nxdomain_no_soa"]
 servers = [
   { address = "https://dns.quad9.net/dns-query", protocol = "doh" },
@@ -1525,7 +1538,8 @@ servers = [
 
 [[upstream]]
 name = "Cloudflare Security"
-#strategy = "failover"
+#strategy = "fastest"
+tls = { profile = "pqc" }
 block_signals = ["ede:15", "ede:16", "ede:17", "null_ip", "refused"]
 servers = [
   { address = "https://security.cloudflare-dns.com/dns-query", protocol = "doh" },

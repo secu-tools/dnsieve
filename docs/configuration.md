@@ -44,12 +44,13 @@ provider; it can be reached on
 > over unsigned ones when selecting which answer to return.
 
 At least one `[[upstream]]` is required; DNSieve has none built in. The
-generated config sets Quad9 and Cloudflare Security, each over DoH with DoT
-as failover:
+generated config sets Quad9 and Cloudflare Security, each over DoH and DoT,
+with post-quantum TLS only (the `pqc` [profile](#tls-profiles)):
 
 ```toml
 [[upstream]]
 name = "Quad9"
+tls = { profile = "pqc" }
 block_signals = ["ede:15", "ede:16", "ede:17", "nxdomain_no_soa"]
 servers = [
   { address = "https://dns.quad9.net/dns-query", protocol = "doh" },
@@ -58,6 +59,7 @@ servers = [
 
 [[upstream]]
 name = "Cloudflare Security"
+tls = { profile = "pqc" }
 block_signals = ["ede:15", "ede:16", "ede:17", "null_ip", "refused"]
 servers = [
   { address = "https://security.cloudflare-dns.com/dns-query", protocol = "doh" },
@@ -193,7 +195,7 @@ separate upstreams:
 ```toml
 [[upstream]]
 name = "Cloudflare"
-strategy = "failover"
+strategy = "fastest"
 block_signals = ["ede:15", "ede:16", "ede:17", "null_ip", "refused"]
 servers = [
   { address = "https://security.cloudflare-dns.com/dns-query", protocol = "doh" },
@@ -202,11 +204,11 @@ servers = [
 ```
 
 The upstream is still **one vote** in the block consensus: a block from any
-upstream wins, and an allowed answer needs every upstream. Each query goes
-to **one** of its servers, and that server's answer is the provider's
-answer. Two separate upstreams for the same provider cost two queries per
-lookup; one upstream with two servers costs one, and the second server takes
-over when the first fails.
+upstream wins, and an allowed answer needs every upstream. The first usable
+answer from any of its servers is the provider's answer. `strategy` sets
+which servers a lookup asks. The default, `fastest`, asks all of them at
+once; to send fewer queries, see
+[Reducing upstream queries](#reducing-upstream-queries).
 
 > [!IMPORTANT]
 > Only list servers with the **same filtering** in one upstream. DNSieve
@@ -217,10 +219,11 @@ over when the first fails.
 
 | `strategy` | Queries per lookup | Picks |
 |---|---|---|
-| `failover` (default) | 1 | The first healthy server in the listed order. The next takes over when it fails. |
+| `fastest` (default) | 1 per healthy server | Every healthy server at once; the first usable answer wins. Lowest latency, highest query cost. |
+| `adaptive` | About 1 | The healthy server that has been answering fastest. Close to the latency of `fastest` for far fewer queries. |
+| `failover` | 1 | The first healthy server in the listed order. The next takes over when it fails. |
 | `round_robin` | 1 | The healthy servers in turn, spreading the load. |
 | `random` | 1 | A healthy server picked at random. |
-| `fastest` | 1 per healthy server | Every healthy server at once; the first usable answer wins. Lowest latency, highest query cost. |
 
 Each server sets `address`, `protocol` and optionally `tls`, which overrides
 the upstream's `tls` key by key (and that overrides
@@ -235,6 +238,21 @@ and then. If every server is down, they are tried anyway.
 
 The query log names the server that answered and lists every server asked
 (see [logging](logging.md)); the statistics report counts each server.
+
+### Reducing Upstream Queries
+
+To send fewer queries to a provider with several servers, set its `strategy`
+to one that asks one server per lookup:
+
+| To get | Use |
+|---|---|
+| The lowest latency for about one query per lookup | `adaptive` |
+| A fixed order of preference | `failover` |
+| The load spread across the servers | `round_robin` or `random` |
+
+`fastest` sends a query to every server for each lookup. A slow or failed
+server costs an extra query with any strategy. Cached answers cost none, so
+raising `cache.min_ttl` also reduces queries.
 
 ### Additional Providers
 
@@ -498,7 +516,8 @@ Things to know:
   Upstreams default to `modern`: a server that only speaks TLS 1.2 needs
   `legacy`.
 - If a middlebox breaks the larger post-quantum handshake, set
-  `key_exchange = ["X25519", "P-256", "P-384"]`.
+  `key_exchange = ["X25519", "P-256", "P-384"]`, and remove
+  `tls = { profile = "pqc" }` from the upstreams of the generated config.
 - `dnsieve --speed` shows what each upstream negotiated. Debug logging shows
   every handshake.
 - With TLS 1.2 on, a listener needs a cipher suite that suits its

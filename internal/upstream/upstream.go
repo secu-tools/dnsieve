@@ -98,7 +98,7 @@ type UpstreamOptions struct {
 	// (FanOutResult.BlockedByName).
 	Name string
 	// Strategy picks the server of an upstream with several
-	// (config.Strategy*); "" is config.StrategyFailover.
+	// (config.Strategy*); "" is config.DefaultStrategy.
 	Strategy string
 }
 
@@ -109,7 +109,7 @@ func (o UpstreamOptions) withDefaults() UpstreamOptions {
 		o.Signals = dnsmsg.DefaultBlockSignals()
 	}
 	if o.Strategy == "" {
-		o.Strategy = config.StrategyFailover
+		o.Strategy = config.DefaultStrategy
 	}
 	return o
 }
@@ -426,6 +426,9 @@ func (r *Resolver) attempt(ctx context.Context, idx int, s *server, query *dns.M
 		// address is no longer tracked.
 		r.edns.ProcessResponseCookieOnly(resp, c.String())
 		res.Inspect = u.opts.Signals.Inspect(resp)
+		if track {
+			s.health.rate(elapsed, res.OK())
+		}
 	}
 
 	if r.logger.DebugEnabled() {
@@ -439,7 +442,9 @@ func (r *Resolver) attempt(ctx context.Context, idx int, s *server, query *dns.M
 // resolveUpstream asks upstream idx and writes its Result into results[idx]
 // under mu. A signal is sent on blockDetected if the result is a block.
 func (r *Resolver) resolveUpstream(ctx context.Context, idx int, query *dns.Msg, qname string, results []*Result, mu *sync.Mutex, blockDetected chan<- struct{}) {
+	start := time.Now()
 	res := r.ask(ctx, idx, query, qname)
+	r.ups[idx].stats.record(res, time.Since(start), false)
 
 	mu.Lock()
 	results[idx] = res

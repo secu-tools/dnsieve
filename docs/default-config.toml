@@ -13,16 +13,23 @@
 # =============================================================================
 # Upstream DNS Servers
 # =============================================================================
-# All upstreams are asked at once; if any of them blocks a name, the client
-# gets the blocked reply. More than 3 may slow lookups down.
-# protocol: "doh", "dot" or "udp" (unencrypted).
+# [[upstream]]: one provider. Every provider is asked on each lookup, and if
+# any of them blocks a name, the client gets the blocked reply. More than 3
+# may slow lookups down.
+#
+# servers: addresses of that same provider, with the same filtering. The first
+# usable answer from any of them is the provider's answer.
+#   strategy: "fastest" (ask all at once), "adaptive" (ask the one that has been
+#     fastest), "failover", "round_robin" or "random"
+#   protocol: "doh", "dot" or "udp" (unencrypted)
 #
 # Other providers and advanced settings:
 # docs/configuration.md#upstream-dns-servers
 
 [[upstream]]
 name = "Quad9"
-#strategy = "failover"
+#strategy = "fastest"
+tls = { profile = "pqc" }
 block_signals = ["ede:15", "ede:16", "ede:17", "nxdomain_no_soa"]
 servers = [
   { address = "https://dns.quad9.net/dns-query", protocol = "doh" },
@@ -31,7 +38,8 @@ servers = [
 
 [[upstream]]
 name = "Cloudflare Security"
-#strategy = "failover"
+#strategy = "fastest"
+tls = { profile = "pqc" }
 block_signals = ["ede:15", "ede:16", "ede:17", "null_ip", "refused"]
 servers = [
   { address = "https://security.cloudflare-dns.com/dns-query", protocol = "doh" },

@@ -431,17 +431,19 @@ label, and counters that are 0 are left out:
 
 ```
 INFO  | 2026/12/12 23:11:19 [server] stats ===== DNSieve statistics (shutdown, uptime 3d 4h 12m) =====
-INFO  | 2026/12/12 23:11:19 [server] stats queries  : 125,431 total (0.4/s) | blocked 18,204 (14.5%) | NXDOMAIN 2,301 | SERVFAIL 12
-INFO  | 2026/12/12 23:11:19 [server] stats answers  : cache 86,598 | upstream 17,825 | blocked 18,204 (upstream 15,100, cache 2,804, blacklist 300) | failed 12
-INFO  | 2026/12/12 23:11:19 [server] stats cache    : hit ratio 72.9% (89,402 hits, 33,229 misses) | entries 9,812/10,000 | inserted 41,203 | evicted 4,120 | expired 22,001
-INFO  | 2026/12/12 23:11:19 [server] stats refresh  : started 3,201 | updated 3,150 | skipped 37 | failed 14
-INFO  | 2026/12/12 23:11:19 [server] stats upstream : 33,229 lookups, 66,458 queries sent | 1,204 lookups shared | ~181,212 queries saved | peak 37/4,096 at once
-INFO  | 2026/12/12 23:11:19 [server] stats latency  : avg 18 ms | p50 ~0.04 ms | p95 ~61 ms | p99 ~140 ms | cache avg 0.03 ms | upstream avg 52 ms, max 1,980 ms
-INFO  | 2026/12/12 23:11:19 [server] stats server 1 : https://dns.quad9.net/dns-query (doh) | 33,229 queries | avg 41 ms, max 1,980 ms | blocked 9,102 | timeouts 1
-INFO  | 2026/12/12 23:11:19 [server] stats server 2 : https://security.cloudflare-dns.com/dns-query (doh) | 33,229 queries | avg 38 ms, max 1,204 ms | blocked 6,201
-INFO  | 2026/12/12 23:11:19 [server] stats clients  : udp 120,301 | tcp 210 | dot 4,100 | doh 820
-INFO  | 2026/12/12 23:11:19 [server] stats process  : goroutines 42 | heap 18.4 MB | sys 31.0 MB | go1.27.5
-INFO  | 2026/12/12 23:11:19 [server] stats last 1h  : 1,820 queries (0.5/s) | hit ratio 74.0% | blocked 12.1%
+INFO  | 2026/12/12 23:11:19 [server] stats queries    : 125,431 total (0.4/s) | blocked 18,204 (14.5%) | NXDOMAIN 2,301 | SERVFAIL 12
+INFO  | 2026/12/12 23:11:19 [server] stats answers    : cache 86,598 | upstream 17,825 | blocked 18,204 (upstream 15,100, cache 2,804, blacklist 300) | failed 12
+INFO  | 2026/12/12 23:11:19 [server] stats cache      : hit ratio 72.9% (89,402 hits, 33,229 misses) | entries 9,812/10,000 | inserted 41,203 | evicted 4,120 | expired 22,001
+INFO  | 2026/12/12 23:11:19 [server] stats refresh    : started 3,201 | updated 3,150 | skipped 37 | failed 14
+INFO  | 2026/12/12 23:11:19 [server] stats upstream   : 33,229 lookups, 68,131 queries sent | 1,204 lookups shared | ~181,212 queries saved | peak 37/4,096 at once
+INFO  | 2026/12/12 23:11:19 [server] stats latency    : avg 18 ms | p50 ~0.04 ms | p95 ~61 ms | p99 ~140 ms | cache avg 0.03 ms | upstream avg 52 ms, max 1,980 ms
+INFO  | 2026/12/12 23:11:19 [server] stats upstream 1 : Quad9 (adaptive) | 33,229 lookups, 34,902 queries | avg 39 ms, max 1,980 ms | blocked 9,102 | timeouts 1
+INFO  | 2026/12/12 23:11:19 [server] stats server 1.1 : Quad9 https://dns.quad9.net/dns-query (doh) | 1,675 queries | avg 58 ms, max 1,204 ms | blocked 455
+INFO  | 2026/12/12 23:11:19 [server] stats server 1.2 : Quad9 dns.quad9.net:853 (dot) | 33,227 queries | avg 39 ms, max 1,980 ms | blocked 9,101 | timeouts 4 | slow 310
+INFO  | 2026/12/12 23:11:19 [server] stats upstream 2 : https://security.cloudflare-dns.com/dns-query (doh) | 33,229 queries | avg 38 ms, max 1,204 ms | blocked 6,201
+INFO  | 2026/12/12 23:11:19 [server] stats clients    : udp 120,301 | tcp 210 | dot 4,100 | doh 820
+INFO  | 2026/12/12 23:11:19 [server] stats process    : goroutines 42 | heap 18.4 MB | sys 31.0 MB | go1.27.5
+INFO  | 2026/12/12 23:11:19 [server] stats last 1h    : 1,820 queries (0.5/s) | hit ratio 74.0% | blocked 12.1%
 ```
 
 | Line | What it shows |
@@ -452,7 +454,8 @@ INFO  | 2026/12/12 23:11:19 [server] stats last 1h  : 1,820 queries (0.5/s) | hi
 | `refresh` | Background refreshes (`renew_percent`): started, stored a fresh answer, found the name `now blocked`, `skipped` (answer not cacheable, or the lookup limit was reached), `failed` (no upstream answered), `shared` (joined a client lookup already in flight). |
 | `upstream` | Lookups sent to every upstream (client misses and refreshes) and the upstream queries they made; client misses that shared a lookup already in flight (a refresh that does is counted under `refresh` instead); and an estimate of the upstream queries saved by cache hits and sharing; the most lookups in flight at once, against the [lookup limit](configuration.md#lookup-limit-max_concurrent_lookups); and `turned away`, lookups not started because the limit was reached. |
 | `latency` | Time from receiving a query to having the reply ready, not counting the network time to the client. Percentiles are estimates (within about 20%). |
-| `server N` | Each upstream in priority order: queries, average and slowest reply, and the queries it blocked, answered with SERVFAIL, failed (`errors`), timed out on, or answered slower than `slow_upstream_ms`. |
+| `upstream N` | Each upstream in priority order. With [several servers](configuration.md#several-servers-for-one-provider-servers-strategy): its strategy, the lookups sent to it and the queries its servers got for them, the average and slowest time to its answer, and the lookups it blocked, answered with SERVFAIL, failed (`errors`) or timed out on. Each lookup counts once, by the answer used, however many servers were asked. With a single server, the line has that server's counters instead. |
+| `server N.M` | Server M of upstream N: queries, average and slowest reply, and the queries it blocked, answered with SERVFAIL, failed (`errors`), timed out on, or answered slower than `slow_upstream_ms`. With `fastest`, a block counts for every server that returned it. |
 | `whitelist` | The whitelist resolver, when enabled. |
 | `clients` | Replies by client transport. |
 | `process` | Goroutines and memory in use. |
@@ -485,11 +488,24 @@ JSON outputs get one `stats` event per report instead of the text lines:
               "max_entries": 10000, "inserted": 41203, "evicted": 4120, "expired": 22001, "invalidated": 0},
     "refresh": {"started": 3201, "updated": 3150, "now_blocked": 0, "skipped": 37, "failed": 14, "shared": 0},
     "upstream": {
-      "fan_outs": 33229, "queries_sent": 66458, "shared": 1204, "saved": 181212,
+      "fan_outs": 33229, "queries_sent": 68131, "shared": 1204, "saved": 181212,
       "lookup_limit": 4096, "peak_in_flight": 37, "turned_away": 0,
+      "upstreams": [
+        {"name": "Quad9", "strategy": "adaptive", "lookups": 33229, "queries": 34902, "answered": 24126,
+         "blocked": 9102, "servfail": 0, "errors": 0, "timeouts": 1, "avg_ms": 39.4, "max_ms": 1980.4},
+        {"lookups": 33229, "queries": 33229, "answered": 27028,
+         "blocked": 6201, "servfail": 0, "errors": 0, "timeouts": 0, "avg_ms": 38.1, "max_ms": 1204.2}
+      ],
       "servers": [
-        {"address": "https://dns.quad9.net/dns-query", "protocol": "doh", "queries": 33229, "answered": 24126,
-         "blocked": 9102, "servfail": 0, "errors": 0, "timeouts": 1, "slow": 310, "avg_ms": 41.2, "max_ms": 1980.4}
+        {"upstream_index": 0, "name": "Quad9", "address": "https://dns.quad9.net/dns-query", "protocol": "doh",
+         "queries": 1675, "answered": 1220, "blocked": 455, "servfail": 0, "errors": 0, "timeouts": 0, "slow": 0,
+         "avg_ms": 58.3, "max_ms": 1204.1},
+        {"upstream_index": 0, "name": "Quad9", "address": "dns.quad9.net:853", "protocol": "dot",
+         "queries": 33227, "answered": 24122, "blocked": 9101, "servfail": 0, "errors": 0, "timeouts": 4, "slow": 310,
+         "avg_ms": 39.2, "max_ms": 1980.4},
+        {"upstream_index": 1, "address": "https://security.cloudflare-dns.com/dns-query", "protocol": "doh",
+         "queries": 33229, "answered": 27028, "blocked": 6201, "servfail": 0, "errors": 0, "timeouts": 0, "slow": 122,
+         "avg_ms": 38.1, "max_ms": 1204.2}
       ]
     },
     "latency_ms": {"avg": 18.2, "p50": 0.041, "p95": 61.3, "p99": 140.2, "cache_avg": 0.031,
@@ -502,8 +518,10 @@ JSON outputs get one `stats` event per report instead of the text lines:
 
 `reason` is `shutdown`, `signal` or `interval`. `whitelist` (`queries`,
 `shared`, `errors`, `avg_ms`) is present when the whitelist is enabled, and
-`since_last_report` from the second report on. A server's `name` appears when
-one is configured.
+`since_last_report` from the second report on. `upstreams` has one entry per
+upstream and `servers` one per server; a server's `upstream_index` is the
+zero-based position of its upstream in `upstreams`. `name` appears when one is
+configured, and `strategy` when the upstream has several servers.
 
 ---
 

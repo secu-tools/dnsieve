@@ -304,6 +304,17 @@ func TestFastest_SlowUsableServersHedged(t *testing.T) {
 
 // -- strategies --
 
+// With no strategy set, every healthy server is asked and the first answer
+// wins.
+func TestDefaultStrategy_AsksEveryServer(t *testing.T) {
+	slow, fast := newFake("slow", answerOK, 300*time.Millisecond), newFake("fast", answerOK, 0)
+	r := multiResolver(2*time.Second, []string{""}, []*fakeServer{slow, fast})
+	res, took := timed(r, "x.example.")
+	if res.BestResponse == nil || took >= 300*time.Millisecond {
+		t.Errorf("want the fast server's answer before the slow one's: took %v, %+v", took, res)
+	}
+}
+
 // failover asks only the first server while it is healthy: one query per
 // lookup, not one per server.
 func TestFailover_OneQueryPerLookup(t *testing.T) {
@@ -518,7 +529,7 @@ func TestFastest_SkipsDownServer(t *testing.T) {
 
 // With every server down, they are asked anyway, in order.
 func TestAllServersDown_StillAsked(t *testing.T) {
-	for _, st := range []string{config.StrategyFailover, config.StrategyRoundRobin, config.StrategyRandom, config.StrategyFastest} {
+	for _, st := range []string{config.StrategyFailover, config.StrategyRoundRobin, config.StrategyRandom, config.StrategyFastest, config.StrategyAdaptive} {
 		a, b := newFake("a", answerOK, 0), newFake("b", answerOK, 0)
 		r := multiResolver(time.Second, []string{st}, []*fakeServer{a, b})
 		markDown(r.ups[0].servers[0])
@@ -548,7 +559,7 @@ func TestAllServersFail(t *testing.T) {
 func TestAllServersSilent_BoundedByTimeout(t *testing.T) {
 	const timeout = 400 * time.Millisecond
 	fs := []*fakeServer{newFake("a", failSilent, 0), newFake("b", failSilent, 0), newFake("c", failSilent, 0)}
-	for _, st := range []string{config.StrategyFailover, config.StrategyFastest} {
+	for _, st := range []string{config.StrategyFailover, config.StrategyFastest, config.StrategyAdaptive} {
 		r := multiResolver(timeout, []string{st}, fs)
 		_, took := timed(r, "example.com.")
 		if took > timeout+timingSlack {
@@ -566,7 +577,7 @@ func TestServers_BlockWins(t *testing.T) {
 	cfA := newFake("https://cf.example/dns-query", answerBlock, 0)
 	cfB := newFake("cf.example:853", answerBlock, 0)
 	servers := [][]Client{{cfA, cfB}}
-	r := NewResolverFromServers(servers, []UpstreamOptions{{Name: "Cloudflare"}}, nil, time.Second, quietLogger())
+	r := NewResolverFromServers(servers, []UpstreamOptions{{Name: "Cloudflare", Strategy: config.StrategyFailover}}, nil, time.Second, quietLogger())
 	res, _ := timed(r, "ads.example.")
 	if !res.Blocked || res.BlockedByName != "Cloudflare" || res.BlockedBy != "https://cf.example/dns-query" {
 		t.Errorf("blocked=%v by %q (%q)", res.Blocked, res.BlockedByName, res.BlockedBy)
@@ -633,13 +644,19 @@ func TestNewResolver_Servers(t *testing.T) {
 	if own.MinVersion != 0x0303 {
 		t.Errorf("server 1's own tls (legacy) should override: min version %x", own.MinVersion)
 	}
-	if r.ups[1].opts.Name != "" || r.ups[1].opts.Strategy != config.StrategyFailover {
+	if r.ups[1].opts.Name != "" || r.ups[1].opts.Strategy != config.StrategyFastest {
 		t.Errorf("single-server defaults: %+v", r.ups[1].opts)
 	}
 
 	st := r.Stats()
-	if len(st) != 4 || st[0].Name != "Provider" || st[2].Name != "Provider" || st[3].Name != "" || st[2].Protocol != "udp" {
-		t.Errorf("stats lists every server with its upstream's name: %+v", st)
+	if len(st) != 2 || len(st[0].Servers) != 3 || len(st[1].Servers) != 1 {
+		t.Fatalf("stats lists every upstream with its servers: %+v", st)
+	}
+	if p := st[0]; p.Name != "Provider" || p.Strategy != config.StrategyRoundRobin || p.Servers[2].Name != "Provider" || p.Servers[2].Protocol != "udp" {
+		t.Errorf("first upstream: %+v", p)
+	}
+	if o := st[1]; o.Name != "" || o.Strategy != "" || o.Servers[0].UpstreamIndex != 1 {
+		t.Errorf("single-server upstream: %+v", o)
 	}
 }
 
@@ -652,7 +669,7 @@ func TestServers_Concurrent(t *testing.T) {
 		newFake("c", answerFail, 0),
 		newFake("d", failSilent, 0),
 	}
-	for _, st := range []string{config.StrategyFailover, config.StrategyRoundRobin, config.StrategyRandom, config.StrategyFastest} {
+	for _, st := range []string{config.StrategyFailover, config.StrategyRoundRobin, config.StrategyRandom, config.StrategyFastest, config.StrategyAdaptive} {
 		r := multiResolver(300*time.Millisecond, []string{st, ""}, fs, []*fakeServer{newFake("e", answerOK, 0)})
 		var wg sync.WaitGroup
 		for range 64 {
@@ -672,7 +689,7 @@ func TestServers_Concurrent(t *testing.T) {
 // a cancelled query count as timeouts; a server's error text that only
 // mentions a timeout is an error.
 func TestRecord_TimeoutsByType(t *testing.T) {
-	var c serverCounters
+	var c queryCounters
 	c.record(&Result{Err: fmt.Errorf("read udp: %w", os.ErrDeadlineExceeded)}, time.Second, false)
 	c.record(&Result{Err: fmt.Errorf("query: %w", context.Canceled)}, time.Second, false)
 	c.record(&Result{Err: errors.New("connection refused")}, time.Millisecond, false)

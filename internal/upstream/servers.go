@@ -4,6 +4,7 @@
 package upstream
 
 import (
+	"cmp"
 	"context"
 	"math/rand/v2"
 	"slices"
@@ -37,6 +38,11 @@ const (
 	initialRTO = time.Second
 	// minHedge is the shortest wait before the next server is asked too.
 	minHedge = 50 * time.Millisecond
+	// minScoreStep bounds a score change from below.
+	minScoreStep = 50 * time.Millisecond
+	// compareEvery and compareRun set when adaptive compares servers.
+	compareEvery = 40
+	compareRun   = 2
 	// maxServers bounds the servers of one upstream: the per-lookup server
 	// sets are bitmasks in a uint64.
 	maxServers = 64
@@ -46,7 +52,7 @@ const (
 type server struct {
 	client Client
 	health health
-	stats  serverCounters
+	stats  queryCounters
 }
 
 // health is a server's passive health state.
@@ -59,6 +65,9 @@ type health struct {
 	downUntil time.Time
 	// trial is set while a query tests a server whose cooldown ended.
 	trial bool
+	// score is what adaptive orders servers by, once rated is set.
+	score time.Duration
+	rated bool
 }
 
 // take reports whether the server may be asked at now: it is healthy, or
@@ -112,10 +121,73 @@ func (h *health) answered(rtt time.Duration) {
 	h.fails, h.trial, h.downUntil = 0, false, time.Time{}
 }
 
+// rate updates the server's score with a reply after rtt.
+func (h *health) rate(rtt time.Duration, usable bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	switch {
+	case !h.rated:
+		h.score, h.rated = rtt, true
+		if !usable {
+			h.score += minScoreStep
+		}
+	case !usable:
+		h.penalize()
+	case rtt > h.score:
+		h.score += min(rtt-h.score, h.scoreStep()) / 8
+	default:
+		h.score -= (h.score - rtt) / 4
+	}
+}
+
+// scoreStep bounds one score change.
+func (h *health) scoreStep() time.Duration { return max(h.score, minScoreStep) }
+
+// penalize counts a failure against the score. The caller holds h.mu.
+func (h *health) penalize() {
+	h.score = min(h.score+h.scoreStep()/8, maxCooldown)
+}
+
+// standing is what adaptive orders servers by.
+type standing struct {
+	failing bool // the last query failed
+	rated   bool
+	score   time.Duration
+}
+
+func (h *health) standing() standing {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return standing{failing: h.fails > 0, rated: h.rated, score: h.score}
+}
+
+// compare orders the server to ask first before the others.
+func (a standing) compare(b standing) int {
+	return cmp.Or(
+		falseFirst(a.failing, b.failing),
+		falseFirst(!a.rated, !b.rated),
+		cmp.Compare(a.score, b.score),
+	)
+}
+
+// falseFirst compares two bools, false before true.
+func falseFirst(a, b bool) int {
+	switch {
+	case a == b:
+		return 0
+	case a:
+		return 1
+	}
+	return -1
+}
+
 // failed records a query that got no reply, at now.
 func (h *health) failed(now time.Time) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.rated {
+		h.penalize()
+	}
 	h.fails++
 	h.trial = false
 	if h.fails >= failThreshold {
@@ -145,7 +217,9 @@ func (h *health) hedgeAfter(limit time.Duration) time.Duration {
 type upstreamSet struct {
 	opts    UpstreamOptions
 	servers []*server
-	// next is the round_robin position.
+	stats   queryCounters // of the lookups; each server has its own
+	// next counts lookups: the round_robin position, and when adaptive
+	// compares servers.
 	next atomic.Uint64
 }
 
@@ -201,6 +275,51 @@ func (u *upstreamSet) order(now time.Time) (order []*server, ready int, trials [
 	return order, ready, trials
 }
 
+// rank sorts usable, the servers an adaptive lookup may ask, best first, and
+// returns how many of those after the first to ask along with it.
+func (u *upstreamSet) rank(usable, trials []*server) (compare int) {
+	if len(usable) < 2 {
+		return 0
+	}
+	type ranked struct {
+		s *server
+		standing
+	}
+	rs := make([]ranked, len(usable))
+	for k, s := range usable {
+		rs[k] = ranked{s, s.health.standing()}
+	}
+	slices.SortStableFunc(rs, func(a, b ranked) int { return a.compare(b.standing) })
+
+	var turn *server
+	if c := u.next.Add(1) - 1; c%compareEvery >= compareEvery-compareRun {
+		n := uint64(len(u.servers))
+		for k := range n {
+			s := u.servers[(c/compareEvery+k)%n]
+			if s != rs[0].s && slices.Contains(usable, s) {
+				turn = s
+				break
+			}
+		}
+	}
+	learn := func(r ranked) bool { return !r.rated || r.s == turn || slices.Contains(trials, r.s) }
+
+	out := usable[:0]
+	out = append(out, rs[0].s)
+	for _, r := range rs[1:] {
+		if learn(r) {
+			out = append(out, r.s)
+		}
+	}
+	compare = len(out) - 1
+	for _, r := range rs[1:] {
+		if !learn(r) {
+			out = append(out, r.s)
+		}
+	}
+	return compare
+}
+
 // ask queries upstream i on its servers, as its strategy says, and returns
 // the upstream's result: the first usable reply (Result.OK), or else the
 // most useful failure. Every query ends by ctx's deadline.
@@ -227,19 +346,24 @@ func (r *Resolver) ask(ctx context.Context, i int, query *dns.Msg, qname string)
 	if trials != nil {
 		defer l.releaseUnused(trials)
 	}
-	batch := 1
+	batch, first := 1, 0
+	if u.opts.Strategy == config.StrategyAdaptive {
+		l.compare = u.rank(order[:ready], trials)
+		batch += l.compare
+	}
 	if l.fastest {
 		// Every usable server at once; with none usable, every server.
 		batch = ready
 		if ready == 0 {
 			batch = len(order)
 		}
+		first = batch - 1
 	}
 	for l.launched < batch {
 		l.launch()
 	}
 	defer l.stopHedge()
-	l.armHedge()
+	l.armHedge(order[first])
 	return l.wait()
 }
 
@@ -258,6 +382,9 @@ type serverLookup struct {
 	order             []*server
 	fastest           bool
 	launched, pending int
+	// compare counts the servers after the first that adaptive asked along
+	// with it (see rank).
+	compare int
 
 	// done is buffered for every server, so a query that lost never blocks.
 	done     chan finished
@@ -268,6 +395,7 @@ type serverLookup struct {
 	// while it is armed, else nil.
 	hedge  *time.Timer
 	hedgeC <-chan time.Time
+	hedged *server
 }
 
 // finished is the result of the query to the server at index k of the order.
@@ -290,14 +418,15 @@ func (l *serverLookup) launch() {
 	}()
 }
 
-// armHedge starts the hedge timer for the server launched last, unless every
-// server has been launched.
-func (l *serverLookup) armHedge() {
+// armHedge starts the hedge timer for server s, unless every server has been
+// launched.
+func (l *serverLookup) armHedge(s *server) {
 	l.hedgeC = nil
 	if l.launched == len(l.order) {
 		return
 	}
-	d := l.order[l.launched-1].health.hedgeAfter(l.r.timeout / 2)
+	l.hedged = s
+	d := s.health.hedgeAfter(l.r.timeout / 2)
 	if l.hedge == nil {
 		l.hedge = time.NewTimer(d)
 	} else {
@@ -342,26 +471,27 @@ func (l *serverLookup) wait() *Result {
 			}
 			fallback = betterFailure(fallback, f.res)
 			// An extra server needs no replacement while others are asked.
-			if l.more() && (!l.fastest || l.pending == 0) {
+			extra := l.fastest || f.k > 0 && f.k <= l.compare
+			if l.more() && (!extra || l.pending == 0) {
 				l.launch()
-				l.armHedge()
+				l.armHedge(l.order[l.launched-1])
 			}
 		case <-l.hedgeC:
 			l.hedgeC = nil
 			if l.more() {
 				l.logHedge()
 				l.launch()
-				l.armHedge()
+				l.armHedge(l.order[l.launched-1])
 			}
 		}
 	}
 	return l.result(fallback)
 }
 
-// logHedge logs that the next server is asked because the last one is slow.
+// logHedge logs that the next server is asked because the hedged one is slow.
 func (l *serverLookup) logHedge() {
 	if log := l.r.logger; log.DebugEnabled() {
-		log.Debugf("Upstream[%d] %s slow resolving %s; asking %s too", l.upstream, l.order[l.launched-1].client, l.qname, l.order[l.launched].client)
+		log.Debugf("Upstream[%d] %s slow resolving %s; asking %s too", l.upstream, l.hedged.client, l.qname, l.order[l.launched].client)
 	}
 }
 

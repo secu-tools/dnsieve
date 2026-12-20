@@ -235,7 +235,7 @@ func TestSharedMissMakesOneUpstreamLookup(t *testing.T) {
 		t.Errorf("cache inserts = %d, want 1 (only the first asker caches)", got)
 	}
 
-	rep := stats.NewReporter(h.stats, stats.Sources{Servers: h.resolver.Stats}).Build("test")
+	rep := stats.NewReporter(h.stats, stats.Sources{Upstreams: h.resolver.Stats}).Build("test")
 	if rep.Upstream.FanOuts != 1 || rep.Upstream.Shared != n-1 {
 		t.Errorf("fan-outs=%d shared=%d, want 1 and %d", rep.Upstream.FanOuts, rep.Upstream.Shared, n-1)
 	}

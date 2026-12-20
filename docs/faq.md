@@ -95,8 +95,9 @@ configure more than three.
 - Don't list the same provider twice as separate upstreams (say its DoH and
   DoT addresses): every lookup would query both. List them as
   [several servers of one upstream](configuration.md#several-servers-for-one-provider-servers-strategy)
-  instead; a lookup then queries one of them, and the other takes over when it
-  fails.
+  instead, and set a `strategy`: the default, `fastest`, also queries both.
+  [Reducing upstream queries](configuration.md#reducing-upstream-queries)
+  says which to pick.
 - Keep the [cache](caching.md) on: a cache hit sends no query at all.
 - Keep `blocking.block_all_types` on (the default): once a name is blocked
   for A, AAAA or HTTPS, its other types are answered as blocked without a
