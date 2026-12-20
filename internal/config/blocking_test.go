@@ -20,7 +20,7 @@ func TestDefaultConfig_Blocking(t *testing.T) {
 }
 
 func TestDefaultConfigContent_BlockingMatchesDefaults(t *testing.T) {
-	cfg, err := loadConfigString(t, DefaultConfigContent())
+	cfg, err := loadConfigString(t, uncommentedDefaultConfig())
 	if err != nil {
 		t.Fatalf("load default content: %v", err)
 	}

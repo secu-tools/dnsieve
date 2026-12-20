@@ -147,7 +147,7 @@ func TestDeprecated_DefaultConfigHasNone(t *testing.T) {
 	// (verify_certificates, now in tls tables); then only its old full path
 	// is looked for.
 	current := map[string]bool{}
-	md, err := toml.Decode(content, DefaultConfig())
+	md, err := toml.Decode(uncommentedDefaultConfig(), DefaultConfig())
 	if err != nil {
 		t.Fatal(err)
 	}

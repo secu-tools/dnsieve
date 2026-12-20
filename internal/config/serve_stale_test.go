@@ -74,7 +74,7 @@ func TestServeStale_OmittedKeys(t *testing.T) {
 }
 
 func TestServeStale_GeneratedFile(t *testing.T) {
-	gen, err := loadConfigString(t, DefaultConfigContent())
+	gen, err := loadConfigString(t, uncommentedDefaultConfig())
 	if err != nil {
 		t.Fatalf("load generated: %v", err)
 	}

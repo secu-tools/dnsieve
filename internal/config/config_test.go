@@ -640,7 +640,7 @@ func TestDefaultConfig_CookiesDefaultIsReoriginate(t *testing.T) {
 
 func TestDefaultConfigContent_CookiesModeIsReoriginate(t *testing.T) {
 	content := DefaultConfigContent()
-	// The generated config file must set cookies mode to "reoriginate", not "strip".
+	// The generated config file must show cookies mode as "reoriginate", not "strip".
 	if !strings.Contains(content, "mode = \"reoriginate\"") {
 		t.Error("DefaultConfigContent must contain mode = \"reoriginate\" for [privacy.cookies]")
 	}

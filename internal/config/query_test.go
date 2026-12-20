@@ -116,11 +116,11 @@ func TestForwarded_CanonicalHeader(t *testing.T) {
 	}
 }
 
-// The generated file sets every new key to its default, and a file without
+// The generated file shows every new key at its default, and a file without
 // the new sections gets the defaults too.
 func TestGeneratedFile_QuerySettings(t *testing.T) {
 	def := DefaultConfig()
-	gen, err := loadConfigString(t, DefaultConfigContent())
+	gen, err := loadConfigString(t, uncommentedDefaultConfig())
 	if err != nil {
 		t.Fatalf("load generated: %v", err)
 	}

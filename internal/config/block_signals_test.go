@@ -238,7 +238,7 @@ func TestDefaultConfigContent_LoadsWithBlockSignalDocs(t *testing.T) {
 // The default upstreams and the generated config set the same explicit
 // block_signals rather than relying on "default".
 func TestDefaultUpstreams_ExplicitBlockSignals(t *testing.T) {
-	gen, err := loadConfigString(t, DefaultConfigContent())
+	gen, err := loadConfigString(t, uncommentedDefaultConfig())
 	if err != nil {
 		t.Fatalf("load generated config: %v", err)
 	}

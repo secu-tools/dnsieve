@@ -54,7 +54,7 @@ func TestTLSPolicy_Defaults(t *testing.T) {
 	if !cfg.UpstreamSettings.TLS.Verify() || !cfg.WhitelistTLS().Verify() || len(cfg.UpstreamSettings.TLS.CertSHA256) != 0 {
 		t.Errorf("default upstream tls %+v, want verification on and no pins", cfg.UpstreamSettings.TLS)
 	}
-	gen, err := loadConfigString(t, DefaultConfigContent())
+	gen, err := loadConfigString(t, uncommentedDefaultConfig())
 	if err != nil {
 		t.Fatal(err)
 	}

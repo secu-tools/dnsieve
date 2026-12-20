@@ -117,10 +117,10 @@ func TestSecurity_AccessControlValidation(t *testing.T) {
 	}
 }
 
-// The generated config file carries every new setting with its default, so
-// a loaded generated file equals DefaultConfig for them.
+// The generated config file shows every new setting at its default, so the
+// file with them uncommented equals DefaultConfig.
 func TestSecurity_GeneratedFileHasNewSettings(t *testing.T) {
-	gen, err := loadConfigString(t, DefaultConfigContent())
+	gen, err := loadConfigString(t, uncommentedDefaultConfig())
 	if err != nil {
 		t.Fatalf("load generated: %v", err)
 	}

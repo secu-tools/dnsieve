@@ -25,7 +25,7 @@ func TestDefaultConfig_TTLSettings(t *testing.T) {
 }
 
 func TestDefaultConfigContent_TTLSettingsMatchDefaults(t *testing.T) {
-	cfg, err := loadConfigString(t, DefaultConfigContent())
+	cfg, err := loadConfigString(t, uncommentedDefaultConfig())
 	if err != nil {
 		t.Fatalf("load default content: %v", err)
 	}

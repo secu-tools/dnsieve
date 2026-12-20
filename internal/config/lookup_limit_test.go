@@ -19,7 +19,7 @@ func TestMaxConcurrentLookups_Default(t *testing.T) {
 	if got := cfg.UpstreamSettings.MaxConcurrentLookups; got != 4096 {
 		t.Errorf("omitted key = %d, want 4096", got)
 	}
-	gen, err := loadConfigString(t, DefaultConfigContent())
+	gen, err := loadConfigString(t, uncommentedDefaultConfig())
 	if err != nil {
 		t.Fatalf("load generated: %v", err)
 	}
