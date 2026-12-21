@@ -894,7 +894,7 @@ func validateUpstreamName(label string, u *UpstreamServer) []string {
 	name := strings.TrimSpace(u.Name)
 	switch {
 	case u.Name != "" && name == "":
-		return []string{fmt.Sprintf("%s: name is blank; remove it to use the host", label)}
+		return []string{fmt.Sprintf("%s: name is blank; remove it to use the address", label)}
 	case len(name) > maxUpstreamNameLen:
 		return []string{fmt.Sprintf("%s: name is %d bytes, must be at most %d", label, len(name), maxUpstreamNameLen)}
 	case !utf8.ValidString(name) || strings.IndexFunc(name, unicode.IsControl) >= 0:

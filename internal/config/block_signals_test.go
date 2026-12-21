@@ -308,7 +308,7 @@ func TestValidate_UpstreamName(t *testing.T) {
 		{"Home filter (DoT)", ""},
 		{"Filtre \u00e9cole", ""}, // UTF-8 is allowed in EDE text
 		{strings.Repeat("n", maxUpstreamNameLen), ""},
-		{"   ", "name is blank"},
+		{"   ", "name is blank; remove it to use the address"},
 		{strings.Repeat("n", maxUpstreamNameLen+1), "must be at most 64"},
 		{"Next\nDNS", "without control characters"},
 		{"Next\x00DNS", "without control characters"},
