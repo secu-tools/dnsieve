@@ -20,6 +20,14 @@ strictest outcome. There are no lists to download or refresh, and combining
 providers gives complementary coverage. An optional local blacklist
 (disabled by default) covers domains your upstreams miss.
 
+<div align="center">
+
+Watch the introduction video:
+
+[<img src="docs/images/intro-video.png" alt="Watch the DNSieve introduction video on YouTube" width="560">](https://youtu.be/gevc7T5DPrU)
+
+</div>
+
 > [!TIP]
 > Fanning out to all upstreams adds a little latency versus a single
 > resolver. Use 2-3 fast upstream servers for best results.
@@ -64,6 +72,14 @@ the block rules in [Block Detection](docs/protocol.md#block-detection).
 - Builds for Linux, Windows, macOS and OpenWRT (amd64/arm64), IPv4 and IPv6
 
 ## Quick Start
+
+<div align="center">
+
+Watch the setup video:
+
+[<img src="docs/images/setup-video.png" alt="Watch the DNSieve setup video on YouTube" width="560">](https://youtu.be/T7wVR_Us5Vs)
+
+</div>
 
 ### Docker
 
