@@ -1274,6 +1274,9 @@ func TestKeyDomain(t *testing.T) {
 		{"example.com./A/IN", "example.com."},
 		{"example.com./A/IN/CD", "example.com."},
 		{"example.com./A/IN/ECS=8.8.4.0/24", "example.com."},
+		{"0/25.2.0.192.in-addr.arpa./PTR/IN", "0/25.2.0.192.in-addr.arpa."},
+		{"/a./b.example./*/IN/ECS=2001:db8::/56", "/a./b.example."},
+		{"./NS/IN", "."},
 		{"example.com.", "example.com."},
 		{"", ""},
 	}

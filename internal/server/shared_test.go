@@ -332,7 +332,7 @@ func TestSharingNeedsTheSameQuestion(t *testing.T) {
 func TestRefreshJoinsClientLookup(t *testing.T) {
 	up := newGatedClient("up")
 	h, _ := sharedTestHandler(t, nil, up)
-	refresh := h.refreshFunc(2 * time.Second)
+	refresh := h.refreshFunc()
 
 	q := makeQuery("refresh.example.com.", dns.TypeA)
 	key := h.gate.key(q)
@@ -508,7 +508,7 @@ func TestSharedLookupStoredBeforeHandedOver(t *testing.T) {
 func TestClientJoinsRefreshLookup(t *testing.T) {
 	up := newGatedClient("up")
 	h, c := sharedTestHandler(t, nil, up)
-	refresh := h.refreshFunc(2 * time.Second)
+	refresh := h.refreshFunc()
 	q := makeQuery("joinrefresh.example.com.", dns.TypeA)
 	key := h.gate.key(q)
 

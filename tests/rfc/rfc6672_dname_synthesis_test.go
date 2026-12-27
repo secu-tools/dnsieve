@@ -6,75 +6,53 @@
 package rfc
 
 import (
-	"context"
-	"strings"
 	"testing"
-	"time"
 
 	"codeberg.org/miekg/dns"
 )
 
 // -- RFC 6672: DNAME Redirection --
 
-// TestRFC6672_DNAME_Response tests that querying a real DNAME record returns
-// both the DNAME and a synthetic CNAME in the answer section.
-func TestRFC6672_DNAME_Response(t *testing.T) {
-	// dname.example.com is not guaranteed to exist, so we test against
-	// a known DNAME-using zone. ip6.arpa has DNAME records in places.
-	// Alternatively, we just test the protocol behavior.
+const (
+	dname      = "old.example. 300 IN DNAME new.example."
+	dnameCNAME = "www.old.example. 300 IN CNAME www.new.example."
+	dnameHost  = "www.new.example. 300 IN A 192.0.2.7"
+)
 
-	// Use a well-known DNAME:  status.nic.cz has DNAME records
-	// Actually, let's just query something that's widely known to use DNAME.
-	// We'll try with 2.0.192.in-addr.arpa which sometimes delegates via DNAME.
-	query := makeQuery("example.com.", dns.TypeDNAME)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	resp, _, err := new(dns.Client).Exchange(ctx, query, "udp", "8.8.8.8:53")
-	if err != nil {
-		t.Fatalf("DNAME query: %v", err)
+// TestRFC6672_S3_1_CNAMESynthesis: a DNAME comes with the CNAME it implies for
+// the name asked, with the DNAME's TTL. DNSieve adds it when the upstream did
+// not, and does not repeat it when it did.
+func TestRFC6672_S3_1_CNAMESynthesis(t *testing.T) {
+	t.Parallel()
+	for name, sent := range map[string][]string{
+		"upstream without CNAME": {dname, dnameHost},
+		"upstream with CNAME":    {dname, dnameCNAME, dnameHost},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			addr, _ := startProxy(t, answers(sent...), nil)
+			for range 2 {
+				m := exchange(t, "udp", addr, makeQuery("www.old.example.", dns.TypeA))
+				got := map[string]uint32{}
+				for _, rr := range m.Answer {
+					got[rr.Header().Name+" "+rr.Data().String()] = rr.Header().TTL
+				}
+				if len(m.Answer) != 3 || len(got) != 3 {
+					t.Fatalf("answer %v, want the DNAME, its CNAME and the address", m.Answer)
+				}
+				ttl, ok := got["www.old.example. www.new.example."]
+				if !ok || ttl != got["old.example. new.example."] {
+					t.Errorf("answer %v, want a CNAME to www.new.example. with the DNAME's TTL", m.Answer)
+				}
+			}
+		})
 	}
-
-	// Check for DNAME in the response
-	for _, rr := range resp.Answer {
-		if dname, ok := rr.(*dns.DNAME); ok {
-			t.Logf("RFC 6672: DNAME record found: %s -> %s", dname.Header().Name, dname.Target)
-			return
-		}
-	}
-	t.Logf("RFC 6672: no DNAME record for example.com (rcode=%s)", dns.RcodeToString[resp.Rcode])
 }
 
-// TestRFC6672_DNAME_CNAMESynthesis tests that when a DNAME match occurs,
-// the response includes a synthesized CNAME.
-func TestRFC6672_DNAME_CNAMESynthesis(t *testing.T) {
-	// This test constructs a scenario where we would expect CNAME synthesis.
-	// We use the internal SynthesizeDNAME function via unit tests in internal/edns.
-	// For the RFC test suite, we verify the protocol-level behavior.
-
-	// Try querying a subdomain of a known DNAME zone
-	// grade.ip6.arpa uses DNAME in some cases
-	query := makeQuery("example.com.", dns.TypeA)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	resp, _, err := new(dns.Client).Exchange(ctx, query, "udp", "8.8.8.8:53")
-	if err != nil {
-		t.Fatalf("query: %v", err)
-	}
-
-	// Look for any CNAME chains in the answer
-	for _, rr := range resp.Answer {
-		if cname, ok := rr.(*dns.CNAME); ok {
-			t.Logf("RFC 6672: CNAME in answer: %s -> %s",
-				strings.TrimSuffix(cname.Header().Name, "."),
-				strings.TrimSuffix(cname.Target, "."))
-		}
-	}
-
-	if resp.Rcode != dns.RcodeSuccess {
-		t.Logf("RFC 6672: rcode=%s (not all queries trigger DNAME)", dns.RcodeToString[resp.Rcode])
-	}
+// TestRFC6672_S2_3_OwnerIsNotRedirected: the owner of the DNAME itself is not
+// redirected.
+func TestRFC6672_S2_3_OwnerIsNotRedirected(t *testing.T) {
+	t.Parallel()
+	addr, _ := startProxy(t, answers(dname), nil)
+	wantAnswer(t, exchange(t, "udp", addr, makeQuery("old.example.", dns.TypeDNAME)), dname)
 }

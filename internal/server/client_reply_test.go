@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	neturl "net/url"
+	"strings"
 	"sync"
 	"testing"
 
@@ -640,5 +641,146 @@ func TestDoH_VaryAcceptOnEveryReply(t *testing.T) {
 		if got := w.Result().Header.Get("Vary"); got != "Accept" {
 			t.Errorf("%s: Vary=%q, want Accept", tc.label, got)
 		}
+	}
+}
+
+// --- NSID in forward mode ---
+
+// TestNSIDForward_OnlyToClientsThatAsk: an upstream's NSID is cached with the
+// answer, and must not reach a client that did not request it (RFC 5001 s2.2).
+func TestNSIDForward_OnlyToClientsThatAsk(t *testing.T) {
+	up := &recordingUpstream{answer: func(q *dns.Msg) *dns.Msg {
+		resp := signedAnswer(q)
+		resp.UDPSize = 1232
+		resp.Pseudo = append(resp.Pseudo, &dns.NSID{Nsid: "6e31"})
+		return resp
+	}}
+	h := newRecordingHandler(t, func(c *config.Config) { c.Privacy.NSID.Mode = "forward" }, up)
+
+	ask := func(wantsNSID bool) []string {
+		t.Helper()
+		q := makeQuery("nsid.example.com", dns.TypeA)
+		q.UDPSize = 1232
+		if wantsNSID {
+			q.Pseudo = append(q.Pseudo, &dns.NSID{})
+		}
+		_, resp := dohPost(t, h, q)
+		_, vals := nsidCount(resp)
+		return vals
+	}
+
+	if vals := ask(true); len(vals) != 1 || vals[0] != "6e31" {
+		t.Errorf("client that asked: NSID options = %v, want [6e31]", vals)
+	}
+	if vals := ask(false); len(vals) != 0 {
+		t.Errorf("client that did not ask: NSID options = %v, want none", vals)
+	}
+	if vals := ask(true); len(vals) != 1 || vals[0] != "6e31" {
+		t.Errorf("cache hit for a client that asked: NSID options = %v, want [6e31]", vals)
+	}
+	if n := len(up.sent()); n != 1 {
+		t.Fatalf("upstream asked %d times, want 1 (the others from cache)", n)
+	}
+}
+
+// --- Internationalized names in the JSON API ---
+
+// TestJSONParams_UnicodeName: an internationalized ?name= is asked in its
+// A-label form (RFC 5891 s3.2), and shares the cache entry of that form.
+func TestJSONParams_UnicodeName(t *testing.T) {
+	for _, tc := range []struct{ name, want string }{
+		{"m\u00fcnchen.de", "xn--mnchen-3ya.de."},
+		{"M\u00dcNCHEN.DE.", "xn--mnchen-3ya.de."},
+		{"mu\u0308nchen.de", "xn--mnchen-3ya.de."},     // u and a combining diaeresis
+		{"m\u00fcnchen\u3002de", "xn--mnchen-3ya.de."}, // ideographic full stop
+		{"_dmarc.m\u00fcnchen.de", "_dmarc.xn--mnchen-3ya.de."},
+		{"fa\u00df.de", "xn--fa-hia.de."},                                // sharp s, kept by IDNA 2008
+		{"-\u00fc.\u00fc-.example", "xn----eha.xn----dha.example."},      // only registration forbids these hyphens
+		{"-a.r3---sn.m\u00fcnchen.de", "-a.r3---sn.xn--mnchen-3ya.de."},  // ASCII labels, as typed
+		{"_dmarc.\u05d0\u05d1.example", "_dmarc.xn--4dbc.example."},      // beside a right-to-left label
+		{"\u0915\u094d\u200d\u0937.example", "xn--11b2ezcw70k.example."}, // a joiner after a virama
+		{"l\u00b7l.example", "xn--ll-0ea.example."},                      // allowed on lookup
+		{"\u4f8b\u3048.\u30c6\u30b9\u30c8", "xn--r8jz45g.xn--zckzah."},
+		// ASCII names are asked as typed.
+		{"xn--mnchen-3ya.de", "xn--mnchen-3ya.de."},
+		{"_dmarc.Example.COM", "_dmarc.Example.COM."},
+	} {
+		up := &recordingUpstream{answer: signedAnswer}
+		h := newRecordingHandler(t, nil, up)
+		jr := dohJSON(t, h, "type=A&name="+neturl.QueryEscape(tc.name))
+		sent := up.sent()
+		if len(sent) != 1 || sent[0].Question[0].Header().Name != tc.want {
+			t.Errorf("%+q: upstream asked %v, want %s once", tc.name, sent, tc.want)
+			continue
+		}
+		if len(jr.Question) != 1 || jr.Question[0].Name != tc.want || len(jr.Answer) == 0 {
+			t.Errorf("%+q: reply %+v, want an answer to %s", tc.name, jr, tc.want)
+		}
+		dohJSON(t, h, "type=A&name="+strings.TrimSuffix(tc.want, "."))
+		if n := len(up.sent()); n != 1 {
+			t.Errorf("%+q: upstream asked %d times, want 1 (the ASCII form from cache)", tc.name, n)
+		}
+	}
+}
+
+// TestJSONParams_InvalidUnicodeName: a name with a label that must not be
+// looked up (RFC 5891 s5.4) gets HTTP 400.
+func TestJSONParams_InvalidUnicodeName(t *testing.T) {
+	for _, name := range []string{
+		"a\ufffd.example",                         // not allowed in a name
+		"\xff.example",                            // not UTF-8
+		"i\u2764.example",                         // a symbol
+		"\U0001f4a9.example",                      // an emoji
+		"\u0628\u0640\u0628.example",              // Arabic tatweel (RFC 5892 s2.6)
+		"\u1100.example",                          // conjoining Hangul Jamo (RFC 5892 s2.9)
+		"a\u20d0.example",                         // a mark for symbols (RFC 5892 s2.4)
+		"ab--\u00fc.example",                      // "--" in the third and fourth positions
+		"a\u00adb--\u00fc.example",                // the same once mapped
+		"\u0301a.example",                         // a combining mark first
+		"a\u200db.example",                        // a joiner out of context
+		"a\u05d0.example",                         // mixed direction (RFC 5893)
+		"a\u0870b.example",                        // the same, with a newer letter
+		"\u05d01\u0661.example",                   // both kinds of digit (RFC 5893)
+		"a_\u00fc.example",                        // an underscore in a Unicode label
+		"a/\u00fc.example",                        // a slash in one
+		"\u00ad.example",                          // maps to nothing
+		"xn--zz\u00fc.example",                    // a malformed A-label
+		strings.Repeat("\u00fc", 64) + ".example", // label over 63 characters
+		strings.Repeat("\u00fc.", 600) + "example",
+		strings.Repeat("\u00fc", 100000),
+	} {
+		_, status, _ := buildQueryFromJSONParams(neturl.Values{"name": {name}})
+		if status != http.StatusBadRequest {
+			t.Errorf("%+.20q: status %d, want 400", name, status)
+		}
+	}
+}
+
+// TestJSONReply_ClientSpelling: every JSON reply spells the queried name as its
+// client did, in the question and as a record's owner, when the answer was
+// cached for another spelling too (RFC 4343). Other names are left alone.
+func TestJSONReply_ClientSpelling(t *testing.T) {
+	up := &recordingUpstream{answer: func(q *dns.Msg) *dns.Msg {
+		resp := dnsmsg.NewReply(q)
+		resp.RecursionAvailable = true
+		resp.Answer = []dns.RR{
+			&dns.CNAME{Hdr: dns.Header{Name: q.Question[0].Header().Name, Class: dns.ClassINET, TTL: 300}, CNAME: rdata.CNAME{Target: "Host.Example.NET."}},
+			&dns.A{Hdr: dns.Header{Name: "Host.Example.NET.", Class: dns.ClassINET, TTL: 300}, A: rdata.A{Addr: netip.MustParseAddr("192.0.2.1")}},
+		}
+		return resp
+	}}
+	h := newRecordingHandler(t, nil, up)
+	for _, name := range []string{"WWW.example.com", "www.example.com", "Www.Example.Com."} {
+		want := strings.TrimSuffix(name, ".") + "."
+		jr := dohJSON(t, h, "type=A&name="+name)
+		if len(jr.Question) != 1 || jr.Question[0].Name != want {
+			t.Errorf("%s: question %+v, want %s", name, jr.Question, want)
+		}
+		if len(jr.Answer) != 2 || jr.Answer[0].Name != want || jr.Answer[1].Name != "Host.Example.NET." {
+			t.Errorf("%s: answer %+v, want owners %s and Host.Example.NET.", name, jr.Answer, want)
+		}
+	}
+	if n := len(up.sent()); n != 1 {
+		t.Fatalf("upstream asked %d times, want 1 (the others from cache)", n)
 	}
 }

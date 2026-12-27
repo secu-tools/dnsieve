@@ -6,78 +6,53 @@
 package rfc
 
 import (
-	"context"
+	"fmt"
+	"strings"
 	"testing"
-	"time"
 
 	"codeberg.org/miekg/dns"
+
+	"github.com/secu-tools/dnsieve/internal/config"
+	"github.com/secu-tools/dnsieve/internal/testutil"
 )
 
 // -- RFC 9461/9462: Discovery of Designated Resolvers (DDR) --
+//
+// The target name and the rest of resolver.arpa: see the RFC 9462 tests in
+// rfc6303_6761_local_zones_test.go.
 
-// TestRFC9461_DDR_Query tests querying _dns.resolver.arpa SVCB to discover
-// encrypted resolvers per RFC 9461.
-func TestRFC9461_DDR_Query(t *testing.T) {
-	query := makeQuery("_dns.resolver.arpa.", dns.TypeSVCB)
-
-	servers := []struct {
-		name    string
-		address string
-	}{
-		{"Cloudflare", "1.1.1.1:53"},
-		{"Google", "8.8.8.8:53"},
-	}
-
-	for _, srv := range servers {
-		t.Run(srv.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-
-			resp, _, err := new(dns.Client).Exchange(ctx, query, "udp", srv.address)
-			if err != nil {
-				t.Fatalf("DDR query to %s: %v", srv.name, err)
-			}
-
-			if resp.Rcode == dns.RcodeNameError {
-				t.Logf("RFC 9461: %s returned NXDOMAIN (DDR not supported)", srv.name)
-				return
-			}
-			if resp.Rcode != dns.RcodeSuccess {
-				t.Logf("RFC 9461: %s returned rcode=%s", srv.name, dns.RcodeToString[resp.Rcode])
-				return
-			}
-
-			for _, rr := range resp.Answer {
-				if svcb, ok := rr.(*dns.SVCB); ok {
-					t.Logf("RFC 9461: %s SVCB priority=%d target=%s",
-						srv.name, svcb.Priority, svcb.Target)
-				}
-			}
-
-			if len(resp.Answer) == 0 {
-				t.Logf("RFC 9461: %s returned NOERROR with 0 answers", srv.name)
-			}
-		})
-	}
-}
-
-// TestRFC9461_DDR_WrongType verifies that DDR queries with non-SVCB type
-// don't return SVCB records.
-func TestRFC9461_DDR_WrongType(t *testing.T) {
-	query := makeQuery("_dns.resolver.arpa.", dns.TypeA)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	resp, _, err := new(dns.Client).Exchange(ctx, query, "udp", "1.1.1.1:53")
-	if err != nil {
-		t.Fatalf("DDR A query: %v", err)
-	}
-
-	for _, rr := range resp.Answer {
-		if _, ok := rr.(*dns.SVCB); ok {
-			t.Error("RFC 9461: A query for _dns.resolver.arpa should not return SVCB")
+// TestRFC9461_DesignatedResolvers: the DoT and DoH listeners are advertised with
+// their alpn and port, and DoH with its path (RFC 9461 sections 4 and 5).
+func TestRFC9461_DesignatedResolvers(t *testing.T) {
+	t.Parallel()
+	cert := testutil.SelfSignedCert(t)
+	dotPort, dohPort := testutil.FreePort(t), testutil.FreePort(t)
+	addr, _ := startProxy(t, nxdomain, func(c *config.Config) {
+		c.DDR = config.DDRConfig{Enabled: true, Hostname: "dns.example.net"}
+		c.Downstream.TLS.CertBase64, c.Downstream.TLS.KeyBase64 = cert.CertB64, cert.KeyB64
+		c.Downstream.DoT.Enabled, c.Downstream.DoT.Port = true, dotPort
+		c.Downstream.DoT.ListenAddresses = []string{"127.0.0.1"}
+		c.Downstream.DoH.Enabled, c.Downstream.DoH.Port = true, dohPort
+		c.Downstream.DoH.ListenAddresses = []string{"127.0.0.1"}
+		c.Downstream.DoH.UsePlaintextHTTP = false
+	})
+	m := exchange(t, "udp", addr, ednsQuery("_dns.resolver.arpa.", dns.TypeSVCB))
+	found := map[string]bool{}
+	for _, rr := range m.Answer {
+		s, ok := rr.(*dns.SVCB)
+		if !ok || s.Priority == 0 || s.Target != "dns.example.net." {
+			t.Errorf("record %v, want a service record for dns.example.net.", rr)
+			continue
+		}
+		text := s.String()
+		switch {
+		case strings.Contains(text, `alpn="dot"`):
+			found["dot"] = strings.Contains(text, fmt.Sprintf(`port="%d"`, dotPort))
+		case strings.Contains(text, "h2"):
+			found["doh"] = strings.Contains(text, fmt.Sprintf(`port="%d"`, dohPort)) && strings.Contains(text, `dohpath="/dns-query{?dns}"`)
 		}
 	}
-	t.Logf("RFC 9461: A query rcode=%s answers=%d", dns.RcodeToString[resp.Rcode], len(resp.Answer))
+	if len(m.Answer) != 2 || !found["dot"] || !found["doh"] {
+		t.Errorf("answer %v, want DoT on port %d and DoH on port %d with its path", m.Answer, dotPort, dohPort)
+	}
 }

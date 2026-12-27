@@ -734,3 +734,39 @@ func TestDoHClient_DoesNotFollowRedirects(t *testing.T) {
 		}
 	}
 }
+
+// TestDoHClient_Age: the seconds an HTTP cache held the reply come off its TTLs
+// (RFC 8484 section 5.1). dnsieve-cfw checks the same values.
+func TestDoHClient_Age(t *testing.T) {
+	for _, tc := range []struct {
+		age  string
+		want uint32
+	}{
+		{"", 300}, {"0", 300}, {"240", 60}, {" 240 ", 60}, {"240, 10", 60}, {"300", 0}, {"500", 0},
+		{"99999999999999999999", 0}, {"-5", 300}, {"+5", 300}, {"1.5", 300}, {"soon", 300}, {", 240", 300},
+	} {
+		t.Run(tc.age, func(t *testing.T) {
+			query := dnsutil.SetQuestion(new(dns.Msg), "example.com.", dns.TypeA)
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/dns-message")
+				if tc.age != "" {
+					w.Header().Set("Age", tc.age)
+				}
+				_, _ = w.Write(makeDNSResponseBytes(t, query))
+			}))
+			defer srv.Close()
+			client, err := NewDoHClient(srv.URL+"/dns-query", TLSOptions{SkipVerify: true}, "auto", resolveDisabled, 10, nil)
+			if err != nil {
+				t.Fatalf("NewDoHClient: %v", err)
+			}
+			client.httpClient = srv.Client()
+			resp, err := client.Query(context.Background(), query)
+			if err != nil {
+				t.Fatalf("Query: %v", err)
+			}
+			if got := resp.Answer[0].Header().TTL; got != tc.want {
+				t.Errorf("Age %q: TTL %d, want %d", tc.age, got, tc.want)
+			}
+		})
+	}
+}

@@ -28,6 +28,9 @@ func TestServeStale_DefaultsOnWithRFCTimers(t *testing.T) {
 		t.Errorf("defaults = max_age %d, ttl %d, recheck %d, client timeout %d; want 86400, 30, 30, 1800",
 			c.StaleMaxAge, c.StaleTTL, c.StaleRecheck, c.StaleClientTimeoutMS)
 	}
+	if c.FailureTTL != 2 {
+		t.Errorf("failure_ttl = %d, want 2", c.FailureTTL)
+	}
 }
 
 // A config that leaves serve-stale out gets the defaults, except one that
@@ -106,6 +109,11 @@ func TestServeStale_Validation(t *testing.T) {
 		// RFC 2308 section 7 via RFC 8767 section 6: at most 5 minutes.
 		{name: "recheck over 5 min", edit: func(c *CacheConfig) { c.StaleRecheck = 301 }, wantErr: "stale_recheck=301"},
 		{name: "recheck below rfc", edit: func(c *CacheConfig) { c.StaleRecheck = 10 }, wantWrn: "stale_recheck=10"},
+		// RFC 9520 section 3.2: at least 1 second, at most 5 minutes.
+		{name: "failure 0", edit: func(c *CacheConfig) { c.FailureTTL = 0 }, wantErr: "failure_ttl=0"},
+		{name: "failure 5 min", edit: func(c *CacheConfig) { c.FailureTTL, c.StaleRecheck = 300, 300 }},
+		{name: "failure above recheck", edit: func(c *CacheConfig) { c.FailureTTL = 31 }, wantWrn: "failure_ttl=31 is above stale_recheck=30"},
+		{name: "failure over 5 min", edit: func(c *CacheConfig) { c.FailureTTL = 301 }, wantErr: "failure_ttl=301"},
 		{name: "client timeout negative", edit: func(c *CacheConfig) { c.StaleClientTimeoutMS = -1 }, wantErr: "stale_client_timeout_ms=-1"},
 		{name: "client timeout not below upstream", edit: func(c *CacheConfig) { c.StaleClientTimeoutMS = 2000 }, wantWrn: "never fires"},
 		{name: "cache off", edit: func(c *CacheConfig) { c.Enabled = false }, wantWrn: "serve_stale=true has no effect"},

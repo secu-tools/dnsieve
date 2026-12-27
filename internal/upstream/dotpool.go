@@ -15,6 +15,7 @@ import (
 
 	"codeberg.org/miekg/dns"
 
+	"github.com/secu-tools/dnsieve/internal/config"
 	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 )
 
@@ -29,7 +30,7 @@ const (
 	// several thousand concurrent queries before any connection is shared
 	// beyond that. Overridden by upstream_settings.max_idle_conns; see
 	// SetMaxIdleConns.
-	defaultMaxIdleConns = 128
+	defaultMaxIdleConns = config.DefaultMaxIdleConns
 
 	// maxPipelined is how many queries one connection carries at once before
 	// another connection is opened (RFC 7766 Section 6.2.1.1). Servers may

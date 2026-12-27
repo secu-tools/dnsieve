@@ -320,55 +320,58 @@ func (u *upstreamSet) rank(usable, trials []*server) (compare int) {
 	return compare
 }
 
-// ask queries upstream i on its servers, as its strategy says, and returns
-// the upstream's result: the first usable reply (Result.OK), or else the
-// most useful failure. Every query ends by ctx's deadline.
-func (r *Resolver) ask(ctx context.Context, i int, query *dns.Msg, qname string) *Result {
+// newLookup plans the query to upstream i: which servers to ask, in which
+// order, and how many of them at first. Nothing is sent yet, but the lookup may
+// hold trials (see health.take): the caller must launch the batch and call
+// wait, which gives back the unused ones.
+func (r *Resolver) newLookup(i int, query *dns.Msg, qname string, start time.Time) *serverLookup {
 	u := r.ups[i]
-	if len(u.servers) == 1 {
-		return r.attempt(ctx, i, u.servers[0], query, qname)
-	}
-
-	start := time.Now()
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		deadline = start.Add(r.timeout)
-	}
 	order, ready, trials := u.order(start)
 	l := &serverLookup{
 		r: r, upstream: i, query: query, qname: qname,
-		start: start, deadline: deadline,
-		order:    order,
+		start: start, deadline: start.Add(r.timeout),
+		order: order, trials: trials, batch: 1,
 		fastest:  u.opts.Strategy == config.StrategyFastest,
 		done:     make(chan finished, len(order)),
 		attempts: make([]*Result, 0, len(order)),
 	}
-	if trials != nil {
-		defer l.releaseUnused(trials)
-	}
-	batch, first := 1, 0
-	if u.opts.Strategy == config.StrategyAdaptive {
-		l.compare = u.rank(order[:ready], trials)
-		batch += l.compare
-	}
-	if l.fastest {
+	switch u.opts.Strategy {
+	case config.StrategyAdaptive:
+		l.batch += u.rank(order[:ready], trials) // reorders order
+	case config.StrategyFastest:
 		// Every usable server at once; with none usable, every server.
-		batch = ready
+		l.batch = ready
 		if ready == 0 {
-			batch = len(order)
+			l.batch = len(order)
 		}
-		first = batch - 1
 	}
-	for l.launched < batch {
-		l.launch()
+	l.hedged = order[0]
+	if l.fastest {
+		l.hedged = order[l.batch-1]
 	}
-	defer l.stopHedge()
-	l.armHedge(order[first])
-	return l.wait()
+	return l
 }
 
-// serverLookup is one query to an upstream with several servers. Only the
-// goroutine running ask touches it: the server queries report on done.
+// firstQueries returns the lookups to launch, once per query of their batch.
+func firstQueries(lookups []*serverLookup) []*serverLookup {
+	total := 0
+	for _, l := range lookups {
+		total += l.batch
+	}
+	out := make([]*serverLookup, 0, total)
+	for k := 0; len(out) < total; k++ {
+		for _, l := range lookups {
+			if k < l.batch {
+				out = append(out, l)
+			}
+		}
+	}
+	return out
+}
+
+// serverLookup is one query to an upstream, on one or more of its servers.
+// Resolve launches the first queries, then only the goroutine running wait
+// touches it: the server queries report on done.
 type serverLookup struct {
 	r        *Resolver
 	upstream int // index in r.ups
@@ -378,13 +381,15 @@ type serverLookup struct {
 	deadline time.Time
 
 	// order is the servers in the order to ask them; the first launched of
-	// them have been asked, and pending of those have not finished.
+	// them have been asked, and pending of those have not finished. trials
+	// are those whose trial query this lookup took (see health.take).
 	order             []*server
+	trials            []*server
 	fastest           bool
 	launched, pending int
-	// compare counts the servers after the first that adaptive asked along
-	// with it (see rank).
-	compare int
+	// batch is how many servers are asked at first: with adaptive, the best
+	// one and those asked along with it to compare (see rank).
+	batch int
 
 	// done is buffered for every server, so a query that lost never blocks.
 	done     chan finished
@@ -443,9 +448,9 @@ func (l *serverLookup) stopHedge() {
 }
 
 // releaseUnused gives back the trials of the servers this lookup did not ask.
-func (l *serverLookup) releaseUnused(trials []*server) {
+func (l *serverLookup) releaseUnused() {
 	for _, s := range l.order[l.launched:] {
-		if slices.Contains(trials, s) {
+		if slices.Contains(l.trials, s) {
 			s.health.release()
 		}
 	}
@@ -456,9 +461,15 @@ func (l *serverLookup) more() bool {
 	return l.launched < len(l.order) && time.Now().Before(l.deadline)
 }
 
-// wait returns the first usable reply, asking further servers as queries
-// fail or are slow, or the most useful failure once every query has ended.
+// wait returns the upstream's result once its first queries are launched: the
+// first usable reply (Result.OK), asking further servers as queries fail or
+// are slow, or the most useful failure once every query has ended. Every query
+// ends by the lookup's deadline.
 func (l *serverLookup) wait() *Result {
+	defer l.releaseUnused()
+	defer l.stopHedge()
+	l.armHedge(l.hedged)
+
 	var fallback *Result
 	for l.pending > 0 {
 		select {
@@ -471,7 +482,7 @@ func (l *serverLookup) wait() *Result {
 			}
 			fallback = betterFailure(fallback, f.res)
 			// An extra server needs no replacement while others are asked.
-			extra := l.fastest || f.k > 0 && f.k <= l.compare
+			extra := l.fastest || f.k > 0 && f.k < l.batch
 			if l.more() && (!extra || l.pending == 0) {
 				l.launch()
 				l.armHedge(l.order[l.launched-1])
@@ -506,8 +517,12 @@ func betterFailure(a, b *Result) *Result {
 }
 
 // result completes res, the answer chosen for the upstream: its duration,
-// the queries that had finished, and the servers still being asked.
+// the queries that had finished, and the servers still being asked. With one
+// server, res is already that.
 func (l *serverLookup) result(res *Result) *Result {
+	if len(l.order) == 1 {
+		return res
+	}
 	out := *res
 	out.DurationMS = time.Since(l.start).Milliseconds()
 	out.Attempts = l.attempts

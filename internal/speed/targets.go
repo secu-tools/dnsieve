@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"unicode/utf8"
 
 	"codeberg.org/miekg/dns"
 	"codeberg.org/miekg/dns/dnsutil"
@@ -131,7 +130,7 @@ func parseTarget(entry, ipFamily string) (Target, error) {
 // in its ASCII (punycode) form; an ASCII name is used as typed, so names a
 // hostname check would reject, such as _dmarc.example.com, still work.
 func queryName(name string) (string, error) {
-	if strings.IndexFunc(name, func(r rune) bool { return r >= utf8.RuneSelf }) < 0 {
+	if !dnsmsg.HasNonASCII(name) {
 		if hasEmptyLabel(name) {
 			return "", fmt.Errorf("empty label in domain %q", name)
 		}

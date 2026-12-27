@@ -121,13 +121,22 @@ func Uninstall(cfg ServiceConfig) error {
 // init() means a GOOS with no platform file fails to compile here instead of
 // panicking on a nil call at run time.
 
-// fillDefaults populates missing fields.
+// fillDefaults populates missing fields and makes the paths absolute.
 func fillDefaults(cfg *ServiceConfig) error {
 	exe, err := cfg.resolveExePath()
 	if err != nil {
 		return err
 	}
 	cfg.ExePath = exe
+	// A service starts in another working directory.
+	for _, p := range []*string{&cfg.CfgFile, &cfg.LogDir} {
+		if *p == "" {
+			continue
+		}
+		if *p, err = filepath.Abs(*p); err != nil {
+			return fmt.Errorf("resolve path: %w", err)
+		}
+	}
 	return nil
 }
 

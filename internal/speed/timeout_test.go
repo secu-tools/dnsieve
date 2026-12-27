@@ -112,7 +112,7 @@ func TestClassifyError_Statuses(t *testing.T) {
 func TestQueryDomainType_HangingClientTimesOut(t *testing.T) {
 	shortQueryTimeout(t, 50*time.Millisecond)
 	r := &ServerResult{}
-	queryDomainType(r, hangingClient{}, "example.com", dns.TypeTXT)
+	queryDomainType(t.Context(), r, hangingClient{}, "example.com", dns.TypeTXT)
 	dr := r.DomainResults[0]
 	if dr.Status != "TIMEOUT" || dr.Error != "no response within 50ms" || r.Timeouts != 1 {
 		t.Errorf("Status=%q Error=%q Timeouts=%d", dr.Status, dr.Error, r.Timeouts)
@@ -141,7 +141,7 @@ func TestTestServer_DoHTimeout(t *testing.T) {
 	}))
 	t.Cleanup(func() { close(release); srv.Close() })
 
-	r := testServer(config.UpstreamServer{Address: srv.URL + "/dns-query", Protocol: "doh"},
+	r := testServer(t.Context(), config.UpstreamServer{Address: srv.URL + "/dns-query", Protocol: "doh"},
 		noVerify, "", "auto", []Target{{"example.com", []uint16{dns.TypeA}}})
 	if len(r.DomainResults) != 1 {
 		t.Fatalf("results=%d, errors=%v", len(r.DomainResults), r.Errors)
@@ -158,7 +158,7 @@ func TestRunTests_SilentUDPUpstreamTimesOut(t *testing.T) {
 	shortQueryTimeout(t, 100*time.Millisecond)
 	addr := silentUDPServer(t)
 	cfg := &config.Config{Upstream: []config.UpstreamServer{{Address: addr, Protocol: "udp"}}}
-	r := runTests(cfg, []string{"example.com"})[0]
+	r := runTests(t.Context(), cfg, []string{"example.com"})[0]
 	if dr := r.DomainResults[0]; dr.Status != "TIMEOUT" || r.Timeouts != 1 || r.ConnErrors != 0 {
 		t.Errorf("Status=%q Error=%q Timeouts=%d ConnErrors=%d", dr.Status, dr.Error, r.Timeouts, r.ConnErrors)
 	}
@@ -176,7 +176,7 @@ func TestRunStartupTest_WarnsAboutTimeouts(t *testing.T) {
 	cfg := &config.Config{Upstream: []config.UpstreamServer{{Address: addr, Protocol: "udp"}}}
 	var buf testutil.SyncBuffer
 	logger := logging.NewWriterLogger(&buf, logging.Config{Synchronous: true}, "test")
-	RunStartupTest(cfg, logger)
+	RunStartupTest(t.Context(), cfg, logger)
 
 	out := buf.String()
 	if !strings.Contains(out, "had 3 timeout(s)") {

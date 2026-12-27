@@ -143,10 +143,8 @@ func (u *UpstreamServer) ParseBlockSignals() (*dnsmsg.BlockSignals, error) {
 	return dnsmsg.ParseBlockSignals(u.BlockSignals)
 }
 
-// defaultMaxIdleConns is the default for upstream_settings.max_idle_conns.
-// Kept in step with defaultMaxIdleConns in internal/upstream/dotpool.go,
-// which applies when a client is built without going through the config.
-const defaultMaxIdleConns = 128
+// DefaultMaxIdleConns is the default for upstream_settings.max_idle_conns.
+const DefaultMaxIdleConns = 128
 
 // defaultMaxConcurrentLookups is the default for
 // upstream_settings.max_concurrent_lookups.
@@ -345,6 +343,11 @@ type CacheConfig struct {
 	// 0 disables background refresh. Valid range: 0-99. Default: 10.
 	RenewPercent int `toml:"renew_percent"`
 
+	// FailureTTL is how long a lookup no upstream answered is remembered, in
+	// seconds: the same query gets SERVFAIL (or a stale answer) without asking
+	// again (RFC 9520 section 3.2). It doubles with each failure in a row, up
+	// to StaleRecheck. Range: 1-300. Default: 2.
+	FailureTTL int `toml:"failure_ttl"`
 	// ServeStale enables serving stale answers (RFC 8767): when no upstream
 	// can give an answer, a recently expired cache entry is served instead
 	// of SERVFAIL. Default: true.
@@ -359,8 +362,9 @@ type CacheConfig struct {
 	// StaleRecheck is how long after a failed upstream lookup for a name its
 	// stale answer is served without asking the upstreams again, in seconds
 	// (the RFC 8767 failure recheck timer: no more often than every 30
-	// seconds, and per RFC 2308 section 7 no more than 5 minutes). Range:
-	// 1-300. Default: 30.
+	// seconds, and per RFC 2308 section 7 no more than 5 minutes). It is also
+	// the wait before an unsuccessful background refresh is repeated, and the
+	// most FailureTTL grows to. Range: 1-300. Default: 30.
 	StaleRecheck int `toml:"stale_recheck"`
 	// StaleClientTimeoutMS is the RFC 8767 client response timer, in
 	// milliseconds: when the upstreams have not answered this long after a
@@ -519,11 +523,6 @@ func (b BlockingConfig) Reply(ttl uint32) dnsmsg.BlockReply {
 	}
 }
 
-// DDRConfig controls Discovery of Designated Resolvers (RFC 9461/9462).
-type DDRConfig struct {
-	Enabled bool `toml:"enabled"`
-}
-
 // LocalZonesConfig controls the special-use and locally served names
 // DNSieve answers itself, without asking any upstream (RFC 6303, RFC 6761,
 // RFC 6762, RFC 7686, RFC 8375, RFC 9462, RFC 9665; see package localzone).
@@ -571,7 +570,7 @@ func DefaultConfig() *Config {
 			BootstrapDNS:         "9.9.9.9:53,149.112.112.112:53",
 			BootstrapIPFamily:    "auto",
 			UpstreamTTL:          -1,
-			MaxIdleConns:         defaultMaxIdleConns,
+			MaxIdleConns:         DefaultMaxIdleConns,
 			MaxConcurrentLookups: defaultMaxConcurrentLookups,
 			MaxLookupsPerClient:  defaultMaxLookupsPerClient,
 			TLS: ClientTLS{
@@ -619,6 +618,7 @@ func DefaultConfig() *Config {
 			StaleMaxAge:          86400,
 			StaleTTL:             30,
 			StaleRecheck:         30,
+			FailureTTL:           defaultFailureTTL,
 			StaleClientTimeoutMS: 1800,
 		},
 		Blocking: BlockingConfig{
@@ -851,6 +851,7 @@ func (c *Config) Validate() (warnings []string, errors []string) {
 		c.validateBlocking,
 		c.validatePrivacy,
 		c.validateLocalZones,
+		c.validateDDR,
 		c.validateAccessControl,
 		c.validateQueryHandling,
 		c.validateRateLimit,
@@ -1093,9 +1094,13 @@ const (
 	// minRecommendedStaleRecheck is section 5's "no more frequently than
 	// every 30 seconds".
 	minRecommendedStaleRecheck = 30
+	// maxFailureTTL caps cache.failure_ttl at 5 minutes (RFC 9520 section 3.2,
+	// which also asks for at least 1 second).
+	maxFailureTTL     = 300
+	defaultFailureTTL = 2
 )
 
-// validateServeStale checks the serve-stale settings. They are checked even
+// validateServeStale checks the serve-stale and failure settings. They are checked even
 // when serve_stale is off, so a mistake shows before it is turned on.
 func (c *Config) validateServeStale() (warnings []string, errors []string) {
 	cc := c.Cache
@@ -1111,6 +1116,12 @@ func (c *Config) validateServeStale() (warnings []string, errors []string) {
 		errors = append(errors, fmt.Sprintf("cache stale_recheck=%d is invalid, must be 1 to %d", cc.StaleRecheck, MaxStaleRecheck))
 	case cc.StaleRecheck < minRecommendedStaleRecheck:
 		warnings = append(warnings, fmt.Sprintf("cache stale_recheck=%d is below the %d seconds RFC 8767 recommends; failing upstreams will be retried more often", cc.StaleRecheck, minRecommendedStaleRecheck))
+	}
+	switch {
+	case cc.FailureTTL < 1 || cc.FailureTTL > maxFailureTTL:
+		errors = append(errors, fmt.Sprintf("cache failure_ttl=%d is invalid, must be 1 to %d (RFC 9520)", cc.FailureTTL, maxFailureTTL))
+	case cc.FailureTTL > max(cc.StaleRecheck, defaultFailureTTL):
+		warnings = append(warnings, fmt.Sprintf("cache failure_ttl=%d is above stale_recheck=%d, which is used instead", cc.FailureTTL, cc.StaleRecheck))
 	}
 	if cc.StaleClientTimeoutMS < 0 {
 		errors = append(errors, fmt.Sprintf("cache stale_client_timeout_ms=%d is invalid, must be >= 0 (0 = off)", cc.StaleClientTimeoutMS))
@@ -1486,7 +1497,7 @@ func applyTCPKeepaliveDefaults(cfg *Config) {
 		cfg.TCPKeepalive.ClientTimeoutSec = 120
 	}
 	if cfg.UpstreamSettings.MaxIdleConns <= 0 {
-		cfg.UpstreamSettings.MaxIdleConns = defaultMaxIdleConns
+		cfg.UpstreamSettings.MaxIdleConns = DefaultMaxIdleConns
 	}
 
 }
@@ -1821,6 +1832,10 @@ bootstrap_ip_family = "ipv4"
 [ddr]
 #enabled = false
 
+# Name of this server, e.g. "dns.example.com". Required: nothing is advertised
+# without it. It must resolve to this server's address.
+#hostname = ""
+
 
 # =============================================================================
 # Cache Settings
@@ -1877,6 +1892,10 @@ bootstrap_ip_family = "ipv4"
 # Milliseconds to wait for the upstreams before answering stale while the
 # lookup carries on. 0 = only when the upstreams fail.
 #stale_client_timeout_ms = 1800
+
+# Seconds before a lookup no upstream answered is tried again (1-300).
+# Doubles with each failure in a row, up to stale_recheck.
+#failure_ttl = 2
 
 
 # =============================================================================

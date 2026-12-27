@@ -834,3 +834,12 @@ func TestQueryBootstrapRecord_NoAnswer(t *testing.T) {
 		t.Error("expected error for empty answer section, got nil")
 	}
 }
+
+// With the family on auto a host that has only AAAA records resolves.
+func TestResolveViaBootstrap_IPv6OnlyHost(t *testing.T) {
+	addr := startMockBootstrapServerAAAA(t, "2001:db8::1")
+	ip, err := ResolveViaBootstrap(context.Background(), "v6.example.com", []string{addr}, "auto")
+	if err != nil || ip != "2001:db8::1" {
+		t.Errorf("got %q, %v", ip, err)
+	}
+}

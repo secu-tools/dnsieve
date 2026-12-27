@@ -145,7 +145,8 @@ Firefox and Apple only treat NXDOMAIN or an empty answer as "no". The
 default `blocking.mode = "null"` answers 0.0.0.0, which they take as "yes",
 so this works only with `mode = "nxdomain"` or `"nodata"`. Chrome and Edge
 have no canary: they upgrade only to the DoH of the resolver they already
-use, and DDR (`[ddr]`) lets them upgrade to DNSieve itself. Apps that use a
+use, and [DDR](configuration.md#discovery-of-designated-resolvers-rfc-94619462)
+lets them upgrade to DNSieve itself. Apps that use a
 resolver's IP address directly need a firewall rule.
 
 **Q: How does the cache background refresh work?**

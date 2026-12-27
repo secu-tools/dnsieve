@@ -7,8 +7,27 @@ run-name: ${{ github.workflow }} - ${{ contains(github.event.head_commit.message
 on:
   push:
     branches: [main, master, dev]
+    # A change to documentation alone needs no run.
+    paths:
+      - "**"
+      - "!*.md"
+      - "!docs/**"
+      - "!LICENSE"
+      - "!THIRD_PARTY_NOTICES"
+      # Except these, which tests read.
+      - "docs/configuration.md"
+      - "docs/default-config.toml"
   pull_request:
     branches: [main, master, dev]
+    paths:
+      - "**"
+      - "!*.md"
+      - "!docs/**"
+      - "!LICENSE"
+      - "!THIRD_PARTY_NOTICES"
+      # Except these, which tests read.
+      - "docs/configuration.md"
+      - "docs/default-config.toml"
   workflow_dispatch:
 
 permissions:
@@ -54,6 +73,26 @@ jobs:
 
       - name: Run unit tests
         run: go test -v -race -count=1 ./...
+
+  # ---------------------------------------------------------------
+  # RFC compliance tests (all platforms, no network access needed)
+  # ---------------------------------------------------------------
+  rfc:
+    name: RFC Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run RFC tests
+        run: go test -v -tags rfc -race -count=1 -timeout 300s ./tests/rfc/
 
   # ---------------------------------------------------------------
   # Integration tests (all platforms)

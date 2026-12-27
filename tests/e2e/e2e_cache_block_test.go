@@ -7,184 +7,143 @@ package e2e
 
 import (
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
 	"codeberg.org/miekg/dns"
+	"codeberg.org/miekg/dns/rdata"
+
+	"github.com/secu-tools/dnsieve/internal/config"
+	"github.com/secu-tools/dnsieve/internal/dnsmsg"
+	"github.com/secu-tools/dnsieve/internal/testutil"
+	"github.com/secu-tools/dnsieve/internal/testutil/testproxy"
 )
 
 // ============================================================
 // Cache behavior
 // ============================================================
+//
+// These run against local upstreams that count their queries: only the count
+// shows that an answer came from the cache.
 
-// TestE2E_Cache_Hit verifies that a second identical query is served from cache.
+// localAnswer replies to an A query with 192.0.2.1, to an AAAA query with
+// 2001:db8::1, to names under blocked.example as a blocking upstream does, and
+// to names under missing.example with NXDOMAIN. ttl is the TTL of the records.
+func localAnswer(ttl uint32) func(*dns.Msg, string) *dns.Msg {
+	return func(q *dns.Msg, _ string) *dns.Msg {
+		name := q.Question[0].Header().Name
+		resp := dnsmsg.NewReply(q)
+		resp.RecursionAvailable = true
+		hdr := dns.Header{Name: name, Class: dns.ClassINET, TTL: ttl}
+		switch {
+		case strings.HasSuffix(name, "missing.example."):
+			resp.Rcode = dns.RcodeNameError
+			hdr.Name = "example."
+			resp.Ns = []dns.RR{&dns.SOA{Hdr: hdr, SOA: rdata.SOA{Ns: "ns.example.", Mbox: "h.example.", Serial: 1, Minttl: ttl}}}
+		case strings.HasSuffix(name, "blocked.example."):
+			resp.Answer = []dns.RR{&dns.A{Hdr: hdr, A: rdata.A{Addr: netip.IPv4Unspecified()}}}
+			resp.Pseudo = []dns.RR{&dns.EDE{InfoCode: dns.ExtendedErrorBlocked}}
+		case dns.RRToType(q.Question[0]) == dns.TypeAAAA:
+			resp.Answer = []dns.RR{&dns.AAAA{Hdr: hdr, AAAA: rdata.AAAA{Addr: netip.MustParseAddr("2001:db8::1")}}}
+		default:
+			resp.Answer = []dns.RR{&dns.A{Hdr: hdr, A: rdata.A{Addr: netip.MustParseAddr("192.0.2.1")}}}
+		}
+		return resp
+	}
+}
+
+// startLocal starts DNSieve, as the real binary starts it, in front of a fresh
+// localAnswer upstream; edit adjusts the config.
+func startLocal(t *testing.T, ttl uint32, edit func(*config.Config)) (int, *testutil.Upstream) {
+	t.Helper()
+	up := testutil.StartUpstream(t, localAnswer(ttl))
+	cfg := testproxy.Config(t, up.Addr)
+	cfg.Blocking.EDECode = 15 // isBlockedResponse looks for it
+	if edit != nil {
+		edit(cfg)
+	}
+	testproxy.Start(t, cfg)
+	return cfg.Downstream.Plain.Port, up
+}
+
+// wantCalls fails unless up received n queries.
+func wantCalls(t *testing.T, up *testutil.Upstream, n int) {
+	t.Helper()
+	if got := up.Calls(); got != n {
+		t.Errorf("the upstream received %d queries, want %d", got, n)
+	}
+}
+
+// TestE2E_Cache_Hit verifies that a second identical query is answered from the
+// cache, whatever the kind of answer, and that record types are kept apart.
 func TestE2E_Cache_Hit(t *testing.T) {
-	port := findFreePort(t)
-	cfg := plainConfig(port)
-	cfg.Cache.Enabled = true
-	cfg.Cache.MinTTL = 60
-	cancel := startServer(t, cfg)
-	defer cancel()
-
-	resp1 := queryUDP(t, port, "example.com", dns.TypeA)
-	if resp1.Rcode != dns.RcodeSuccess {
-		t.Fatalf("first query: rcode=%s", dns.RcodeToString[resp1.Rcode])
+	port, up := startLocal(t, 300, nil)
+	for i, q := range []struct {
+		name  string
+		qtype uint16
+		ok    func(*dns.Msg) bool
+	}{
+		{"www.example", dns.TypeA, func(m *dns.Msg) bool { return m.Rcode == dns.RcodeSuccess && dns.RRToType(m.Answer[0]) == dns.TypeA }},
+		{"www.example", dns.TypeAAAA, func(m *dns.Msg) bool {
+			return m.Rcode == dns.RcodeSuccess && dns.RRToType(m.Answer[0]) == dns.TypeAAAA
+		}},
+		{"www.blocked.example", dns.TypeA, isBlockedIPv4},
+		{"www.missing.example", dns.TypeA, func(m *dns.Msg) bool { return m.Rcode == dns.RcodeNameError && len(m.Ns) == 1 }},
+	} {
+		for range 3 {
+			if resp := queryUDPEDNS(t, port, q.name, q.qtype); !q.ok(resp) {
+				t.Errorf("%s %s: unexpected reply %v", q.name, dns.TypeToString[q.qtype], resp)
+			}
+		}
+		wantCalls(t, up, i+1)
 	}
-
-	start := time.Now()
-	resp2 := queryUDP(t, port, "example.com", dns.TypeA)
-	elapsed := time.Since(start)
-
-	if resp2.Rcode != dns.RcodeSuccess {
-		t.Fatalf("cached query: rcode=%s", dns.RcodeToString[resp2.Rcode])
-	}
-	if len(resp2.Answer) == 0 {
-		t.Fatal("cached query: no answers")
-	}
-	t.Logf("cache hit: elapsed=%v answers=%d", elapsed, len(resp2.Answer))
 }
 
-// TestE2E_Cache_Disabled verifies queries work with cache disabled.
+// TestE2E_Cache_Disabled verifies that every query is sent upstream with the
+// cache off.
 func TestE2E_Cache_Disabled(t *testing.T) {
-	port := findFreePort(t)
-	cfg := plainConfig(port)
-	cfg.Cache.Enabled = false
-	cancel := startServer(t, cfg)
-	defer cancel()
-
-	resp := queryUDP(t, port, "example.com", dns.TypeA)
-	if resp.Rcode != dns.RcodeSuccess {
-		t.Fatalf("no-cache query: rcode=%s", dns.RcodeToString[resp.Rcode])
+	port, up := startLocal(t, 300, func(c *config.Config) { c.Cache.Enabled = false })
+	for range 3 {
+		if resp := queryUDP(t, port, "www.example", dns.TypeA); resp.Rcode != dns.RcodeSuccess {
+			t.Fatalf("no-cache query: rcode=%s", dns.RcodeToString[resp.Rcode])
+		}
 	}
+	wantCalls(t, up, 3)
 }
 
-// TestE2E_Cache_Blocked verifies that blocked domains are cached.
-// Default null mode: NOERROR + 0.0.0.0/:: + EDE Blocked (RFC 8914 code 15).
-func TestE2E_Cache_Blocked(t *testing.T) {
-	port := findFreePort(t)
-	cfg := plainConfig(port)
-	cfg.Cache.Enabled = true
-	cfg.Cache.BlockedTTL = 60
-	cancel := startServer(t, cfg)
-	defer cancel()
-
-	resp1 := queryUDPEDNS(t, port, knownBlockedDomain, dns.TypeA)
-	blocked1 := isBlockedIPv4(resp1)
-
-	start := time.Now()
-	resp2 := queryUDPEDNS(t, port, knownBlockedDomain, dns.TypeA)
-	elapsed := time.Since(start)
-	blocked2 := isBlockedIPv4(resp2)
-
-	if !blocked1 {
-		t.Fatalf("%s was not blocked (rcode=%s answers=%v)",
-			knownBlockedDomain, dns.RcodeToString[resp1.Rcode], resp1.Answer)
-	}
-	if !blocked2 {
-		t.Errorf("cached %s was not blocked (rcode=%s answers=%v)",
-			knownBlockedDomain, dns.RcodeToString[resp2.Rcode], resp2.Answer)
-	}
-	t.Logf("cache blocked: confirmed EDE Blocked, second elapsed=%v", elapsed)
-}
-
-// TestE2E_Cache_CNAME verifies CNAME chains are cached correctly.
-func TestE2E_Cache_CNAME(t *testing.T) {
-	port := findFreePort(t)
-	cfg := plainConfig(port)
-	cfg.Cache.Enabled = true
-	cancel := startServer(t, cfg)
-	defer cancel()
-
-	resp := queryUDP(t, port, "www.google.com", dns.TypeA)
-	if resp.Rcode != dns.RcodeSuccess {
-		t.Fatalf("CNAME: rcode=%s", dns.RcodeToString[resp.Rcode])
-	}
-	t.Logf("CNAME: answers=%d", len(resp.Answer))
-}
-
-// TestE2E_Cache_BackgroundRefresh verifies the background refresh mechanism.
+// TestE2E_Cache_BackgroundRefresh verifies that a query for an entry past its
+// renewal point is answered from the cache and has the entry refreshed.
 func TestE2E_Cache_BackgroundRefresh(t *testing.T) {
-	port := findFreePort(t)
-	cfg := plainConfig(port)
-	cfg.Cache.Enabled = true
-	cfg.Cache.RenewPercent = 90
-	cfg.Cache.MinTTL = 5
-	cancel := startServer(t, cfg)
-	defer cancel()
-
-	resp1 := queryUDP(t, port, "example.com", dns.TypeA)
-	if resp1.Rcode != dns.RcodeSuccess {
-		t.Fatalf("first query: rcode=%s", dns.RcodeToString[resp1.Rcode])
+	port, up := startLocal(t, 10, func(c *config.Config) { c.Cache.RenewPercent = 90 })
+	queryUDP(t, port, "www.example", dns.TypeA)
+	time.Sleep(1500 * time.Millisecond) // 85% of the TTL is left
+	resp := queryUDP(t, port, "www.example", dns.TypeA)
+	if len(resp.Answer) != 1 || resp.Answer[0].Header().TTL >= 10 {
+		t.Errorf("answer %v, want the cached one with its remaining TTL", resp.Answer)
 	}
-	resp2 := queryUDP(t, port, "example.com", dns.TypeA)
-	if resp2.Rcode != dns.RcodeSuccess {
-		t.Fatalf("second query: rcode=%s", dns.RcodeToString[resp2.Rcode])
+	for deadline := time.Now().Add(3 * time.Second); up.Calls() < 2 && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
 	}
-	t.Logf("background refresh: q1=%d q2=%d answers", len(resp1.Answer), len(resp2.Answer))
+	wantCalls(t, up, 2)
 }
 
-// TestE2E_Cache_MinTTL verifies the MinTTL floor is applied to cached entries.
+// TestE2E_Cache_MinTTL verifies that min_ttl keeps an answer in the cache past
+// a shorter TTL.
 func TestE2E_Cache_MinTTL(t *testing.T) {
-	port := findFreePort(t)
-	cfg := plainConfig(port)
-	cfg.Cache.Enabled = true
-	cfg.Cache.MinTTL = 300
-	cancel := startServer(t, cfg)
-	defer cancel()
-
-	// MinTTL is a cache storage floor, not a response TTL rewrite.
-	// Verify the server responds successfully; cached entries are stored for >= MinTTL.
-	resp := queryUDP(t, port, "example.com", dns.TypeA)
-	if resp.Rcode != dns.RcodeSuccess {
-		t.Fatalf("min TTL: rcode=%s", dns.RcodeToString[resp.Rcode])
+	for minTTL, want := range map[int]int{0: 2, 300: 1} {
+		port, up := startLocal(t, 1, func(c *config.Config) {
+			c.Cache.MinTTL = minTTL
+			c.Cache.RenewPercent = 0
+			c.Cache.ServeStale = false
+		})
+		queryUDP(t, port, "www.example", dns.TypeA)
+		time.Sleep(1200 * time.Millisecond)
+		queryUDP(t, port, "www.example", dns.TypeA)
+		if got := up.Calls(); got != want {
+			t.Errorf("min_ttl %d: %d upstream queries, want %d", minTTL, got, want)
+		}
 	}
-	if len(resp.Answer) == 0 {
-		t.Fatal("min TTL: expected at least one answer")
-	}
-	// Second query should be a fast cache hit (entry stored for >= minTTL).
-	resp2 := queryUDP(t, port, "example.com", dns.TypeA)
-	if resp2.Rcode != dns.RcodeSuccess {
-		t.Fatalf("min TTL: cache hit rcode=%s", dns.RcodeToString[resp2.Rcode])
-	}
-	t.Logf("min TTL: answers=%d (MinTTL floor keeps entry for >=300s)", len(resp.Answer))
-}
-
-// TestE2E_Cache_MultipleTypes verifies distinct record types are cached separately.
-func TestE2E_Cache_MultipleTypes(t *testing.T) {
-	port := findFreePort(t)
-	cfg := plainConfig(port)
-	cfg.Cache.Enabled = true
-	cancel := startServer(t, cfg)
-	defer cancel()
-
-	respA := queryUDP(t, port, "example.com", dns.TypeA)
-	if respA.Rcode != dns.RcodeSuccess {
-		t.Fatalf("cache multi-type A: rcode=%s", dns.RcodeToString[respA.Rcode])
-	}
-	respAAAA := queryUDP(t, port, "example.com", dns.TypeAAAA)
-	if respAAAA.Rcode != dns.RcodeSuccess {
-		t.Fatalf("cache multi-type AAAA: rcode=%s", dns.RcodeToString[respAAAA.Rcode])
-	}
-	t.Logf("cache multi-type: A=%d AAAA=%d answers", len(respA.Answer), len(respAAAA.Answer))
-}
-
-// TestE2E_Cache_NXDOMAINIsCached verifies NXDOMAIN responses are cached
-// so subsequent queries do not hit upstream.
-func TestE2E_Cache_NXDOMAINIsCached(t *testing.T) {
-	port := findFreePort(t)
-	cfg := plainConfig(port)
-	cfg.Cache.Enabled = true
-	cancel := startServer(t, cfg)
-	defer cancel()
-
-	domain := "this-domain-definitely-does-not-exist-cache-test.example.com"
-	resp1 := queryUDP(t, port, domain, dns.TypeA)
-	t.Logf("NXDOMAIN cache q1: rcode=%s", dns.RcodeToString[resp1.Rcode])
-
-	start := time.Now()
-	resp2 := queryUDP(t, port, domain, dns.TypeA)
-	elapsed := time.Since(start)
-	t.Logf("NXDOMAIN cache q2: rcode=%s elapsed=%v", dns.RcodeToString[resp2.Rcode], elapsed)
 }
 
 // ============================================================

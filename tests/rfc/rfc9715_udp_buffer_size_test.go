@@ -6,66 +6,41 @@
 package rfc
 
 import (
-	"context"
 	"testing"
-	"time"
 
 	"codeberg.org/miekg/dns"
+
+	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 )
 
-// -- RFC 9715: DNS over UDP Fragmentation --
+// -- RFC 9715: IP Fragmentation Avoidance in DNS over UDP --
 
-// TestRFC9715_MaxUDPPayload verifies that responses larger than 1232 bytes
-// trigger truncation when queried over UDP.
-func TestRFC9715_MaxUDPPayload(t *testing.T) {
-	// Request with a small buffer to encourage truncation
-	query := makeQuery("google.com.", dns.TypeANY)
-	query.UDPSize = 512
+const maxPayload = 1232
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	resp, _, err := new(dns.Client).Exchange(ctx, query, "udp", "8.8.8.8:53")
-	if err != nil {
-		t.Fatalf("query: %v", err)
+// TestRFC9715_S3_PayloadSize: DNSieve offers 1232 octets to clients and
+// upstreams, and sends no larger UDP reply even to a client that offers more;
+// TCP has the whole answer.
+func TestRFC9715_S3_PayloadSize(t *testing.T) {
+	t.Parallel()
+	set := manyA(120) // about 2000 octets
+	addr, up := startProxy(t, func(q *dns.Msg, network string) *dns.Msg {
+		resp := answers(set...)(q, network)
+		if network == "udp" {
+			resp.Answer, resp.Truncated = nil, true
+		}
+		return resp
+	}, nil)
+	q := ednsQuery("host.example.", dns.TypeA)
+	q.UDPSize = 4096
+	m := exchange(t, "udp", addr, q)
+	if size := len(dnsmsg.Wire(m)); !m.Truncated || size > maxPayload {
+		t.Errorf("tc=%v, %d octets, want TC and at most %d", m.Truncated, size, maxPayload)
 	}
-
-	t.Logf("RFC 9715: UDPSize=%d, TC=%v, answers=%d", resp.UDPSize, resp.Truncated, len(resp.Answer))
-}
-
-// TestRFC9715_TCPFallback verifies that TCP works as fallback for large responses.
-func TestRFC9715_TCPFallback(t *testing.T) {
-	query := makeQuery("google.com.", dns.TypeTXT)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	resp, _, err := new(dns.Client).Exchange(ctx, query, "tcp", "1.1.1.1:53")
-	if err != nil {
-		t.Fatalf("TCP query: %v", err)
+	if m.UDPSize != maxPayload {
+		t.Errorf("payload size offered to the client: %d, want %d", m.UDPSize, maxPayload)
 	}
-	if resp.Rcode != dns.RcodeSuccess {
-		t.Errorf("TCP rcode = %s", dns.RcodeToString[resp.Rcode])
+	if got := up.Queries()[0].Msg.UDPSize; got != maxPayload {
+		t.Errorf("payload size offered to the upstream: %d, want %d", got, maxPayload)
 	}
-	t.Logf("RFC 9715: TCP response answers=%d", len(resp.Answer))
-}
-
-// TestRFC9715_BufferSizeAdvertised verifies that servers advertise their
-// UDP buffer size via EDNS0.
-func TestRFC9715_BufferSizeAdvertised(t *testing.T) {
-	query := makeQuery("example.com.", dns.TypeA)
-	query.UDPSize = 1232
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	resp, _, err := new(dns.Client).Exchange(ctx, query, "udp", "1.1.1.1:53")
-	if err != nil {
-		t.Fatalf("query: %v", err)
-	}
-
-	if resp.UDPSize == 0 {
-		t.Error("RFC 9715: server should advertise its buffer size")
-	}
-	t.Logf("RFC 9715: server advertises UDPSize=%d", resp.UDPSize)
+	wantAnswer(t, exchange(t, "tcp", addr, ednsQuery("host.example.", dns.TypeA)), set...)
 }

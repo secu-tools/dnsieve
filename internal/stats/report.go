@@ -138,8 +138,11 @@ type AnswerStats struct {
 	// TurnedAway counts SERVFAILs sent because the upstream lookup limit
 	// was reached.
 	TurnedAway uint64 `json:"turned_away"`
-	Rejected   uint64 `json:"rejected"`
-	DDR        uint64 `json:"ddr"`
+	// RecentFailure counts SERVFAILs sent without asking the upstreams,
+	// because the same lookup had just failed (cache.failure_ttl).
+	RecentFailure uint64 `json:"recent_failure"`
+	Rejected      uint64 `json:"rejected"`
+	DDR           uint64 `json:"ddr"`
 	// Local counts special-use and locally served names answered without
 	// any upstream (local_zones).
 	Local uint64 `json:"local"`
@@ -289,6 +292,7 @@ func (r *Reporter) Build(reason string) Report {
 		Stale:           out(OutcomeStale),
 		BlockedStale:    out(OutcomeStaleBlocked),
 		TurnedAway:      out(OutcomeTurnedAway),
+		RecentFailure:   out(OutcomeRecentFailure),
 		Rejected:        out(OutcomeRejected),
 		DDR:             out(OutcomeDDR),
 		Local:           out(OutcomeLocal),
@@ -471,6 +475,7 @@ func Lines(r Report) []string {
 		whitelistText(a, r.Whitelist != nil),
 		nonZero("stale", a.Stale),
 		nonZero("failed", a.UpstreamFailed),
+		nonZero("recent failure", a.RecentFailure),
 		nonZero("turned away", a.TurnedAway),
 		nonZero("rejected", a.Rejected),
 		nonZero("DDR", a.DDR),

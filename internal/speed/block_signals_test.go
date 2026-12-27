@@ -86,26 +86,26 @@ func TestQueryDomain_UsesServerBlockSignals(t *testing.T) {
 	q := testutil.Query("x.example.com", dns.TypeA)
 
 	r := &ServerResult{blockSignals: speedSignals(t, "ede:18")}
-	queryDomainType(r, &mockSpeedClient{resp: speedRcodeResp(q, dns.RcodeRefused)}, "x.example.com", dns.TypeA)
+	queryDomainType(t.Context(), r, &mockSpeedClient{resp: speedRcodeResp(q, dns.RcodeRefused)}, "x.example.com", dns.TypeA)
 	if r.DNSErrors != 1 || r.Refused != 0 || r.Blocked != 0 || r.SuccessCount != 0 {
 		t.Errorf("unmatched REFUSED: DNSErrors=%d Refused=%d Blocked=%d Success=%d", r.DNSErrors, r.Refused, r.Blocked, r.SuccessCount)
 	}
 
 	r = &ServerResult{blockSignals: speedSignals(t, "refused")}
-	queryDomainType(r, &mockSpeedClient{resp: speedRcodeResp(q, dns.RcodeRefused)}, "x.example.com", dns.TypeA)
+	queryDomainType(t.Context(), r, &mockSpeedClient{resp: speedRcodeResp(q, dns.RcodeRefused)}, "x.example.com", dns.TypeA)
 	if r.Refused != 1 || r.SuccessCount != 1 || r.DomainResults[0].BlockSignal != "refused" {
 		t.Errorf("matched REFUSED: Refused=%d Success=%d signal=%q", r.Refused, r.SuccessCount, r.DomainResults[0].BlockSignal)
 	}
 
 	r = &ServerResult{blockSignals: speedSignals(t, "servfail+ede:18")}
-	queryDomainType(r, &mockSpeedClient{resp: speedRcodeResp(q, dns.RcodeServerFailure, 18)}, "x.example.com", dns.TypeA)
+	queryDomainType(t.Context(), r, &mockSpeedClient{resp: speedRcodeResp(q, dns.RcodeServerFailure, 18)}, "x.example.com", dns.TypeA)
 	if r.Blocked != 1 || r.DNSErrors != 0 {
 		t.Errorf("servfail+ede:18: Blocked=%d DNSErrors=%d", r.Blocked, r.DNSErrors)
 	}
 
 	// No signals set: the default set applies.
 	r = &ServerResult{}
-	queryDomainType(r, &mockSpeedClient{resp: speedRcodeResp(q, dns.RcodeRefused)}, "x.example.com", dns.TypeA)
+	queryDomainType(t.Context(), r, &mockSpeedClient{resp: speedRcodeResp(q, dns.RcodeRefused)}, "x.example.com", dns.TypeA)
 	if r.Refused != 1 {
 		t.Errorf("default signals: Refused=%d, want 1", r.Refused)
 	}
@@ -113,7 +113,7 @@ func TestQueryDomain_UsesServerBlockSignals(t *testing.T) {
 
 func TestTestServer_InvalidBlockSignals(t *testing.T) {
 	srv := config.UpstreamServer{Address: "192.0.2.1:53", Protocol: "udp", BlockSignals: []string{"bogus"}}
-	r := testServer(srv, config.ClientTLS{}, "", "auto", []Target{{Domain: "example.com", Types: []uint16{dns.TypeA}}})
+	r := testServer(t.Context(), srv, config.ClientTLS{}, "", "auto", []Target{{Domain: "example.com", Types: []uint16{dns.TypeA}}})
 	if r.TotalQueries != 0 {
 		t.Errorf("TotalQueries=%d, want no queries with invalid block_signals", r.TotalQueries)
 	}
@@ -139,7 +139,7 @@ func TestRunTests_BlockSignalsFromConfig(t *testing.T) {
 		},
 		UpstreamSettings: config.UpstreamSettings{TLS: noVerify},
 	}
-	results := runTests(cfg, []string{"x.example.com"})
+	results := runTests(t.Context(), cfg, []string{"x.example.com"})
 	if len(results) != 2 {
 		t.Fatalf("got %d results, want 2", len(results))
 	}

@@ -6,10 +6,13 @@
 package smoke_test
 
 import (
+	"context"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -45,70 +48,202 @@ func TestSmoke_VersionFlag(t *testing.T) {
 	t.Logf("version output: %s", strings.TrimSpace(string(out)))
 }
 
-// TestSmoke_ConfigGeneration verifies that GenerateDefaultConfig writes a
-// valid TOML file that the binary can parse without error.
-func TestSmoke_ConfigGeneration(t *testing.T) {
-	dir := smokeTempDir(t)
-
-	cfgPath := filepath.Join(dir, "config.toml")
-
-	// Use the generate path via config package import is not available here,
-	// so we write a known minimal config and verify the binary starts cleanly.
-	content := minimalConfig(findFreePort(t))
-	if err := os.WriteFile(cfgPath, []byte(content), 0600); err != nil {
-		t.Fatalf("write config: %v", err)
+// localConfig is a config for the given plain listener port and plain DNS
+// upstreams, which defaults to one that nothing answers on. Tests that use it
+// need no internet access.
+func localConfig(port int, upstreams ...string) string {
+	if len(upstreams) == 0 {
+		upstreams = []string{"127.0.0.1:9"}
 	}
-
-	_, err := os.Stat(cfgPath)
-	if err != nil {
-		t.Fatalf("config file not created: %v", err)
+	var b strings.Builder
+	for _, addr := range upstreams {
+		fmt.Fprintf(&b, "[[upstream]]\naddress = %q\nprotocol = \"udp\"\n\n", addr)
 	}
-
-	// Verify the file is non-empty and contains expected keys.
-	data, err := os.ReadFile(cfgPath)
-	if err != nil {
-		t.Fatalf("read config: %v", err)
-	}
-	if !strings.Contains(string(data), "[[upstream]]") {
-		t.Error("generated config missing [[upstream]] section")
-	}
-	if !strings.Contains(string(data), "[downstream.plain]") {
-		t.Error("generated config missing [downstream.plain] section")
-	}
-	t.Logf("config size: %d bytes", len(data))
+	fmt.Fprintf(&b, "[downstream.plain]\nenabled = true\nlisten_addresses = [\"127.0.0.1\"]\nport = %d\n", port)
+	return b.String()
 }
 
-// TestSmoke_StartupAndShutdown verifies that the binary starts cleanly with
-// a valid config and shuts down gracefully when its context is cancelled.
-func TestSmoke_StartupAndShutdown(t *testing.T) {
-	dir := smokeTempDir(t)
-	port := findFreePort(t)
-	cfgPath := writeConfig(t, dir, minimalConfig(port))
+// process is a running DNSieve binary and its output.
+type process struct {
+	cmd    *exec.Cmd
+	output *testutil.SyncBuffer
+	done   chan struct{} // closed once it has exited, with err set
+	err    error
+}
 
-	cmd := exec.Command(dnsieveBinary, "--cfgfile", cfgPath)
-	cmd.Dir = dir
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-
-	if err := cmd.Start(); err != nil {
+// launch starts the binary with cfgPath, logging to dir, without waiting for
+// it to be ready. It is killed when the test ends if it still runs.
+func launch(t *testing.T, dir, cfgPath string) *process {
+	t.Helper()
+	p := &process{output: new(testutil.SyncBuffer), done: make(chan struct{})}
+	p.cmd = exec.Command(dnsieveBinary, "--cfgfile", cfgPath, "--logdir", dir)
+	p.cmd.Dir = dir
+	p.cmd.Stdout, p.cmd.Stderr = p.output, p.output
+	allowShutdownRequest(p.cmd)
+	if err := p.cmd.Start(); err != nil {
 		t.Fatalf("start binary: %v", err)
 	}
+	go func() {
+		p.err = p.cmd.Wait()
+		close(p.done)
+	}()
+	t.Cleanup(func() {
+		_ = p.cmd.Process.Kill()
+		<-p.done
+		if t.Failed() {
+			t.Logf("output:\n%s", p.output)
+		}
+	})
+	return p
+}
 
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
-	if !testutil.WaitForPort("tcp", addr, 30*time.Second) {
-		cmd.Process.Kill()
-		t.Fatalf("server did not start listening on %s within 30s", addr)
-	}
-	t.Logf("server listening on %s", addr)
-
-	cmd.Process.Kill()
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
+// wait returns how the process exited, and fails the test if it is still
+// running after timeout.
+func (p *process) wait(t *testing.T, timeout time.Duration) error {
+	t.Helper()
 	select {
-	case <-done:
-	case <-time.After(15 * time.Second):
-		t.Error("binary did not exit within 15s after kill")
+	case <-p.done:
+		return p.err
+	case <-time.After(timeout):
+		t.Fatalf("still running after %v", timeout)
+		return nil
 	}
+}
+
+// wantLocalhost fails unless the process starts to answer on port within 10
+// seconds. It answers localhost itself, without an upstream.
+func (p *process) wantLocalhost(t *testing.T, port int) {
+	t.Helper()
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	for deadline := time.Now().Add(10 * time.Second); !testutil.WaitForDNS(addr, 200*time.Millisecond); {
+		select {
+		case <-p.done:
+			t.Fatalf("exited instead of answering on port %d: %v", port, p.err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no DNS answer on port %d within 10s of the start", port)
+		}
+	}
+	if resp := queryUDP(t, port, "localhost", dns.TypeA); resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 1 {
+		t.Errorf("localhost A: %v", resp)
+	}
+}
+
+// TestSmoke_ConfigGeneration verifies that the binary offers to write a config
+// file when there is none, and starts with the file it wrote. Only the listen
+// address is changed, to one that is free and needs no privileges.
+func TestSmoke_ConfigGeneration(t *testing.T) {
+	dir := smokeTempDir(t)
+	cfgPath := filepath.Join(dir, "new", "config.toml")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, dnsieveBinary, "--cfgfile", cfgPath, "--logdir", dir)
+	cmd.Dir = dir
+	cmd.Stdin = strings.NewReader("y\n")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("generate config: %v\n%s", err, out)
+	}
+	data, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read generated config: %v", err)
+	}
+	if info, err := os.Stat(cfgPath); err != nil {
+		t.Fatal(err)
+	} else if runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
+		t.Errorf("generated config has mode %v, want 0600: it may hold a private key", info.Mode().Perm())
+	}
+
+	port := findFreePort(t)
+	const table = "\n[downstream.plain]\n"
+	content := strings.ReplaceAll(string(data), "\r\n", "\n")
+	if strings.Count(content, table) != 1 {
+		t.Fatalf("generated config has no [downstream.plain] table:\n%s", content)
+	}
+	content = strings.Replace(content, table, fmt.Sprintf("%slisten_addresses = [\"127.0.0.1\"]\nport = %d\n", table, port), 1)
+	launch(t, dir, writeConfig(t, dir, content)).wantLocalhost(t, port)
+}
+
+// TestSmoke_ShutdownAndRestart verifies that the binary stops cleanly when
+// asked to, with exit code 0, and that it can be started again on the same port
+// straight away.
+func TestSmoke_ShutdownAndRestart(t *testing.T) {
+	dir := smokeTempDir(t)
+	port := findFreePort(t)
+	cfgPath := writeConfig(t, dir, localConfig(port))
+	for range 2 {
+		p := launch(t, dir, cfgPath)
+		p.wantLocalhost(t, port)
+		if err := requestShutdown(p.cmd.Process); err != nil {
+			t.Fatalf("request shutdown: %v", err)
+		}
+		if err := p.wait(t, 15*time.Second); err != nil {
+			t.Fatalf("exit after a shutdown request: %v, want code 0", err)
+		}
+		if !strings.Contains(p.output.String(), "shutting down") {
+			t.Error("the output does not mention the shutdown")
+		}
+	}
+}
+
+// TestSmoke_StartupErrors verifies that a problem that keeps DNSieve from
+// working ends it with a non-zero exit code and a message that names it.
+func TestSmoke_StartupErrors(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	taken := ln.Addr().(*net.TCPAddr).Port
+
+	for _, tc := range []struct {
+		name, config string
+		want         string // in the output
+	}{
+		{"syntax", "not toml [[[\n", "Failed to load config"},
+		{"invalid_value", strings.Replace(localConfig(findFreePort(t)), `"udp"`, `"carrier-pigeon"`, 1), `unsupported protocol "carrier-pigeon"`},
+		{"port_in_use", localConfig(taken), fmt.Sprintf("bind TCP 127.0.0.1:%d", taken)},
+		{"missing_certificate", localConfig(findFreePort(t)) + fmt.Sprintf(`
+[downstream.dot]
+enabled = true
+listen_addresses = ["127.0.0.1"]
+port = %d
+
+[downstream.tls]
+cert_file = "missing-cert.pem"
+key_file = "missing-key.pem"
+`, findFreePort(t)), "missing-cert.pem"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := smokeTempDir(t)
+			p := launch(t, dir, writeConfig(t, dir, tc.config))
+			if err := p.wait(t, 15*time.Second); err == nil {
+				t.Error("exit code 0, want an error")
+			}
+			if out := p.output.String(); !strings.Contains(out, tc.want) {
+				t.Errorf("the output does not contain %q", tc.want)
+			}
+		})
+	}
+}
+
+// TestSmoke_ServesWhileUpstreamsAreSilent verifies that queries are answered
+// right after the start even when no upstream replies to the startup speed
+// test, which then takes many seconds.
+func TestSmoke_ServesWhileUpstreamsAreSilent(t *testing.T) {
+	dir := smokeTempDir(t)
+	var upstreams []string
+	for range 3 {
+		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Skipf("cannot listen on UDP: %v", err)
+		}
+		defer pc.Close()
+		upstreams = append(upstreams, pc.LocalAddr().String())
+	}
+	port := findFreePort(t)
+	launch(t, dir, writeConfig(t, dir, localConfig(port, upstreams...))).wantLocalhost(t, port)
 }
 
 // TestSmoke_MissingConfigExitsNonZero verifies that the binary exits with an

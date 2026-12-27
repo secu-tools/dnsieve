@@ -3,6 +3,8 @@
 package service
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -152,5 +154,22 @@ func TestValidateUnitText(t *testing.T) {
 	}
 	if err := validateUnitText("x\nExecStartPre=/bin/false"); err == nil {
 		t.Error("a label with a line break must be rejected")
+	}
+}
+
+func TestFillDefaults_MakesPathsAbsolute(t *testing.T) {
+	cfg := &ServiceConfig{CfgFile: "config.toml", ExePath: "/usr/bin/dnsieve"}
+	if err := fillDefaults(cfg); err != nil {
+		t.Fatal(err)
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(wd, "config.toml"); cfg.CfgFile != want {
+		t.Errorf("CfgFile = %q, want %q", cfg.CfgFile, want)
+	}
+	if cfg.LogDir != "" {
+		t.Errorf("LogDir = %q, want it left empty", cfg.LogDir)
 	}
 }

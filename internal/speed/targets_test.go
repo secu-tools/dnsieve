@@ -240,7 +240,7 @@ func TestQueryDomainType_SendsTypeAndRecordsAnswers(t *testing.T) {
 	)
 	client := &recordingMockClient{inner: mockSpeedClient{resp: resp}}
 	r := &ServerResult{}
-	queryDomainType(r, client, "example.com", dns.TypeMX)
+	queryDomainType(t.Context(), r, client, "example.com", dns.TypeMX)
 
 	if got := client.lastQuery.Question[0]; dns.RRToType(got) != dns.TypeMX {
 		t.Errorf("sent qtype %d, want MX", dns.RRToType(got))
@@ -269,7 +269,7 @@ func TestQueryDomainType_AddressTypesHaveNoAnswerLines(t *testing.T) {
 	for _, qt := range []uint16{dns.TypeA, dns.TypeAAAA} {
 		q := testutil.Query("example.com", dns.TypeA)
 		r := &ServerResult{}
-		queryDomainType(r, &mockSpeedClient{resp: speedAddrResp(q, "192.0.2.1")}, "example.com", qt)
+		queryDomainType(t.Context(), r, &mockSpeedClient{resp: speedAddrResp(q, "192.0.2.1")}, "example.com", qt)
 		dr := r.DomainResults[0]
 		if dr.QType != qt || dr.Answers != nil || len(dr.ResolvedIPs) != 1 {
 			t.Errorf("%s: QType=%d Answers=%v ResolvedIPs=%v", dnsutil.TypeToString(qt), dr.QType, dr.Answers, dr.ResolvedIPs)
@@ -282,7 +282,7 @@ func TestQueryDomainType_NoData(t *testing.T) {
 	q := new(dns.Msg)
 	dnsutil.SetQuestion(q, "example.com.", dns.TypeCAA)
 	r := &ServerResult{}
-	queryDomainType(r, &mockSpeedClient{resp: typedResp(q)}, "example.com", dns.TypeCAA)
+	queryDomainType(t.Context(), r, &mockSpeedClient{resp: typedResp(q)}, "example.com", dns.TypeCAA)
 	dr := r.DomainResults[0]
 	if dr.Status != "NODATA" || dr.Answers != nil || r.SuccessCount != 1 {
 		t.Errorf("Status=%q Answers=%v Success=%d, want NODATA, none, 1", dr.Status, dr.Answers, r.SuccessCount)
@@ -295,7 +295,7 @@ func TestQueryDomainType_BlockSignalsApplyToAnyType(t *testing.T) {
 	q := new(dns.Msg)
 	dnsutil.SetQuestion(q, "blocked.example.com.", dns.TypeTXT)
 	r := &ServerResult{blockSignals: speedSignals(t, "refused")}
-	queryDomainType(r, &mockSpeedClient{resp: speedRcodeResp(q, dns.RcodeRefused)}, "blocked.example.com", dns.TypeTXT)
+	queryDomainType(t.Context(), r, &mockSpeedClient{resp: speedRcodeResp(q, dns.RcodeRefused)}, "blocked.example.com", dns.TypeTXT)
 	dr := r.DomainResults[0]
 	if dr.Status != "REFUSED" || dr.BlockSignal != "refused" || dr.QType != dns.TypeTXT {
 		t.Errorf("Status=%q signal=%q QType=%d", dr.Status, dr.BlockSignal, dr.QType)
@@ -304,7 +304,7 @@ func TestQueryDomainType_BlockSignalsApplyToAnyType(t *testing.T) {
 
 func TestQueryDomainType_ErrorKeepsType(t *testing.T) {
 	r := &ServerResult{}
-	queryDomainType(r, &mockSpeedClient{err: &testError{"connection refused"}}, "example.com", dns.TypeNS)
+	queryDomainType(t.Context(), r, &mockSpeedClient{err: &testError{"connection refused"}}, "example.com", dns.TypeNS)
 	dr := r.DomainResults[0]
 	if dr.QType != dns.TypeNS || dr.Status != "CONN_ERR" {
 		t.Errorf("QType=%d Status=%q, want NS CONN_ERR", dr.QType, dr.Status)
@@ -559,7 +559,7 @@ func TestRunInteractiveTest_InvalidEntrySendsNothing(t *testing.T) {
 func TestRunTests_OneTypePerDomain(t *testing.T) {
 	addr, seen := recordingUDPServer(t)
 	cfg := &config.Config{Upstream: []config.UpstreamServer{{Address: addr, Protocol: "udp"}}}
-	results := runTests(cfg, []string{"example.com", "example.net"})
+	results := runTests(t.Context(), cfg, []string{"example.com", "example.net"})
 	want := []seenQuery{{"example.com.", dns.TypeA}, {"example.net.", dns.TypeA}}
 	if got := seen(); !slices.Equal(got, want) {
 		t.Errorf("queries=%v, want %v", got, want)
@@ -572,7 +572,7 @@ func TestRunTests_OneTypePerDomain(t *testing.T) {
 func TestRunTargets_TXTAnswerEndToEnd(t *testing.T) {
 	addr, _ := recordingUDPServer(t)
 	cfg := &config.Config{Upstream: []config.UpstreamServer{{Address: addr, Protocol: "udp"}}}
-	results := runTargets(cfg, []Target{{"example.com", []uint16{dns.TypeTXT}}})
+	results := runTargets(t.Context(), cfg, []Target{{"example.com", []uint16{dns.TypeTXT}}})
 	dr := results[0].DomainResults[0]
 	if dr.Status != "OK" || !slices.Equal(dr.Answers, []string{`TXT "hello"`}) {
 		t.Errorf("Status=%q Answers=%q", dr.Status, dr.Answers)

@@ -6,7 +6,6 @@ package server
 import (
 	"encoding/hex"
 	"math"
-	"net"
 	"net/url"
 	"strconv"
 	"strings"
@@ -21,17 +20,6 @@ import (
 	"github.com/secu-tools/dnsieve/internal/logging"
 	"github.com/secu-tools/dnsieve/internal/upstream"
 )
-
-// toPunycode normalizes a bare domain name (no trailing dot) to its
-// ASCII/Punycode representation. Unicode labels (e.g. those received
-// verbatim in DNS wire bytes from a non-conforming client) are converted
-// to their ACE form. On error the input is returned unchanged.
-func toPunycode(name string) string {
-	if ascii, ok := dnsmsg.LookupASCII(name); ok {
-		return ascii
-	}
-	return name
-}
 
 // normalizeQueryName converts a DNS question name (which may contain
 // non-ASCII labels from non-conforming clients) to its Punycode/ACE form
@@ -73,12 +61,7 @@ func splitClientAddress(address string, protocol string) (string, int) {
 		return u.String(), port
 	}
 	// "dot", "udp", or other: address is expected to be host:port.
-	host, portStr, err := net.SplitHostPort(address)
-	if err != nil {
-		return address, 0
-	}
-	port, _ := strconv.Atoi(portStr)
-	return host, port
+	return parseRemoteAddrString(address)
 }
 
 // extractResolvedIPs returns the IP address strings from A and AAAA records
@@ -114,7 +97,7 @@ func buildClientInfo(query *dns.Msg, meta *ClientMeta) *logging.RequestInfo {
 	q := query.Question[0]
 	// Always use the wire-format name stripped of trailing dot and normalized
 	// to Punycode/ACE form (some clients send Unicode labels directly).
-	ace := toPunycode(strings.TrimSuffix(q.Header().Name, "."))
+	ace := dnsmsg.ToASCII(strings.TrimSuffix(q.Header().Name, "."))
 
 	ci := &logging.RequestInfo{
 		Domain: ace,
@@ -270,21 +253,7 @@ func buildResponseInfo(resp *dns.Msg) *logging.ResponseInfo {
 	}
 	ri.RCode = rcodeString(uint16(resp.Rcode))
 	ri.IPs = extractResolvedIPs(resp)
-	// Check for RRSIG records in Answer and Authority sections.
-	for _, rr := range resp.Answer {
-		if _, ok := rr.(*dns.RRSIG); ok {
-			ri.HasRRSIG = true
-			break
-		}
-	}
-	if !ri.HasRRSIG {
-		for _, rr := range resp.Ns {
-			if _, ok := rr.(*dns.RRSIG); ok {
-				ri.HasRRSIG = true
-				break
-			}
-		}
-	}
+	ri.HasRRSIG = dnsmsg.HasRRSIG(resp)
 	// Extract EDE from the pseudo-section of the response.
 	for _, rr := range resp.Pseudo {
 		if ede, ok := rr.(*dns.EDE); ok {

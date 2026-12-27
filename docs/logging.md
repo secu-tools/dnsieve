@@ -139,6 +139,7 @@ answer was used; its late answer is not used.
 | `rcode`         | string  | always   | Final DNS response code returned to the client        |
 | `shared`        | boolean | optional | This query did not ask the upstreams itself: an identical query was already waiting for them, and this one got a copy of its answer (see [caching.md](caching.md#sharing-identical-upstream-lookups)). `upstream` then lists that query's results, and `cacheable` is `false` because that query's lookup stored the answer. |
 | `turned_away`   | boolean | optional | No upstream was asked because the [lookup limit](configuration.md#lookup-limit-max_concurrent_lookups) was reached; the reply is SERVFAIL. |
+| `recent_failure` | boolean | optional | No upstream was asked because the same lookup had [just failed](caching.md#failed-lookups-rfc-9520); the reply is SERVFAIL. |
 
 #### `dns.cache`
 
@@ -449,7 +450,7 @@ INFO  | 2026/12/12 23:11:19 [server] stats last 1h    : 1,820 queries (0.5/s) | 
 | Line | What it shows |
 |------|---------------|
 | `queries` | Client queries since start, the average rate, how many were blocked, and the error response codes sent. |
-| `answers` | How each query was answered: from the cache, from the upstreams, blocked (and by what), via the whitelist, failed (SERVFAIL, no upstream answered), `stale` (an expired entry served because the upstreams could not answer in time, see [serve-stale](caching.md#serve-stale-rfc-8767)), `turned away` (SERVFAIL because the [lookup limit](configuration.md#lookup-limit-max_concurrent_lookups) was reached), rejected (malformed or unsupported), DDR, or `local` (a [local zone](configuration.md#local-zones) answer). A stale blocked reply counts as blocked, shown as `stale` in the blocked breakdown; `name` in the breakdown counts the blocks of another record type of the name, applied without asking the upstreams (see [blocking](configuration.md#a-block-applies-to-the-whole-name)). |
+| `answers` | How each query was answered: from the cache, from the upstreams, blocked (and by what), via the whitelist, failed (SERVFAIL, no upstream answered), `stale` (an expired entry served because the upstreams could not answer in time, see [serve-stale](caching.md#serve-stale-rfc-8767)), `recent failure` (SERVFAIL because the same lookup had [just failed](caching.md#failed-lookups-rfc-9520)), `turned away` (SERVFAIL because the [lookup limit](configuration.md#lookup-limit-max_concurrent_lookups) was reached), rejected (malformed or unsupported), DDR, or `local` (a [local zone](configuration.md#local-zones) answer). A stale blocked reply counts as blocked, shown as `stale` in the blocked breakdown; `name` in the breakdown counts the blocks of another record type of the name, applied without asking the upstreams (see [blocking](configuration.md#a-block-applies-to-the-whole-name)). |
 | `cache` | Hit ratio: queries answered from the cache out of those the cache could have answered (blacklisted, rejected and DDR queries never reach it). A stale answer counts as a miss: the cache had nothing fresh. `evicted` counts live entries dropped to make room: if it grows quickly, raise `max_entries`. `expired` counts entries removed after their TTL. |
 | `refresh` | Background refreshes (`renew_percent`): started, stored a fresh answer, found the name `now blocked`, `skipped` (answer not cacheable, or the lookup limit was reached), `failed` (no upstream answered), `shared` (joined a client lookup already in flight). |
 | `upstream` | Lookups sent to every upstream (client misses and refreshes) and the upstream queries they made; client misses that shared a lookup already in flight (a refresh that does is counted under `refresh` instead); and an estimate of the upstream queries saved by cache hits and sharing; the most lookups in flight at once, against the [lookup limit](configuration.md#lookup-limit-max_concurrent_lookups); and `turned away`, lookups not started because the limit was reached. |
@@ -480,7 +481,7 @@ JSON outputs get one `stats` event per report instead of the text lines:
       "by_answer": {"cache": 86598, "upstream": 17825, "blocked_upstream": 15100, "blocked_cache": 2804,
                     "blocked_name": 0, "blacklist": 300, "whitelist_cache": 0, "whitelist_lookup": 0,
                     "upstream_failed": 12, "stale": 0, "blocked_stale": 0, "turned_away": 0,
-                    "rejected": 3, "ddr": 0, "local": 0},
+                    "recent_failure": 0, "rejected": 3, "ddr": 0, "local": 0},
       "by_rcode": {"NOERROR": 123118, "NXDOMAIN": 2301, "SERVFAIL": 12},
       "by_protocol": {"udp": 120301, "tcp": 210, "dot": 4100, "doh": 820}
     },

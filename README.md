@@ -71,6 +71,20 @@ the block rules in [Block Detection](docs/protocol.md#block-detection).
 - Service install for Windows, Linux (systemd, OpenWRT) and macOS
 - Builds for Linux, Windows, macOS and OpenWRT (amd64/arm64), IPv4 and IPv6
 
+## Cloudflare Worker Version
+
+[dnsieve-cfw](https://github.com/secu-tools/dnsieve-cfw) does the same job
+as a Cloudflare Worker, with no server to run. Clients reach it over
+DNS-over-HTTPS only.
+
+<div align="center">
+
+Watch how the two versions differ:
+
+[<img src="docs/images/compare-video.png" alt="Watch the DNSieve and dnsieve-cfw comparison video on YouTube" width="560">](https://youtu.be/Nznuswi8Mv8)
+
+</div>
+
 ## Quick Start
 
 <div align="center">

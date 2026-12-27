@@ -6,64 +6,59 @@
 package rfc
 
 import (
-	"context"
+	"net"
 	"testing"
 	"time"
 
 	"codeberg.org/miekg/dns"
+
+	"github.com/secu-tools/dnsieve/internal/testutil"
 )
 
-// -- RFC 5966: DNS over TCP Requirements --
+// -- RFC 5966 / RFC 7766: DNS over TCP Requirements --
 
-// TestRFC5966_TCPIsSupported verifies recursive resolvers accept DNS queries
-// over TCP for ordinary lookups.
-func TestRFC5966_TCPIsSupported(t *testing.T) {
-	servers := []string{"1.1.1.1:53", "8.8.8.8:53"}
-	for _, server := range servers {
-		t.Run(server, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-			defer cancel()
-
-			query := makeQuery("example.com.", dns.TypeA)
-			resp, _, err := new(dns.Client).Exchange(ctx, query, "tcp", server)
-			if err != nil {
-				t.Fatalf("RFC 5966 TCP query to %s failed: %v", server, err)
-			}
-			if resp.Rcode != dns.RcodeSuccess {
-				t.Errorf("RFC 5966 TCP query to %s rcode=%s", server, dns.RcodeToString[resp.Rcode])
-			}
-		})
+// TestRFC7766_S6_2_1_ConnectionReuse: a client may send several queries on one
+// TCP connection.
+func TestRFC7766_S6_2_1_ConnectionReuse(t *testing.T) {
+	t.Parallel()
+	addr, _ := startProxy(t, answers(hostA), nil)
+	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	for i := range 3 {
+		q := makeQuery("host.example.", dns.TypeA)
+		m, err := testutil.ExchangeStream(conn, q)
+		if err != nil {
+			t.Fatalf("query %d on the connection: %v", i+1, err)
+		}
+		if m.ID != q.ID {
+			t.Errorf("query %d: reply ID %d, want %d", i+1, m.ID, q.ID)
+		}
+		wantAnswer(t, m, hostA)
 	}
 }
 
-// TestRFC5966_UDPTruncationThenTCPRetry verifies behavior for large payloads:
-// UDP may truncate, and TCP should return a non-truncated answer.
-func TestRFC5966_UDPTruncationThenTCPRetry(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
-
-	udpQuery := makeQuery("org.", dns.TypeDNSKEY)
-	udpQuery.UDPSize = 512
-
-	udpResp, _, err := new(dns.Client).Exchange(ctx, udpQuery, "udp", "1.1.1.1:53")
-	if err != nil {
-		t.Fatalf("RFC 5966 UDP phase failed: %v", err)
+// TestRFC7766_S5_TruncatedUpstreamReply: a truncated UDP reply is not used; the
+// upstream is asked again over TCP, and the client gets the whole answer.
+func TestRFC7766_S5_TruncatedUpstreamReply(t *testing.T) {
+	t.Parallel()
+	addr, up := startProxy(t, func(q *dns.Msg, network string) *dns.Msg {
+		resp := answers(hostA)(q, network)
+		if network == "udp" {
+			resp.Answer, resp.Truncated = nil, true
+		}
+		return resp
+	}, nil)
+	m := exchange(t, "udp", addr, makeQuery("host.example.", dns.TypeA))
+	wantAnswer(t, m, hostA)
+	if m.Truncated {
+		t.Error("TC set on a complete answer")
 	}
-
-	if !udpResp.Truncated {
-		t.Logf("RFC 5966: UDP response not truncated (rcode=%s answers=%d)", dns.RcodeToString[udpResp.Rcode], len(udpResp.Answer))
-		return
-	}
-
-	tcpQuery := makeQuery("org.", dns.TypeDNSKEY)
-	tcpResp, _, err := new(dns.Client).Exchange(ctx, tcpQuery, "tcp", "1.1.1.1:53")
-	if err != nil {
-		t.Fatalf("RFC 5966 TCP retry failed: %v", err)
-	}
-	if tcpResp.Truncated {
-		t.Error("RFC 5966: TCP retry should not be truncated")
-	}
-	if tcpResp.Rcode != dns.RcodeSuccess {
-		t.Errorf("RFC 5966: TCP retry rcode=%s", dns.RcodeToString[tcpResp.Rcode])
+	qs := up.Queries()
+	if len(qs) != 2 || qs[0].Network != "udp" || qs[1].Network != "tcp" {
+		t.Errorf("upstream queries %v, want one over UDP, then one over TCP", qs)
 	}
 }

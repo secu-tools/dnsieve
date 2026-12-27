@@ -3,21 +3,30 @@
 ## Quick Reference
 
 The build scripts run each suite and clean up after it, on Linux, macOS and
-Windows: `./build.sh -test` for unit tests and fuzz seeds, `-testall` for the
-release gate. All flags: [compilation.md](compilation.md#build-scripts).
-
-> [!NOTE]
-> Smoke, integration, e2e, RFC, and provider tests forward queries to real
-> upstream resolvers and require a working internet connection.
+Windows: `./build.sh -test` for unit tests, `-testall` for the release gate. All flags: [compilation.md](compilation.md#build-scripts).
 
 ## Test Suites
 
-- **Unit tests** (`go test ./...`) -- per-package tests, no network needed
-  for most.
+| Suite | Needs internet access |
+|---|---|
+| Unit, RFC compliance | No |
+| Smoke: startup, shutdown, config generation | No |
+| Smoke: live queries, service install | Yes |
+| Integration, e2e | Yes, for part of the tests |
+| Provider | Yes |
+
+A test that does not need a real resolver starts its own upstream with
+`testutil.StartUpstream`, which records the queries it receives, and DNSieve with
+`testproxy.Start`.
+
+- **Unit tests** (`go test ./...`) -- per-package tests, fuzz seeds included.
 - **Smoke tests** (`tests/smoke/`) -- build the real binary and run it as an
-  OS process: startup, config generation, shutdown, service install, and
-  live queries over plain DNS, DoH, and DoT. The right check before shipping
-  a release.
+  OS process: startup, startup errors, config generation, shutdown, restart,
+  service install, and live queries over plain DNS, DoH, and DoT. The right
+  check before shipping a release. The part that needs no internet access:
+  ```bash
+  go test -buildvcs=false -tags smoke -v -count=1 -run 'Smoke_(Version|Config|Missing|Startup|Shutdown|Serves|Cache|MultipleQ)' ./tests/smoke/
+  ```
 - **Integration tests** (`tests/integration/`) -- start an in-process server
   on loopback ports and query it over the wire. Run directly with:
   ```bash
@@ -30,7 +39,8 @@ release gate. All flags: [compilation.md](compilation.md#build-scripts).
   go test -tags e2e -v -count=1 ./tests/e2e/
   ```
 - **Provider tests** (`tests/providers/`) -- verify that specific DNS
-  providers block known malicious domains.
+  providers block known malicious domains, and that DNSieve can reach them over
+  DoT and DoH.
   ```bash
   go test -tags providers -v -count=1 ./tests/providers/
   ```

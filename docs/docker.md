@@ -48,8 +48,8 @@ port mappings in the compose file.
 
 ## Security
 
-The container runs as a non-root user (`dnsieve`, UID 1000) with a read-only
-root filesystem and all Linux capabilities dropped:
+With the compose file, the container runs as a non-root user (`dnsieve`,
+UID 1000) with a read-only root filesystem and all Linux capabilities dropped:
 
 | Control                          | Effect                                                           |
 |----------------------------------|------------------------------------------------------------------|
@@ -101,6 +101,7 @@ docker build --platform windows/arm64 --build-arg TARGETARCH=arm64 `
 mkdir -p config log
 docker run -d \
   --name dnsieve \
+  --user 1000:1000 \
   -p 5353:5353/udp -p 5353:5353/tcp \
   -v $(pwd)/config:/app/config \
   -v $(pwd)/log:/app/log \
@@ -124,7 +125,8 @@ docker build -f docker/Dockerfile --build-arg VERSION=1.0.0 --build-arg BUILD_NU
 ## Image Details
 
 - **Base:** `alpine:3.25`
-- **User:** `dnsieve` (UID 1000, non-root)
+- **User:** `dnsieve` (UID 1000, non-root), selected with `user:` in the
+  compose file or `--user 1000:1000`; without it the container runs as root
 - **Working directory:** `/app`
 - **Ports:** 5353/udp, 5353/tcp, 8853/tcp, 4433/tcp
 - **Volumes:** `/app/config` (config), `/app/log` (logs)

@@ -18,9 +18,11 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"codeberg.org/miekg/dns"
-	"codeberg.org/miekg/dns/dnsutil"
+	"golang.org/x/net/idna"
 
 	"github.com/secu-tools/dnsieve/internal/config"
 	"github.com/secu-tools/dnsieve/internal/dnsmsg"
@@ -71,7 +73,7 @@ func serveDoHAddresses(ctx context.Context, handler *Handler, addrs []string, po
 		srv := &http.Server{
 			Addr:              addr,
 			Handler:           mux,
-			ReadHeaderTimeout: 5 * time.Second,
+			ReadHeaderTimeout: clientReadTimeout,
 			ReadTimeout:       10 * time.Second,
 			WriteTimeout:      10 * time.Second,
 			IdleTimeout:       dohIdleTimeout(cfg),
@@ -218,11 +220,12 @@ func buildQueryFromJSONParams(params url.Values) ([]byte, int, string) {
 	if name == "" {
 		return nil, http.StatusBadRequest, "Missing ?name= parameter."
 	}
-	// RFC 1035: domain names are limited to 253 characters (without trailing
-	// dot). Enforce this before packing so an oversized name returns 400
-	// (client error) instead of 500 (internal error).
-	if len(name) > 253 {
-		return nil, http.StatusBadRequest, "Name parameter exceeds the maximum DNS name length of 253 characters."
+	name, ok := jsonNameASCII(name)
+	if ok {
+		name, ok = unescapeName(name)
+	}
+	if !ok {
+		return nil, http.StatusBadRequest, "Invalid domain name."
 	}
 
 	typeStr := params.Get("type")
@@ -235,13 +238,7 @@ func buildQueryFromJSONParams(params url.Values) ([]byte, int, string) {
 		return nil, http.StatusBadRequest, "Invalid type parameter."
 	}
 
-	name = dnsutil.Fqdn(name)
-	query := dnsutil.SetQuestion(new(dns.Msg), name, qtype)
-	if query == nil {
-		// dnsutil.SetQuestion returns nil when qtype is valid (non-zero) but
-		// not registered in dns.TypeToRR (e.g. meta-qtypes like ANY/255).
-		return nil, http.StatusBadRequest, "Unsupported DNS type."
-	}
+	query := newJSONQuery(name, qtype)
 	query.ID = 0 // RFC 8484 s4.1
 
 	// ?do= and ?cd= stand in for the DO and CD bits.
@@ -269,6 +266,80 @@ func buildQueryFromJSONParams(params url.Values) ([]byte, int, string) {
 		return nil, http.StatusBadRequest, "Invalid domain name."
 	}
 	return query.Data, http.StatusOK, ""
+}
+
+// jsonIDNA converts one label as idna.Lookup does, but accepts a hyphen at
+// either end, which only registration forbids (RFC 5891 s4.2.3.1, s5.4).
+var jsonIDNA = idna.New(idna.MapForLookup(), idna.BidiRule(), idna.StrictDomainName(true),
+	idna.VerifyDNSLength(true), idna.CheckHyphens(false))
+
+// labelSeparators maps the other label separators to a dot (UTS 46 s2.3).
+var labelSeparators = strings.NewReplacer("\u3002", ".", "\uff0e", ".", "\uff61", ".")
+
+// maxUnicodeName is the most bytes a Unicode name of 253 characters takes.
+const maxUnicodeName = 253 * utf8.UTFMax
+
+// jsonNameASCII returns the name to query for ?name=. An internationalized
+// label must be in its A-label ("xn--") form in a DNS query (RFC 5891 s3.2); ok
+// is false when it has none. An ASCII name is returned as typed, any other in
+// lower case.
+func jsonNameASCII(name string) (ascii string, ok bool) {
+	if !dnsmsg.HasNonASCII(name) {
+		return name, true
+	}
+	if len(name) > maxUnicodeName {
+		return "", false
+	}
+	labels := strings.Split(labelSeparators.Replace(name), ".")
+	for i, label := range labels {
+		if labels[i], ok = labelASCII(label); !ok {
+			return "", false
+		}
+	}
+	return dnsmsg.LowerName(strings.Join(labels, ".")), true
+}
+
+// labelASCII returns an ASCII label as typed and a Unicode one as its A-label;
+// ok is false when RFC 5891 s5.4 rejects it. The idna package allows more
+// characters than IDNA 2008, so those are checked here, as is "--" in the third
+// and fourth positions.
+func labelASCII(label string) (ascii string, ok bool) {
+	if !dnsmsg.HasNonASCII(label) {
+		return label, true
+	}
+	ascii, err := jsonIDNA.ToASCII(label)
+	if err != nil {
+		return "", false
+	}
+	uLabel, err := jsonIDNA.ToUnicode(ascii)
+	if err != nil || strings.ContainsFunc(uLabel, idnaDisallowed) {
+		return "", false
+	}
+	if r := []rune(uLabel); uLabel != ascii && len(r) >= 4 && r[2] == '-' && r[3] == '-' {
+		return "", false
+	}
+	return ascii, true
+}
+
+// idnaDisallowed reports whether IDNA 2008 does not allow r in a mapped label
+// (DISALLOWED, RFC 5892 s3).
+func idnaDisallowed(r rune) bool {
+	switch {
+	case r == '-', r == 0x200c, r == 0x200d: // the idna package checks the joiners' context
+		return false
+	case r == 0xb7, r == 0x375, r == 0x5f3, r == 0x5f4, r == 0x6fd, r == 0x6fe,
+		r == 0xf0b, r == 0x3007, r == 0x30fb: // exceptions allowed (s2.6)
+		return false
+	case r == 0x640, r == 0x7fa, r == 0x302e, r == 0x302f,
+		r >= 0x3031 && r <= 0x3035, r == 0x303b: // exceptions not allowed (s2.6)
+		return true
+	case r >= 0x1100 && r <= 0x11ff, r >= 0xa960 && r <= 0xa97f,
+		r >= 0xd7b0 && r <= 0xd7ff: // conjoining Hangul Jamo (s2.9)
+		return true
+	case r >= 0x20d0 && r <= 0x20ff, r >= 0x1d100 && r <= 0x1d24f: // ignorable blocks (s2.4)
+		return true
+	}
+	return !unicode.In(r, unicode.L, unicode.Mn, unicode.Mc, unicode.Nd)
 }
 
 // jsonFlag reports whether a JSON API flag parameter (?do=, ?cd=) is set:
@@ -302,20 +373,6 @@ func jsonECS(v string) *dns.SUBNET {
 		return nil
 	}
 	return edns.SubnetFromPrefix(p)
-}
-
-// parseQueryType converts a type string (e.g., "A", "AAAA", "28") to a
-// DNS type number.
-func parseQueryType(s string) uint16 {
-	// Try numeric first
-	if n, err := strconv.ParseUint(s, 10, 16); err == nil {
-		return uint16(n)
-	}
-	// Try standard name
-	if t, ok := dns.StringToType[strings.ToUpper(s)]; ok {
-		return t
-	}
-	return 0
 }
 
 // dohHandler processes a single DoH request per RFC 8484.
@@ -517,24 +574,29 @@ func computeMaxAge(msg *dns.Msg, emptyTTL uint32) uint32 {
 // dnsJSONResponse is the JSON API response format compatible with
 // Google/Cloudflare JSON DNS APIs.
 type dnsJSONResponse struct {
-	Status     int         `json:"Status"`
-	TC         bool        `json:"TC"`
-	RD         bool        `json:"RD"`
-	RA         bool        `json:"RA"`
-	AD         bool        `json:"AD"`
-	CD         bool        `json:"CD"`
-	Question   []dnsJSONRR `json:"Question,omitempty"`
-	Answer     []dnsJSONRR `json:"Answer,omitempty"`
-	Authority  []dnsJSONRR `json:"Authority,omitempty"`
-	Additional []dnsJSONRR `json:"Additional,omitempty"`
-	Comment    string      `json:"Comment,omitempty"`
+	Status     int               `json:"Status"`
+	TC         bool              `json:"TC"`
+	RD         bool              `json:"RD"`
+	RA         bool              `json:"RA"`
+	AD         bool              `json:"AD"`
+	CD         bool              `json:"CD"`
+	Question   []dnsJSONQuestion `json:"Question,omitempty"`
+	Answer     []dnsJSONRR       `json:"Answer,omitempty"`
+	Authority  []dnsJSONRR       `json:"Authority,omitempty"`
+	Additional []dnsJSONRR       `json:"Additional,omitempty"`
+	Comment    string            `json:"Comment,omitempty"`
+}
+
+type dnsJSONQuestion struct {
+	Name string `json:"name"`
+	Type uint16 `json:"type"`
 }
 
 type dnsJSONRR struct {
 	Name string `json:"name"`
 	Type uint16 `json:"type"`
-	TTL  uint32 `json:"TTL,omitempty"`
-	Data string `json:"data,omitempty"`
+	TTL  uint32 `json:"TTL"`
+	Data string `json:"data"`
 }
 
 func writeJSONResponse(w http.ResponseWriter, resp *dns.Msg, info replyInfo, logger *logging.Logger) {
@@ -547,15 +609,17 @@ func writeJSONResponse(w http.ResponseWriter, resp *dns.Msg, info replyInfo, log
 		CD:     resp.CheckingDisabled,
 	}
 
+	qname := ""
 	for _, q := range resp.Question {
-		jr.Question = append(jr.Question, dnsJSONRR{
-			Name: q.Header().Name,
+		qname = q.Header().Name
+		jr.Question = append(jr.Question, dnsJSONQuestion{
+			Name: presentName(qname),
 			Type: dns.RRToType(q),
 		})
 	}
-	jr.Answer = rrToJSON(resp.Answer)
-	jr.Authority = rrToJSON(resp.Ns)
-	jr.Additional = rrToJSON(resp.Extra)
+	jr.Answer = rrToJSON(resp.Answer, qname)
+	jr.Authority = rrToJSON(resp.Ns, qname)
+	jr.Additional = rrToJSON(resp.Extra, qname)
 
 	w.Header().Set("Content-Type", "application/dns-json")
 	setCacheControl(w, resp, info)
@@ -567,32 +631,27 @@ func writeJSONResponse(w http.ResponseWriter, resp *dns.Msg, info replyInfo, log
 	}
 }
 
-func rrToJSON(rrs []dns.RR) []dnsJSONRR {
+// rrToJSON converts rrs. A record of qname, the queried name, gets the client's
+// spelling of it: a cached record has that of the client it was fetched for.
+func rrToJSON(rrs []dns.RR, qname string) []dnsJSONRR {
 	if len(rrs) == 0 {
 		return nil
 	}
+	lower := dnsmsg.LowerName(qname)
 	out := make([]dnsJSONRR, 0, len(rrs))
 	for _, rr := range rrs {
+		name := rr.Header().Name
+		if dnsmsg.LowerName(name) == lower {
+			name = qname
+		}
 		out = append(out, dnsJSONRR{
-			Name: rr.Header().Name,
+			Name: presentName(name),
 			Type: dns.RRToType(rr),
 			TTL:  rr.Header().TTL,
 			Data: rrDataString(rr),
 		})
 	}
 	return out
-}
-
-// rrDataString returns the RDATA portion of an RR as a string.
-func rrDataString(rr dns.RR) string {
-	s := rr.String()
-	// The String() format is "owner TTL CLASS TYPE rdata..."
-	// We want everything after the type field.
-	parts := strings.Fields(s)
-	if len(parts) < 5 {
-		return s
-	}
-	return strings.Join(parts[4:], " ")
 }
 
 // dohError sends an HTTP error, which shared caches must not store

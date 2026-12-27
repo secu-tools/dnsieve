@@ -47,13 +47,17 @@ func bootstrapIPFamilyTOML() string {
 	return ""
 }
 
-// smokeTempDir creates a subdirectory inside smokeTmpDir for a single test.
+// smokeTempDir creates a new subdirectory inside smokeTmpDir for a single test.
 // It is NOT registered as t.Cleanup because the global cleanup in TestMain
 // handles removal of the entire smokeTmpDir tree.
 func smokeTempDir(t *testing.T) string {
 	t.Helper()
-	dir := filepath.Join(smokeTmpDir, t.Name())
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	parent := filepath.Join(smokeTmpDir, t.Name())
+	if err := os.MkdirAll(parent, 0700); err != nil {
+		t.Fatalf("create test temp dir: %v", err)
+	}
+	dir, err := os.MkdirTemp(parent, "") // with -count, one per run
+	if err != nil {
 		t.Fatalf("create test temp dir: %v", err)
 	}
 	return dir

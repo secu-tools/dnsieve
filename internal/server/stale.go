@@ -71,8 +71,8 @@ func (h *Handler) staleRecheck() time.Duration {
 }
 
 // earlyReply is a reply decided before the normal upstream path finishes,
-// ready to send: a stale answer, or the SERVFAIL for a lookup turned away by
-// the upstream lookup limit.
+// ready to send: a stale answer, or the SERVFAIL for a lookup that was not
+// started (turned away by the upstream lookup limit, or failed moments ago).
 type earlyReply struct {
 	resp    *dns.Msg
 	info    replyInfo
@@ -107,8 +107,6 @@ func (h *Handler) serveStale(ctx context.Context, query *dns.Msg, qname, qtype s
 		ev.DNS.Response = buildResponseInfo(resp)
 		h.logger.LogEvent(logging.LevelInfo, ev)
 	}
-	// RFC 5001: as on every other reply the proxy sends.
-	h.edns.HandleNSIDSubstitute(query, resp)
 	out := &earlyReply{resp: resp, info: replyInfo{emptyTTL: ttl}, outcome: stats.OutcomeStale}
 	if entry.Blocked {
 		out.info.blocked = true
@@ -136,21 +134,42 @@ func (h *Handler) turnedAwayReply(ctx context.Context, query *dns.Msg, qname, qt
 			return sr
 		}
 	}
+	return h.notAskedReply(ctx, query, qname, qtype, errTurnedAway,
+		&logging.DecisionInfo{TurnedAway: true}, stats.OutcomeTurnedAway)
+}
+
+// recentFailureReply answers query when the same lookup failed so recently
+// that it was not repeated (RFC 9520 section 3.2): with the stale answer when
+// there is one, else SERVFAIL. saved is how many upstream queries the lookup
+// would have made.
+func (h *Handler) recentFailureReply(ctx context.Context, query *dns.Msg, qname, qtype string, stale *cache.Entry, saved int) *earlyReply {
+	if stale != nil {
+		if sr := h.serveStale(ctx, query, qname, qtype, stale, staleReasonRecheck); sr != nil {
+			return sr
+		}
+	}
+	h.stats.RecordSaved(saved)
+	return h.notAskedReply(ctx, query, qname, qtype, errRecentFailure,
+		&logging.DecisionInfo{RecentFailure: true}, stats.OutcomeRecentFailure)
+}
+
+// notAskedReply is the SERVFAIL for a query no upstream was asked about, for
+// the given reason.
+func (h *Handler) notAskedReply(ctx context.Context, query *dns.Msg, qname, qtype string, reason error, decision *logging.DecisionInfo, outcome stats.Outcome) *earlyReply {
 	resp := dnsmsg.NewReply(query)
 	resp.Rcode = dns.RcodeServerFailure
 	resp.RecursionAvailable = true
-	h.logger.Debugf("Query %s %s -> final: rcode=SERVFAIL (upstream lookup limit reached)", qname, qtype)
+	h.logger.Debugf("Query %s %s -> final: rcode=SERVFAIL (%v)", qname, qtype, reason)
 	if h.logger.IsJSONEnabled() {
 		ev := logging.NewDNSQueryEvent(logging.LevelInfo, "server",
-			qname+" "+qtype+" -> SERVFAIL (upstream lookup limit reached)")
+			qname+" "+qtype+" -> SERVFAIL ("+reason.Error()+")")
 		ev.DNS.Request = buildClientInfo(query, ClientMetaFrom(ctx))
-		ev.DNS.Decision = &logging.DecisionInfo{RCode: "SERVFAIL", TurnedAway: true}
+		decision.RCode = "SERVFAIL"
+		ev.DNS.Decision = decision
 		ev.DNS.Response = buildResponseInfo(resp)
 		h.logger.LogEvent(logging.LevelInfo, ev)
 	}
-	// RFC 5001: as on every other reply the proxy sends.
-	h.edns.HandleNSIDSubstitute(query, resp)
-	return &earlyReply{resp: resp, outcome: stats.OutcomeTurnedAway}
+	return &earlyReply{resp: resp, outcome: outcome}
 }
 
 // clientTimer reports whether the client response timer applies: serve-stale

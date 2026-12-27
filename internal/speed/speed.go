@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -117,15 +118,42 @@ func RunInteractiveTest(cfg *config.Config, entries []string) error {
 	}
 	fmt.Fprintln(os.Stderr)
 
-	results := runTargets(cfg, targets)
+	results := runTargets(context.Background(), cfg, targets)
 	printResults(results, os.Stderr)
 	return nil
 }
 
-// RunStartupTest runs a brief speed test at startup and logs results.
-func RunStartupTest(cfg *config.Config, logger *logging.Logger) {
+// StartStartupTest runs RunStartupTest in the background, so the server does
+// not wait for it. stop ends the test, without waiting for the queries under
+// way, and returns once it no longer uses logger; call it before closing the
+// logger.
+func StartStartupTest(cfg *config.Config, logger *logging.Logger) (stop func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		RunStartupTest(ctx, cfg, logger)
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+// RunStartupTest runs a brief speed test and logs the results, or nothing if
+// ctx ends first.
+func RunStartupTest(ctx context.Context, cfg *config.Config, logger *logging.Logger) {
 	domains := DefaultTestDomains[:3] // Use fewer domains at startup
-	results := runTests(cfg, domains)
+	done := make(chan []ServerResult, 1)
+	go func() { done <- runTests(ctx, cfg, domains) }()
+	var results []ServerResult
+	select {
+	case results = <-done:
+	case <-ctx.Done():
+	}
+	if ctx.Err() != nil {
+		return
+	}
 
 	for _, r := range results {
 		if r.SuccessCount > 0 {
@@ -170,28 +198,35 @@ func speedIPFamily(cfg *config.Config) string {
 }
 
 // runTests queries each domain once, with A (or AAAA when
-// bootstrap_ip_family is ipv6). The startup test uses it.
-func runTests(cfg *config.Config, domains []string) []ServerResult {
-	qtype := familyQueryType(speedIPFamily(cfg))
+// bootstrap_ip_family is ipv6), testing every server at the same time. The
+// startup test uses it. Results are in the order of endpoints.
+func runTests(ctx context.Context, cfg *config.Config, domains []string) []ServerResult {
+	ipFamily := speedIPFamily(cfg)
+	qtype := familyQueryType(ipFamily)
 	targets := make([]Target, len(domains))
 	for i, d := range domains {
 		targets[i] = Target{Domain: d, Types: []uint16{qtype}}
 	}
-	return runTargets(cfg, targets)
+	servers := endpoints(cfg)
+	results := make([]ServerResult, len(servers))
+	var wg sync.WaitGroup
+	for i, u := range servers {
+		wg.Go(func() {
+			results[i] = testServer(ctx, u, cfg.UpstreamTLS(u), cfg.UpstreamSettings.BootstrapDNS, ipFamily, targets)
+		})
+	}
+	wg.Wait()
+	return results
 }
 
-func runTargets(cfg *config.Config, targets []Target) []ServerResult {
+// runTargets tests one server after another, for --speed: the servers are
+// compared, so none is measured while another is.
+func runTargets(ctx context.Context, cfg *config.Config, targets []Target) []ServerResult {
 	var results []ServerResult
-
-	bootstrapDNS := cfg.UpstreamSettings.BootstrapDNS
-	ipFamily := speedIPFamily(cfg)
-
 	for _, u := range endpoints(cfg) {
 		// Test with the TLS settings the proxy would use for this server.
-		r := testServer(u, cfg.UpstreamTLS(u), bootstrapDNS, ipFamily, targets)
-		results = append(results, r)
+		results = append(results, testServer(ctx, u, cfg.UpstreamTLS(u), cfg.UpstreamSettings.BootstrapDNS, speedIPFamily(cfg), targets))
 	}
-
 	return results
 }
 
@@ -205,7 +240,7 @@ func endpoints(cfg *config.Config) []config.UpstreamServer {
 	return out
 }
 
-func testServer(srv config.UpstreamServer, tlsCfg config.ClientTLS, bootstrapDNS, ipFamily string, targets []Target) ServerResult {
+func testServer(ctx context.Context, srv config.UpstreamServer, tlsCfg config.ClientTLS, bootstrapDNS, ipFamily string, targets []Target) ServerResult {
 	r := ServerResult{
 		Address:  srv.Address,
 		Protocol: srv.Protocol,
@@ -218,7 +253,7 @@ func testServer(srv config.UpstreamServer, tlsCfg config.ClientTLS, bootstrapDNS
 	}
 	r.blockSignals = signals
 
-	r.ResolveOK = checkBootstrapResolve(&r, srv, bootstrapDNS, ipFamily)
+	r.ResolveOK = checkBootstrapResolve(ctx, &r, srv, bootstrapDNS, ipFamily)
 
 	bootstrapIPs := upstream.ParseBootstrapDNSAddrs(bootstrapDNS)
 	client, err := createClient(srv, tlsCfg, bootstrapIPs, ipFamily)
@@ -232,7 +267,10 @@ func testServer(srv config.UpstreamServer, tlsCfg config.ClientTLS, bootstrapDNS
 
 	for _, t := range targets {
 		for _, qtype := range t.Types {
-			queryDomainType(&r, client, t.Domain, qtype)
+			if ctx.Err() != nil {
+				return r
+			}
+			queryDomainType(ctx, &r, client, t.Domain, qtype)
 		}
 	}
 	if c, ok := client.(interface{ NegotiatedTLS() string }); ok {
@@ -243,7 +281,7 @@ func testServer(srv config.UpstreamServer, tlsCfg config.ClientTLS, bootstrapDNS
 	return r
 }
 
-func checkBootstrapResolve(r *ServerResult, srv config.UpstreamServer, bootstrapDNS, ipFamily string) bool {
+func checkBootstrapResolve(ctx context.Context, r *ServerResult, srv config.UpstreamServer, bootstrapDNS, ipFamily string) bool {
 	if srv.Protocol != "doh" && srv.Protocol != "dot" {
 		return true
 	}
@@ -256,15 +294,13 @@ func checkBootstrapResolve(r *ServerResult, srv config.UpstreamServer, bootstrap
 		resolver = "system"
 	}
 	start := time.Now()
-	ips, err := resolveHost(host, bootstrapDNS, ipFamily)
+	ip, err := resolveHost(ctx, host, bootstrapDNS, ipFamily)
 	r.BootstrapLatency = time.Since(start)
 	if err != nil {
 		r.Errors = append(r.Errors, fmt.Sprintf("bootstrap DNS resolve failed for %s (via %s): %v", host, resolver, err))
 		return false
 	}
-	if len(ips) > 0 {
-		r.BootstrapIP = ips[0]
-	}
+	r.BootstrapIP = ip
 	return true
 }
 
@@ -274,7 +310,7 @@ func checkBootstrapResolve(r *ServerResult, srv config.UpstreamServer, bootstrap
 // Latency in the resulting DomainResult is the single end-to-end round-trip
 // measured from immediately before client.Query is called to immediately after
 // it returns.  Context creation and query assembly are not included.
-func queryDomainType(r *ServerResult, client upstream.Client, domain string, qtype uint16) {
+func queryDomainType(ctx context.Context, r *ServerResult, client upstream.Client, domain string, qtype uint16) {
 	r.TotalQueries++
 
 	query := new(dns.Msg)
@@ -286,11 +322,12 @@ func queryDomainType(r *ServerResult, client upstream.Client, domain string, qty
 	// EDE option, making it impossible to distinguish a genuine server failure
 	// from a policy block.
 	query.UDPSize = 4096
+	query.Security = true // DO, as the proxy's own queries
 
 	// Latency is measured as the single round-trip from query send to response
 	// receipt.  Context creation and query assembly are excluded from the timing
 	// window deliberately.
-	ctx, cancel := context.WithTimeout(context.Background(), speedQueryTimeout)
+	ctx, cancel := context.WithTimeout(ctx, speedQueryTimeout)
 	start := time.Now()
 	resp, err := client.Query(ctx, query)
 	elapsed := time.Since(start)
@@ -511,52 +548,21 @@ func extractHost(address, protocol string) string {
 	return ""
 }
 
-// resolveHost resolves host using bootstrapDNS (comma-separated host:port list)
-// or the system resolver when bootstrapDNS is empty.  ipFamily controls which
-// record type is queried: "ipv6" sends TypeAAAA, all other values use TypeA.
-func resolveHost(host, bootstrapDNS, ipFamily string) ([]string, error) {
-	if bootstrapDNS == "" {
-		return net.LookupHost(host)
-	}
-
+// resolveHost returns an address of host, from the bootstrapDNS servers
+// (comma-separated host:port list) the way the proxy looks it up, or from the
+// system resolver when there are none.
+func resolveHost(ctx context.Context, host, bootstrapDNS, ipFamily string) (string, error) {
 	addrs := upstream.ParseBootstrapDNSAddrs(bootstrapDNS)
 	if len(addrs) == 0 {
-		return net.LookupHost(host)
-	}
-
-	qtype := dns.TypeA
-	if ipFamily == "ipv6" {
-		qtype = dns.TypeAAAA
-	}
-
-	c := new(dns.Client)
-	m := new(dns.Msg)
-	dnsutil.SetQuestion(m, dnsutil.Fqdn(host), qtype)
-	m.RecursionDesired = true
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	var lastErr error
-	for _, addr := range addrs {
-		resp, _, err := c.Exchange(ctx, m, "udp", addr)
+		ips, err := net.DefaultResolver.LookupHost(ctx, host)
 		if err != nil {
-			lastErr = err
-			continue
+			return "", err
 		}
-		result := extractAnswerIPs(resp)
-		if len(result) > 0 {
-			return result, nil
-		}
-		lastErr = fmt.Errorf("no records returned from %s", addr)
+		return ips[0], nil // never empty without an error
 	}
-	if lastErr != nil {
-		return nil, lastErr
-	}
-	return nil, fmt.Errorf("no records returned")
+	return upstream.ResolveViaBootstrap(ctx, host, addrs, ipFamily)
 }
 
-// isTimeout reports whether err means the upstream did not answer in time.
 func isCertError(s string) bool {
 	lower := strings.ToLower(s)
 	return strings.Contains(lower, "certificate") ||

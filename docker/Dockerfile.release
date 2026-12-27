@@ -24,36 +24,22 @@ FROM alpine:3.25
 ARG TARGETARCH
 ARG TARGETVARIANT
 
-RUN apk add --no-cache ca-certificates tzdata su-exec && \
+RUN apk add --no-cache ca-certificates tzdata && \
     addgroup -S -g 1000 dnsieve && \
     adduser -S -u 1000 -G dnsieve dnsieve
 
-COPY docker-bin/ /tmp/bins/
-
-# Select the correct pre-built binary for this platform.
-# The naming convention concatenates TARGETARCH and TARGETVARIANT:
-#   arm + v7  -> armv7
-#   amd64 + (empty) -> amd64
-RUN set -e; \
-    BIN_ARCH="${TARGETARCH}${TARGETVARIANT}"; \
-    BIN="/tmp/bins/dnsieve-linux-${BIN_ARCH}"; \
-    if [ ! -f "${BIN}" ]; then \
-        echo "ERROR: pre-built binary not found: ${BIN}"; \
-        echo "Available binaries:"; ls /tmp/bins/ || true; \
-        exit 1; \
-    fi; \
-    mkdir -p /app && \
-    cp "${BIN}" /app/dnsieve && \
-    chmod +x /app/dnsieve && \
-    rm -rf /tmp/bins
-
 RUN mkdir -p /app/config /app/log && \
     chown -R dnsieve:dnsieve /app
+
+# The name joins TARGETARCH and TARGETVARIANT: arm + v7 -> armv7.
+COPY --chown=dnsieve:dnsieve --chmod=755 docker-bin/dnsieve-linux-${TARGETARCH}${TARGETVARIANT} /app/dnsieve
 
 COPY docker/docker-entrypoint.sh /docker-entrypoint.sh
 RUN chmod +x /docker-entrypoint.sh
 
 WORKDIR /app
+
+ENV DNSIEVE_CONTAINER=1
 
 EXPOSE 5353/udp 5353/tcp 8853/tcp 4433/tcp
 

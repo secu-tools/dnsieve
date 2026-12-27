@@ -553,7 +553,7 @@ func TestServeStale_FailedRefreshStartsRecheck(t *testing.T) {
 	h.HandleQuery(context.Background(), q)
 
 	up.set(modeError, "", 0)
-	refresh := h.refreshFunc(2 * time.Second)
+	refresh := h.refreshFunc()
 	refresh(makeQuery("refresh.example.", dns.TypeA))
 	waitExpired()
 	calls := up.calls.Load()

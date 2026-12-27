@@ -36,18 +36,18 @@ func TestE2E_DDR_Disabled(t *testing.T) {
 func TestE2E_DDR_Enabled(t *testing.T) {
 	cert := testutil.SelfSignedCert(t)
 	plainPort := findFreePort(t)
-	dohPort := findFreePort(t)
+	dotPort := findFreePort(t)
 
 	cfg := liveConfig()
 	cfg.Downstream.Plain.Enabled = true
 	cfg.Downstream.Plain.ListenAddresses = []string{"127.0.0.1"}
 	cfg.Downstream.Plain.Port = plainPort
-	cfg.Downstream.DoH.Enabled = true
-	cfg.Downstream.DoH.ListenAddresses = []string{"127.0.0.1"}
-	cfg.Downstream.DoH.Port = dohPort
-	cfg.Downstream.DoH.UsePlaintextHTTP = true
-	cfg.Downstream.DoT.Enabled = false
+	cfg.Downstream.DoT.Enabled = true
+	cfg.Downstream.DoT.ListenAddresses = []string{"127.0.0.1"}
+	cfg.Downstream.DoT.Port = dotPort
+	cfg.Downstream.DoH.Enabled = false
 	cfg.DDR.Enabled = true
+	cfg.DDR.Hostname = "dns.example.net"
 	cfg.Downstream.TLS.CertBase64 = cert.CertB64
 	cfg.Downstream.TLS.KeyBase64 = cert.KeyB64
 	cfg.UpstreamSettings.TimeoutMS = 5000
@@ -56,10 +56,12 @@ func TestE2E_DDR_Enabled(t *testing.T) {
 	defer cancel()
 
 	resp := queryUDP(t, plainPort, "_dns.resolver.arpa", dns.TypeSVCB)
-	if resp.Rcode != dns.RcodeSuccess && resp.Rcode != dns.RcodeNameError {
-		t.Fatalf("DDR enabled: rcode=%s", dns.RcodeToString[resp.Rcode])
+	if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 1 {
+		t.Fatalf("DDR enabled: rcode=%s answers=%d, want NOERROR with the DoT record", dns.RcodeToString[resp.Rcode], len(resp.Answer))
 	}
-	t.Logf("DDR enabled: rcode=%s answers=%d", dns.RcodeToString[resp.Rcode], len(resp.Answer))
+	if rec, ok := resp.Answer[0].(*dns.SVCB); !ok || rec.Target != "dns.example.net." {
+		t.Errorf("DDR record %v, want one for dns.example.net.", resp.Answer[0])
+	}
 }
 
 // TestE2E_DDR_WrongType verifies non-SVCB DDR queries are handled.
@@ -197,9 +199,9 @@ func TestE2E_RFC3225_DOBit(t *testing.T) {
 }
 
 // TestE2E_RFC3225_SharedCacheEntry verifies that a DO=0 and a DO=1 query for
-// the same name, which share one cache entry, are each answered for their
-// own DO bit: the DO bit echoed (RFC 3225 s3) and no RRSIG for the DO=0
-// client, whichever filled the entry.
+// the same signed name of a real resolver are each answered for their own DO
+// bit: the DO bit echoed (RFC 3225 s3) and no RRSIG for the DO=0 client. That
+// they share one cache entry is checked by tests/rfc.
 func TestE2E_RFC3225_SharedCacheEntry(t *testing.T) {
 	port := findFreePort(t)
 	cfg := plainConfig(port)
@@ -288,37 +290,4 @@ func TestE2E_RFC8482_ANY_TCP(t *testing.T) {
 		t.Errorf("RFC 8482: ANY TCP got REFUSED")
 	}
 	t.Logf("RFC 8482 ANY TCP: rcode=%s answers=%d", dns.RcodeToString[resp.Rcode], len(resp.Answer))
-}
-
-// ============================================================
-// RFC 6672: DNAME synthesis
-// ============================================================
-
-// TestE2E_RFC6672_DNAME_Synthesis verifies CNAME is synthesized for DNAME records.
-func TestE2E_RFC6672_DNAME_Synthesis(t *testing.T) {
-	port := findFreePort(t)
-	cfg := plainConfig(port)
-	cancel := startServer(t, cfg)
-	defer cancel()
-
-	resp := queryUDP(t, port, "www.bbc.co.uk", dns.TypeA)
-	if resp.Rcode != dns.RcodeSuccess && resp.Rcode != dns.RcodeNameError {
-		t.Logf("DNAME: rcode=%s", dns.RcodeToString[resp.Rcode])
-	}
-
-	hasDNAME := false
-	hasCNAME := false
-	for _, rr := range resp.Answer {
-		switch rr.(type) {
-		case *dns.DNAME:
-			hasDNAME = true
-		case *dns.CNAME:
-			hasCNAME = true
-		}
-	}
-
-	if hasDNAME && !hasCNAME {
-		t.Errorf("RFC 6672: DNAME present but no synthesized CNAME")
-	}
-	t.Logf("RFC 6672: DNAME=%v CNAME=%v answers=%d", hasDNAME, hasCNAME, len(resp.Answer))
 }

@@ -29,14 +29,14 @@ All three scripts accept the same flags. Run the one for your OS:
 | `-all` | Build every platform/arch combination |
 | `-native` | Build this host's platform/arch only |
 | `-deb` / `-rpm` | Package linux builds as .deb/.rpm (combine with `-linux`) |
-| `-test` | Run unit tests + fuzz seed corpus |
-| `-integration` | Run integration tests |
+| `-test` | Run unit tests, fuzz seeds included |
+| `-integration` | Run integration tests (needs network) |
 | `-testsmoke` | Run smoke tests (builds a binary; needs network) |
 | `-teste2e` | Run end-to-end tests (needs network) |
 | `-testscripts` | Run the build scripts against a copy of the tree (slow) |
 | `-testproviders` | Run live upstream provider tests (needs network) |
 | `-testrfc` | Run RFC compliance tests |
-| `-testall` | Run every suite above in order, except `-testproviders` and `-testrfc` |
+| `-testall` | Run every suite above in order, except `-testproviders` (needs network) |
 | `-coverage` | Run unit tests with an HTML coverage report |
 | `-clean` | Remove build artifacts |
 
@@ -51,10 +51,9 @@ binary under `build/<os>/`.
 > three platforms, darwin included. All builds use
 > `CGO_ENABLED=0` (pure Go).
 
-`-testproviders` and `-testrfc` are excluded from `-testall` because both query
-live upstream resolvers (1.1.1.1, 9.9.9.9 and friends) over UDP and TCP. They
-fail wherever outbound DNS is filtered, and `-testall` gates the release, so it
-must not depend on that. Run them by hand on an unrestricted network.
+`-testproviders` is excluded from `-testall` because it fails when a provider
+changes what it blocks, which says nothing about this code. Run it by hand. Which
+suites work without internet access: [testing.md](testing.md#test-suites).
 
 ## Version Embedding
 

@@ -6,107 +6,45 @@
 package rfc
 
 import (
-	"context"
 	"testing"
-	"time"
 
 	"codeberg.org/miekg/dns"
 )
 
 // -- RFC 1034 + RFC 2181 foundational behavior --
 
-// TestRFC1034_CNAMEAliasResolution verifies that aliasing works end-to-end
-// by querying a commonly-aliased name and validating a successful response.
-func TestRFC1034_CNAMEAliasResolution(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
-
-	query := makeQuery("www.github.com.", dns.TypeA)
-	resp, _, err := new(dns.Client).Exchange(ctx, query, "udp", "1.1.1.1:53")
-	if err != nil {
-		t.Fatalf("RFC 1034 query failed: %v", err)
-	}
-
-	if resp.Rcode != dns.RcodeSuccess {
-		t.Fatalf("RFC 1034: rcode = %s, want NOERROR", dns.RcodeToString[resp.Rcode])
-	}
-	if len(resp.Answer) == 0 {
-		t.Error("RFC 1034: expected at least one answer for aliased hostname")
-	}
-
-	hasAliasHop := false
-	for _, rr := range resp.Answer {
-		if _, ok := rr.(*dns.CNAME); ok {
-			hasAliasHop = true
-			break
+// TestRFC1034_S3_6_2_CNAMEChain: an alias is answered with the CNAME and the
+// records of its target, in that order; a CNAME query gets the CNAME alone.
+func TestRFC1034_S3_6_2_CNAMEChain(t *testing.T) {
+	t.Parallel()
+	const alias = "www.example. 300 IN CNAME host.example."
+	addr, _ := startProxy(t, func(q *dns.Msg, network string) *dns.Msg {
+		if dns.RRToType(q.Question[0]) == dns.TypeCNAME {
+			return answers(alias)(q, network)
 		}
-	}
-	t.Logf("RFC 1034: answers=%d cname_present=%v", len(resp.Answer), hasAliasHop)
-}
-
-// TestRFC2181_RRSetTTLUniformity checks that if multiple A RRs are returned
-// for one owner name, their TTL values are consistent within the RRset.
-func TestRFC2181_RRSetTTLUniformity(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
-
-	query := makeQuery("cloudflare.com.", dns.TypeA)
-	resp, _, err := new(dns.Client).Exchange(ctx, query, "udp", "1.1.1.1:53")
-	if err != nil {
-		t.Fatalf("RFC 2181 query failed: %v", err)
-	}
-	if resp.Rcode != dns.RcodeSuccess {
-		t.Fatalf("RFC 2181: rcode = %s", dns.RcodeToString[resp.Rcode])
-	}
-
-	var (
-		ttlRef uint32
-		seen   int
-	)
-	for _, rr := range resp.Answer {
-		if dns.RRToType(rr) != dns.TypeA {
-			continue
-		}
-		seen++
-		if seen == 1 {
-			ttlRef = rr.Header().TTL
-			continue
-		}
-		if rr.Header().TTL != ttlRef {
-			t.Errorf("RFC 2181: mixed TTLs in A RRset: first=%d got=%d", ttlRef, rr.Header().TTL)
-		}
-	}
-
-	if seen < 2 {
-		t.Log("RFC 2181: less than 2 A records observed; RRset TTL uniformity not strongly exercised")
+		return answers(alias, hostA)(q, network)
+	}, nil)
+	// The second round comes from the cache.
+	for range 2 {
+		wantAnswer(t, exchange(t, "udp", addr, makeQuery("www.example.", dns.TypeA)), alias, hostA)
+		wantAnswer(t, exchange(t, "udp", addr, makeQuery("www.example.", dns.TypeCNAME)), alias)
 	}
 }
 
-// TestRFC2181_CNAMEOwnerHasNoOtherData verifies that if a CNAME appears for
-// an owner name, no other data for that same owner is mixed in that answer.
-func TestRFC2181_CNAMEOwnerHasNoOtherData(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
-
-	query := makeQuery("www.github.com.", dns.TypeA)
-	resp, _, err := new(dns.Client).Exchange(ctx, query, "udp", "8.8.8.8:53")
-	if err != nil {
-		t.Fatalf("RFC 2181 query failed: %v", err)
-	}
-
-	for _, rr := range resp.Answer {
-		cname, ok := rr.(*dns.CNAME)
-		if !ok {
-			continue
-		}
-		owner := cname.Header().Name
-		for _, other := range resp.Answer {
-			if other.Header().Name != owner {
-				continue
-			}
-			if dns.RRToType(other) != dns.TypeCNAME {
-				t.Errorf("RFC 2181: owner %s has CNAME and %s", owner, dns.TypeToString[dns.RRToType(other)])
+// TestRFC2181_S5_RRSetIsWhole: the records of an RRset are sent together and
+// with one TTL (sections 5.1 and 5.2), from the upstream and from the cache.
+func TestRFC2181_S5_RRSetIsWhole(t *testing.T) {
+	t.Parallel()
+	set := []string{hostA, "host.example. 300 IN A 192.0.2.2", "host.example. 300 IN A 192.0.2.3"}
+	addr, up := startProxy(t, answers(set...), nil)
+	for range 2 {
+		m := exchange(t, "udp", addr, makeQuery("host.example.", dns.TypeA))
+		wantAnswer(t, m, set...)
+		for _, rr := range m.Answer {
+			if rr.Header().TTL != m.Answer[0].Header().TTL {
+				t.Errorf("TTLs differ within the RRset: %v", m.Answer)
 			}
 		}
 	}
+	wantCalls(t, up, 1)
 }

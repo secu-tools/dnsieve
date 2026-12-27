@@ -8,10 +8,13 @@ package e2e
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"testing"
-	"time"
 
 	"codeberg.org/miekg/dns"
+
+	"github.com/secu-tools/dnsieve/internal/config"
+	"github.com/secu-tools/dnsieve/internal/testutil"
 )
 
 // ============================================================
@@ -95,66 +98,38 @@ func TestE2E_Complex_MultipleEDNS(t *testing.T) {
 	}
 }
 
-// TestE2E_Complex_BlockedThenUnblocked verifies cache handles blocked and non-blocked entries.
+// TestE2E_Complex_BlockedThenUnblocked verifies that blocked and other entries
+// live side by side in the cache.
 func TestE2E_Complex_BlockedThenUnblocked(t *testing.T) {
-	port := findFreePort(t)
-	cfg := plainConfig(port)
-	cfg.Cache.Enabled = true
-	cancel := startServer(t, cfg)
-	defer cancel()
-
-	for i := 0; i < 3; i++ {
-		resp := queryUDP(t, port, "example.com", dns.TypeA)
-		if resp.Rcode != dns.RcodeSuccess {
-			t.Fatalf("iteration %d: rcode=%s", i, dns.RcodeToString[resp.Rcode])
+	port, up := startLocal(t, 300, nil)
+	for range 3 {
+		if resp := queryUDPEDNS(t, port, "www.example", dns.TypeA); resp.Rcode != dns.RcodeSuccess || isBlockedIPv4(resp) {
+			t.Errorf("www.example: %v, want its address", resp)
+		}
+		if resp := queryUDPEDNS(t, port, "www.blocked.example", dns.TypeA); !isBlockedIPv4(resp) {
+			t.Errorf("www.blocked.example: %v, want a block", resp)
 		}
 	}
-
-	queryUDP(t, port, knownBlockedDomain, dns.TypeA)
-
-	resp := queryUDP(t, port, "example.com", dns.TypeA)
-	if resp.Rcode != dns.RcodeSuccess {
-		t.Fatalf("after blocked: rcode=%s", dns.RcodeToString[resp.Rcode])
-	}
+	wantCalls(t, up, 2)
 }
 
-// TestE2E_UpstreamFanout verifies the proxy fan-outs to multiple upstreams.
+// TestE2E_UpstreamFanout verifies that every upstream is asked, and that a
+// block by one of them wins.
 func TestE2E_UpstreamFanout(t *testing.T) {
-	port := findFreePort(t)
-	cfg := plainConfig(port)
-	cancel := startServer(t, cfg)
-	defer cancel()
-
-	resp := queryUDP(t, port, "example.com", dns.TypeA)
-	if resp.Rcode != dns.RcodeSuccess {
-		t.Fatalf("fanout: rcode=%s", dns.RcodeToString[resp.Rcode])
+	clean := testutil.StartUpstream(t, func(q *dns.Msg, network string) *dns.Msg {
+		resp := localAnswer(300)(q, network)
+		resp.Pseudo = nil
+		resp.Answer[0].(*dns.A).Addr = netip.MustParseAddr("192.0.2.1")
+		return resp
+	})
+	port, blocking := startLocal(t, 300, func(c *config.Config) {
+		c.Upstream = append([]config.UpstreamServer{{Address: clean.Addr, Protocol: "udp"}}, c.Upstream...)
+	})
+	if resp := queryUDPEDNS(t, port, "www.blocked.example", dns.TypeA); !isBlockedIPv4(resp) {
+		t.Errorf("%v, want a block", resp)
 	}
-	if len(resp.Answer) == 0 {
-		t.Fatal("fanout: no answers from any upstream")
-	}
-}
-
-// TestE2E_Performance_CachedVsUncached compares cached vs uncached response times.
-func TestE2E_Performance_CachedVsUncached(t *testing.T) {
-	port := findFreePort(t)
-	cfg := plainConfig(port)
-	cfg.Cache.Enabled = true
-	cancel := startServer(t, cfg)
-	defer cancel()
-
-	queryUDP(t, port, "example.com", dns.TypeA) // warm up
-
-	const n = 5
-	var total time.Duration
-	for i := 0; i < n; i++ {
-		start := time.Now()
-		resp := queryUDP(t, port, "example.com", dns.TypeA)
-		total += time.Since(start)
-		if resp.Rcode != dns.RcodeSuccess {
-			t.Fatalf("perf query %d: rcode=%s", i, dns.RcodeToString[resp.Rcode])
-		}
-	}
-	t.Logf("performance: avg cached query time = %v", total/n)
+	wantCalls(t, clean, 1)
+	wantCalls(t, blocking, 1)
 }
 
 // TestE2E_Concurrency_MultipleClients verifies the proxy handles concurrent
@@ -325,30 +300,13 @@ func TestE2E_IDN_MultipleACELabels(t *testing.T) {
 }
 
 // TestE2E_IDN_CachingACELabel verifies that ACE-labelled domain names are
-// cached and served correctly on subsequent queries.
+// cached, whatever the case they are asked in.
 func TestE2E_IDN_CachingACELabel(t *testing.T) {
-	port := findFreePort(t)
-	cfg := plainConfig(port)
-	cfg.Cache.Enabled = true
-	cancel := startServer(t, cfg)
-	defer cancel()
-
-	const aceDomain = "xn--n3h.example.com"
-
-	// First query populates the cache.
-	resp1 := queryUDP(t, port, aceDomain, dns.TypeA)
-	if resp1 == nil {
-		t.Fatal("IDN cache first: expected a non-nil DNS response")
+	port, up := startLocal(t, 300, nil)
+	for _, name := range []string{"xn--n3h.example", "XN--N3H.example"} {
+		if resp := queryUDP(t, port, name, dns.TypeA); resp.Rcode != dns.RcodeSuccess {
+			t.Errorf("%s: rcode=%s", name, dns.RcodeToString[resp.Rcode])
+		}
 	}
-
-	// Second query should be served from cache; rcode must be consistent.
-	resp2 := queryUDP(t, port, aceDomain, dns.TypeA)
-	if resp2 == nil {
-		t.Fatal("IDN cache second: expected a non-nil DNS response")
-	}
-	if resp1.Rcode != resp2.Rcode {
-		t.Errorf("IDN cache: rcode mismatch first=%s second=%s",
-			dns.RcodeToString[resp1.Rcode], dns.RcodeToString[resp2.Rcode])
-	}
-	t.Logf("IDN cache: rcode=%s", dns.RcodeToString[resp2.Rcode])
+	wantCalls(t, up, 1)
 }

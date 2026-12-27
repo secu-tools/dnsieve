@@ -174,6 +174,13 @@ func resolveViaBootstrap(ctx context.Context, host string, bootstrapAddrs []stri
 	return "", 0, fmt.Errorf("bootstrap DNS failed for %s: no response", host)
 }
 
+// ResolveViaBootstrap returns an address of host from the bootstrap DNS
+// servers bootstrapAddrs, the way an upstream client looks it up.
+func ResolveViaBootstrap(ctx context.Context, host string, bootstrapAddrs []string, ipFamily string) (string, error) {
+	ip, _, err := resolveViaBootstrap(ctx, host, bootstrapAddrs, ipFamily)
+	return ip, err
+}
+
 // makeBootstrapDialer returns a DialContext function that resolves hostnames
 // via the given bootstrap DNS addresses before dialling. If the address is
 // already a numeric IP, the default dialer is used directly.

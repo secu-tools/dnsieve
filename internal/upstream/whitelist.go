@@ -10,7 +10,6 @@ import (
 	"codeberg.org/miekg/dns"
 
 	"github.com/secu-tools/dnsieve/internal/config"
-	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 	"github.com/secu-tools/dnsieve/internal/domainlist"
 	"github.com/secu-tools/dnsieve/internal/edns"
 	"github.com/secu-tools/dnsieve/internal/logging"
@@ -111,12 +110,10 @@ func (w *WhitelistResolver) Query(ctx context.Context, msg *dns.Msg) (*dns.Msg, 
 	if err != nil {
 		return nil, err
 	}
-	if !dnsmsg.MatchesQuestion(out, resp) {
-		return nil, errQuestionMismatch
+	// Before the cookie option is stripped.
+	if err := checkReply(w.edns, out, resp, w.client.String()); err != nil {
+		return nil, err
 	}
-	// Record the server cookie (RFC 7873 reoriginate mode) before the
-	// option is stripped, as resolveUpstream does for the main fan-out.
-	w.edns.ProcessResponseCookieOnly(resp, w.client.String())
 	w.edns.ProcessUpstreamResponse(resp)
 	return resp, nil
 }

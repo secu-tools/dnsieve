@@ -6,65 +6,50 @@
 package rfc
 
 import (
-	"context"
 	"testing"
-	"time"
 
 	"codeberg.org/miekg/dns"
+
+	"github.com/secu-tools/dnsieve/internal/config"
+	"github.com/secu-tools/dnsieve/internal/testutil"
 )
 
 // -- RFC 8914: Extended DNS Errors --
 
-// TestRFC8914_EDE_InResponse tests that DNSSEC-validating servers may
-// return EDE in their responses on validation failure.
-func TestRFC8914_EDE_InResponse(t *testing.T) {
-	// Query a known DNSSEC-signed domain
-	query := makeQuery("dnssec-failed.org.", dns.TypeA)
-	query.UDPSize = 4096
-	query.Security = true // Set DO bit
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	// Quad9 validates DNSSEC and may return EDE
-	resp, _, err := new(dns.Client).Exchange(ctx, query, "udp", "9.9.9.9:53")
-	if err != nil {
-		t.Fatalf("EDE query: %v", err)
+// withEDE adds an Extended DNS Error to the answer of host.example.
+func withEDE(code uint16) answerFunc {
+	return func(q *dns.Msg, network string) *dns.Msg {
+		resp := answers(hostA)(q, network)
+		resp.Pseudo = append(resp.Pseudo, &dns.EDE{InfoCode: code, ExtraText: "from upstream"})
+		return resp
 	}
-
-	// Look for EDE in pseudo section
-	for _, rr := range resp.Pseudo {
-		if ede, ok := rr.(*dns.EDE); ok {
-			t.Logf("RFC 8914: EDE InfoCode=%d ExtraText=%q", ede.InfoCode, ede.ExtraText)
-			return
-		}
-	}
-
-	t.Logf("RFC 8914: no EDE in response (rcode=%s), server may not support EDE", dns.RcodeToString[resp.Rcode])
 }
 
-// TestRFC8914_EDE_NotRequired tests that queries to normal domains succeed
-// without EDE.
-func TestRFC8914_EDE_NotRequired(t *testing.T) {
-	query := makeQuery("example.com.", dns.TypeA)
-	query.UDPSize = 4096
-	query.Security = true
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	resp, _, err := new(dns.Client).Exchange(ctx, query, "udp", "9.9.9.9:53")
-	if err != nil {
-		t.Fatalf("query: %v", err)
+// TestRFC8914_S3_Forwarded: an error the upstream reports reaches a client that
+// uses EDNS; a client without EDNS gets no OPT record to carry it.
+func TestRFC8914_S3_Forwarded(t *testing.T) {
+	t.Parallel()
+	const code = 9 // DNSKEY Missing
+	addr, _ := startProxy(t, withEDE(code), nil)
+	m := exchange(t, "udp", addr, ednsQuery("host.example.", dns.TypeA))
+	if o := option[*dns.EDE](m); o == nil || o.InfoCode != code || o.ExtraText != "from upstream" {
+		t.Errorf("EDE %v, want the upstream's", o)
 	}
-
-	if resp.Rcode != dns.RcodeSuccess {
-		t.Errorf("rcode = %s", dns.RcodeToString[resp.Rcode])
+	if m := exchange(t, "udp", addr, makeQuery("host.example.", dns.TypeA)); len(m.Pseudo) != 0 {
+		t.Errorf("options %v for a client without EDNS", m.Pseudo)
 	}
+}
 
-	for _, rr := range resp.Pseudo {
-		if ede, ok := rr.(*dns.EDE); ok {
-			t.Logf("RFC 8914: unexpected EDE on valid domain: InfoCode=%d", ede.InfoCode)
+// TestRFC8914_S4_BlockedCodes: an upstream's Blocked, Censored or Filtered
+// error is a block; the reply carries the code set for blocked replies.
+func TestRFC8914_S4_BlockedCodes(t *testing.T) {
+	t.Parallel()
+	for _, code := range []uint16{15, 16, 17} {
+		addr, _ := startProxy(t, withEDE(code), func(c *config.Config) { c.Blocking.EDECode = 15 })
+		m := exchange(t, "udp", addr, ednsQuery("host.example.", dns.TypeA))
+		wantAnswer(t, m, "host.example. 300 IN A 0.0.0.0")
+		if codes := testutil.EDECodes(m); len(codes) != 1 || codes[0] != 15 {
+			t.Errorf("upstream code %d: EDE %v, want 15", code, codes)
 		}
 	}
 }

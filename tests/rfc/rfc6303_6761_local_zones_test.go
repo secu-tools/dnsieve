@@ -13,6 +13,7 @@ import (
 	"codeberg.org/miekg/dns"
 
 	"github.com/secu-tools/dnsieve/internal/config"
+	"github.com/secu-tools/dnsieve/internal/testutil"
 )
 
 // -- Locally served zones and special-use names --
@@ -21,10 +22,8 @@ import (
 // RFC 6762 s22.1 (local), RFC 7686 (onion), RFC 7793 (100.64/10 reverse),
 // RFC 8375 (home.arpa), RFC 9462 s6.4 (resolver.arpa), RFC 9665 (service.arpa).
 //
-// Like the RFC 8767 tests, these need no network: DNSieve runs in-process in
-// front of a local fake upstream (startFakeUpstream), and every query goes
-// over the wire. The fake upstream counts its queries, so each test can show
-// a name was, or was not, sent upstream.
+// The fake upstream counts its queries, so each test can show a name was, or
+// was not, sent upstream.
 
 // rfc6303 holds RFC 6303 section 3's SOA values for an empty zone.
 var rfc6303 = struct {
@@ -277,6 +276,38 @@ func TestRFC9462_S6_4_ResolverArpa(t *testing.T) {
 			t.Errorf("ddr=%v: _dns.resolver.arpa SVCB with no encrypted listener: %v", ddr, r)
 		}
 		wantNoUpstream(t, up)
+	}
+}
+
+// RFC 9462 s4: the target is the configured name, never "." or
+// resolver.arpa, and its addresses are in the additional section. With no name
+// configured the answer is NODATA.
+func TestRFC9462_S4_TargetName(t *testing.T) {
+	for _, hostname := range []string{"dns.example.net", ""} {
+		addr, up := startLocalProxy(t, func(c *config.Config) {
+			cert := testutil.SelfSignedCert(t)
+			c.DDR = config.DDRConfig{Enabled: true, Hostname: hostname}
+			c.Downstream.DoT.Enabled = true
+			c.Downstream.DoT.ListenAddresses = []string{"127.0.0.1"}
+			c.Downstream.DoT.Port = testutil.FreePort(t)
+			c.Downstream.TLS.CertBase64, c.Downstream.TLS.KeyBase64 = cert.CertB64, cert.KeyB64
+		})
+		if hostname == "" {
+			wantAuthNegative(t, askLocal(t, addr, "_dns.resolver.arpa.", dns.TypeSVCB), dns.RcodeSuccess, "resolver.arpa.")
+			wantNoUpstream(t, up)
+			continue
+		}
+		r := askLocal(t, addr, "_dns.resolver.arpa.", dns.TypeSVCB)
+		if len(r.Answer) != 1 || r.Answer[0].(*dns.SVCB).Target != "dns.example.net." {
+			t.Fatalf("want one record for dns.example.net., got %v", r)
+		}
+		var a bool
+		for _, rr := range r.Extra {
+			a = a || dns.RRToType(rr) == dns.TypeA && rr.Header().Name == "dns.example.net."
+		}
+		if !a {
+			t.Errorf("no A record for the target in the additional section: %v", r)
+		}
 	}
 }
 

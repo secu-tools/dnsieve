@@ -6,40 +6,27 @@
 package rfc
 
 import (
-	"context"
 	"testing"
-	"time"
 
 	"codeberg.org/miekg/dns"
 )
 
 // -- RFC 4343: Case Insensitivity --
 
-// TestRFC4343_CaseInsensitivity verifies that DNS is case-insensitive per RFC 4343.
-func TestRFC4343_CaseInsensitivity(t *testing.T) {
-	variants := []string{
-		"example.com.",
-		"EXAMPLE.COM.",
-		"Example.Com.",
-		"eXaMpLe.CoM.",
+// TestRFC4343_S3_CaseInsensitivity: names that differ only in ASCII case are
+// the same name, so they share one cached answer; each client gets its own
+// spelling of the question back (section 4.1).
+func TestRFC4343_S3_CaseInsensitivity(t *testing.T) {
+	t.Parallel()
+	addr, up := startProxy(t, answers(hostA), nil)
+	for _, name := range []string{"host.example.", "HOST.EXAMPLE.", "Host.Example.", "hOsT.eXaMpLe."} {
+		m := exchange(t, "udp", addr, makeQuery(name, dns.TypeA))
+		if m.Rcode != dns.RcodeSuccess || len(m.Answer) != 1 {
+			t.Errorf("%s: rcode %s, %d answers", name, dns.RcodeToString[m.Rcode], len(m.Answer))
+		}
+		if got := m.Question[0].Header().Name; got != name {
+			t.Errorf("question %s, want %s", got, name)
+		}
 	}
-
-	for _, name := range variants {
-		t.Run(name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-
-			query := makeQuery(name, dns.TypeA)
-			resp, _, err := new(dns.Client).Exchange(ctx, query, "udp", "1.1.1.1:53")
-			if err != nil {
-				t.Fatalf("query for %s: %v", name, err)
-			}
-			if resp.Rcode != dns.RcodeSuccess {
-				t.Errorf("RFC 4343: %s rcode = %s, want NOERROR", name, dns.RcodeToString[resp.Rcode])
-			}
-			if len(resp.Answer) == 0 {
-				t.Errorf("RFC 4343: %s returned 0 answers", name)
-			}
-		})
-	}
+	wantCalls(t, up, 1)
 }

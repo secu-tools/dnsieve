@@ -322,10 +322,11 @@ func TestCookies_Reoriginate_ServerCookieState(t *testing.T) {
 	m := NewMiddleware(cfg)
 
 	// Simulate receiving a server cookie
-	serverCookie := &dns.COOKIE{Cookie: "abcdef0123456789" + "serverpart1234567890"}
+	q := makeQuery("example.com.", dns.TypeA)
+	sent := findPseudoType[*dns.COOKIE](m.PrepareUpstreamQuery(q, "upstream1", TransportUDP))
+	serverCookie := &dns.COOKIE{Cookie: sent.Cookie + "serverpart1234567890"}
 	m.processResponseCookie(serverCookie, "upstream1")
 
-	q := makeQuery("example.com.", dns.TypeA)
 	out := m.PrepareUpstreamQuery(q, "upstream1", TransportUDP)
 
 	cookie := findPseudoType[*dns.COOKIE](out)
@@ -633,6 +634,7 @@ func TestDDR_Disabled(t *testing.T) {
 func TestDDR_Enabled_NoListeners(t *testing.T) {
 	cfg := defaultTestConfig()
 	cfg.DDR.Enabled = true
+	cfg.DDR.Hostname = "dns.example.net"
 	cfg.Downstream.DoT.Enabled = false
 	cfg.Downstream.DoH.Enabled = false
 
@@ -647,6 +649,7 @@ func TestDDR_Enabled_NoListeners(t *testing.T) {
 func TestDDR_Enabled_WithDoT(t *testing.T) {
 	cfg := defaultTestConfig()
 	cfg.DDR.Enabled = true
+	cfg.DDR.Hostname = "dns.example.net"
 	cfg.Downstream.DoT.Enabled = true
 
 	q := dnsutil.SetQuestion(new(dns.Msg), "_dns.resolver.arpa.", dns.TypeSVCB)
@@ -666,9 +669,53 @@ func TestDDR_Enabled_WithDoT(t *testing.T) {
 	}
 }
 
+// RFC 9462 section 4: the target MUST NOT be "." or resolver.arpa. Every
+// record names the configured host, and with no usable name there are none.
+func TestDDR_TargetName(t *testing.T) {
+	tests := []struct{ hostname, want string }{
+		{"dns.example.net", "dns.example.net."},
+		{"DNS.Example.net.", "dns.example.net."},
+		{"b\u00fccher.example", "xn--bcher-kva.example."},
+		{"", ""},
+		{".", ""},
+		{"resolver.arpa", ""},
+		{"_dns.resolver.arpa.", ""},
+		{"192.0.2.1", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.hostname, func(t *testing.T) {
+			cfg := defaultTestConfig()
+			cfg.DDR.Enabled = true
+			cfg.DDR.Hostname = tt.hostname
+			cfg.Downstream.DoT.Enabled = true
+			cfg.Downstream.DoH.Enabled = true
+			q := dnsutil.SetQuestion(new(dns.Msg), "_dns.resolver.arpa.", dns.TypeSVCB)
+			resp := HandleDDR(q, cfg)
+			if tt.want == "" {
+				if resp != nil {
+					t.Fatalf("want no DDR answer, got %v", resp)
+				}
+				return
+			}
+			if resp == nil || len(resp.Answer) != 2 {
+				t.Fatalf("want a DoT and a DoH record, got %v", resp)
+			}
+			for _, rr := range resp.Answer {
+				if got := rr.(*dns.SVCB).Target; got != tt.want {
+					t.Errorf("target %q, want %q", got, tt.want)
+				}
+			}
+			if err := resp.Pack(); err != nil {
+				t.Errorf("the answer does not pack: %v", err)
+			}
+		})
+	}
+}
+
 func TestDDR_WrongDomain(t *testing.T) {
 	cfg := defaultTestConfig()
 	cfg.DDR.Enabled = true
+	cfg.DDR.Hostname = "dns.example.net"
 
 	q := dnsutil.SetQuestion(new(dns.Msg), "example.com.", dns.TypeSVCB)
 	if HandleDDR(q, cfg) != nil {
@@ -679,6 +726,7 @@ func TestDDR_WrongDomain(t *testing.T) {
 func TestDDR_WrongType(t *testing.T) {
 	cfg := defaultTestConfig()
 	cfg.DDR.Enabled = true
+	cfg.DDR.Hostname = "dns.example.net"
 
 	q := dnsutil.SetQuestion(new(dns.Msg), "_dns.resolver.arpa.", dns.TypeA)
 	if HandleDDR(q, cfg) != nil {
@@ -1045,7 +1093,7 @@ func TestCookies_Reoriginate_ServerCookieTooShort(t *testing.T) {
 
 	// Total 17-31 chars: client (16) + server (1-15) -- server part too short.
 	// Use 30 chars total: 16 client + 14 server (7 bytes, below the 8-byte min).
-	shortTotal := &dns.COOKIE{Cookie: "abcdef0123456789" + "aabbccddeeff00"}
+	shortTotal := &dns.COOKIE{Cookie: m.cookies.getClientCookie("upstream1") + "aabbccddeeff00"}
 	m.processResponseCookie(shortTotal, "upstream1")
 
 	q := makeQuery("example.com.", dns.TypeA)
@@ -1068,7 +1116,7 @@ func TestCookies_Reoriginate_ServerCookieTooLong(t *testing.T) {
 	m := NewMiddleware(cfg)
 
 	// 16 client + 66 server = 82 chars total, exceeds the 80-char maximum.
-	oversized := "abcdef0123456789" + "aabbccddeeff001122334455667788990011223344556677889900112233445566778899" // 16+70=86
+	oversized := m.cookies.getClientCookie("upstream1") + "aabbccddeeff001122334455667788990011223344556677889900112233445566778899" // 16+70=86
 	m.processResponseCookie(&dns.COOKIE{Cookie: oversized}, "upstream1")
 
 	q := makeQuery("example.com.", dns.TypeA)
@@ -1126,6 +1174,72 @@ func TestProcessResponseCookieOnly_UpdatesStatePerUpstream(t *testing.T) {
 	}
 	if len(c3.Cookie) != 16 {
 		t.Errorf("upstream2 cookie len = %d, want 16 (no state for upstream2)", len(c3.Cookie))
+	}
+}
+
+// RFC 7873 s5.3: a response with another client cookie must be discarded, and
+// its server cookie not stored.
+func TestProcessResponseCookieOnly_WrongClientCookie(t *testing.T) {
+	cfg := defaultTestConfig()
+	cfg.Privacy.Cookies.Mode = "reoriginate"
+	m := NewMiddleware(cfg)
+	q := makeQuery("example.com.", dns.TypeA)
+	sent := findPseudoType[*dns.COOKIE](m.PrepareUpstreamQuery(q, "upstream1", TransportUDP)).Cookie
+
+	reply := func(cookie string) bool {
+		resp := new(dns.Msg)
+		resp.Pseudo = append(resp.Pseudo, &dns.COOKIE{Cookie: cookie})
+		return m.ProcessResponseCookieOnly(resp, "upstream1")
+	}
+	for _, c := range []string{"", "0123", "0123456789abcdef", "0123456789abcdef" + "aabbccddeeff0011"} {
+		if reply(c) {
+			t.Errorf("a response with cookie %q was accepted", c)
+		}
+	}
+	if got := m.cookies.getServerCookie("upstream1"); got != "" {
+		t.Errorf("stored server cookie %q from a rejected response", got)
+	}
+	for _, c := range []string{sent, strings.ToUpper(sent) + "aabbccddeeff0011"} {
+		if !reply(c) {
+			t.Errorf("a response with our client cookie was rejected: %q", c)
+		}
+	}
+	if !m.ProcessResponseCookieOnly(new(dns.Msg), "upstream1") {
+		t.Error("a response with no cookie was rejected")
+	}
+}
+
+// Queries sent at the same time to one upstream carry the same client cookie.
+func TestClientCookie_ConcurrentFirstUse(t *testing.T) {
+	cs := newCookieStore()
+	got := make(chan string, 32)
+	for range cap(got) {
+		go func() { got <- cs.getClientCookie("upstream1") }()
+	}
+	want := <-got
+	for range cap(got) - 1 {
+		if c := <-got; c != want {
+			t.Fatalf("client cookies differ: %q and %q", c, want)
+		}
+	}
+}
+
+// A plaintext DoH listener speaks HTTP to a reverse proxy, not to clients.
+func TestDDR_PlaintextDoHNotAdvertised(t *testing.T) {
+	cfg := defaultTestConfig()
+	cfg.DDR.Enabled = true
+	cfg.DDR.Hostname = "dns.example.net"
+	cfg.Downstream.DoT.Enabled = true
+	cfg.Downstream.DoH.Enabled = true
+	cfg.Downstream.DoH.UsePlaintextHTTP = true
+	q := dnsutil.SetQuestion(new(dns.Msg), "_dns.resolver.arpa.", dns.TypeSVCB)
+	resp := HandleDDR(q, cfg)
+	if resp == nil || len(resp.Answer) != 1 || resp.Answer[0].(*dns.SVCB).Priority != 1 {
+		t.Fatalf("want the DoT record only, got %v", resp)
+	}
+	cfg.Downstream.DoT.Enabled = false
+	if resp := HandleDDR(q, cfg); resp != nil {
+		t.Fatalf("want no DDR answer, got %v", resp)
 	}
 }
 
@@ -1229,6 +1343,7 @@ func TestClientHasEDNS_Nil(t *testing.T) {
 func TestDDR_DoT_SVCB_HasALPN(t *testing.T) {
 	cfg := defaultTestConfig()
 	cfg.DDR.Enabled = true
+	cfg.DDR.Hostname = "dns.example.net"
 	cfg.Downstream.DoT.Enabled = true
 	cfg.Downstream.DoT.Port = 853
 
@@ -1275,6 +1390,7 @@ func TestDDR_DoT_SVCB_HasALPN(t *testing.T) {
 func TestDDR_DoH_SVCB_HasALPNPortAndPath(t *testing.T) {
 	cfg := defaultTestConfig()
 	cfg.DDR.Enabled = true
+	cfg.DDR.Hostname = "dns.example.net"
 	cfg.Downstream.DoT.Enabled = false
 	cfg.Downstream.DoH.Enabled = true
 	cfg.Downstream.DoH.Port = 443
@@ -1337,6 +1453,7 @@ func inspectDoHSVCB(rec *dns.SVCB, wantALPN string, wantPort uint16, wantPathSub
 func TestDDR_BothDoTAndDoH(t *testing.T) {
 	cfg := defaultTestConfig()
 	cfg.DDR.Enabled = true
+	cfg.DDR.Hostname = "dns.example.net"
 	cfg.Downstream.DoT.Enabled = true
 	cfg.Downstream.DoT.Port = 853
 	cfg.Downstream.DoH.Enabled = true
@@ -1372,6 +1489,7 @@ func TestDDR_BothDoTAndDoH(t *testing.T) {
 func TestDDR_CaseInsensitive(t *testing.T) {
 	cfg := defaultTestConfig()
 	cfg.DDR.Enabled = true
+	cfg.DDR.Hostname = "dns.example.net"
 	cfg.Downstream.DoT.Enabled = true
 	cfg.Downstream.DoT.Port = 853
 

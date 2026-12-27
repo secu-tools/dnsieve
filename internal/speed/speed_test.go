@@ -202,7 +202,7 @@ func TestComputeStats_Multiple(t *testing.T) {
 func TestCheckBootstrapResolve_UDP(t *testing.T) {
 	// UDP protocol should always return true (no hostname to resolve)
 	r := &ServerResult{}
-	ok := checkBootstrapResolve(r, testUpstream("9.9.9.9:53", "udp"), "", "")
+	ok := checkBootstrapResolve(t.Context(), r, testUpstream("9.9.9.9:53", "udp"), "", "")
 	if !ok {
 		t.Error("UDP should always return true for bootstrap resolve")
 	}
@@ -211,7 +211,7 @@ func TestCheckBootstrapResolve_UDP(t *testing.T) {
 func TestCheckBootstrapResolve_IPAddress(t *testing.T) {
 	// IP address in DoT should skip resolution
 	r := &ServerResult{}
-	ok := checkBootstrapResolve(r, testUpstream("1.1.1.1:853", "dot"), "", "")
+	ok := checkBootstrapResolve(t.Context(), r, testUpstream("1.1.1.1:853", "dot"), "", "")
 	if !ok {
 		t.Error("IP address should skip resolution and return true")
 	}
@@ -280,7 +280,7 @@ func TestQueryDomain_Success(t *testing.T) {
 
 	client := &mockSpeedClient{resp: makeNormalSpeedResp(q)}
 	r := &ServerResult{}
-	queryDomainType(r, client, "example.com", dns.TypeA)
+	queryDomainType(t.Context(), r, client, "example.com", dns.TypeA)
 
 	if r.SuccessCount != 1 {
 		t.Errorf("expected 1 success, got %d", r.SuccessCount)
@@ -296,7 +296,7 @@ func TestQueryDomain_Success(t *testing.T) {
 func TestQueryDomain_Error(t *testing.T) {
 	client := &mockSpeedClient{err: errors.New("connection refused")}
 	r := &ServerResult{}
-	queryDomainType(r, client, "example.com", dns.TypeA)
+	queryDomainType(t.Context(), r, client, "example.com", dns.TypeA)
 
 	if r.SuccessCount != 0 {
 		t.Error("should not count error as success")
@@ -315,7 +315,7 @@ func TestQueryDomain_SERVFAIL(t *testing.T) {
 
 	client := &mockSpeedClient{resp: makeServfailResp(q)}
 	r := &ServerResult{}
-	queryDomainType(r, client, "example.com", dns.TypeA)
+	queryDomainType(t.Context(), r, client, "example.com", dns.TypeA)
 
 	if r.SuccessCount != 0 {
 		t.Error("SERVFAIL should not be counted as success")
@@ -364,7 +364,7 @@ func TestQueryDomain_SetsEDNS0(t *testing.T) {
 
 	recording := &recordingMockClient{inner: mockSpeedClient{resp: makeNormalSpeedResp(q)}}
 	srv := &ServerResult{}
-	queryDomainType(srv, recording, "example.com", dns.TypeA)
+	queryDomainType(t.Context(), srv, recording, "example.com", dns.TypeA)
 
 	if recording.lastQuery == nil {
 		t.Fatal("query was not received by client")
@@ -405,7 +405,7 @@ func TestQueryDomain_SERVFAIL_EDE_ViaUDP(t *testing.T) {
 
 	// The mock server simulates the SERVFAIL+EDE(Blocked) response pattern used
 	// by filtering resolvers (e.g. Quad9-style policy blocks).
-	results := runTests(cfg, []string{"malware.blocked.example.com"})
+	results := runTests(t.Context(), cfg, []string{"malware.blocked.example.com"})
 	if len(results) != 1 {
 		t.Fatalf("expected 1 result, got %d", len(results))
 	}
@@ -517,7 +517,7 @@ func TestRunTests_UDPServer(t *testing.T) {
 		UpstreamSettings: config.UpstreamSettings{TLS: noVerify},
 	}
 
-	results := runTests(cfg, []string{"example.com"})
+	results := runTests(t.Context(), cfg, []string{"example.com"})
 	if len(results) != 1 {
 		t.Fatalf("expected 1 result, got %d", len(results))
 	}
@@ -536,7 +536,7 @@ func TestRunStartupTest_UDPServer(t *testing.T) {
 		UpstreamSettings: config.UpstreamSettings{TLS: noVerify},
 	}
 	logger := logging.NewStdoutOnly(logging.DefaultConfig(), "test")
-	RunStartupTest(cfg, logger)
+	RunStartupTest(t.Context(), cfg, logger)
 }
 
 func TestRunStartupTest_SlowServer(t *testing.T) {
@@ -552,7 +552,7 @@ func TestRunStartupTest_SlowServer(t *testing.T) {
 		UpstreamSettings: config.UpstreamSettings{TLS: noVerify},
 	}
 	logger := logging.NewStdoutOnly(logging.DefaultConfig(), "test")
-	RunStartupTest(cfg, logger)
+	RunStartupTest(t.Context(), cfg, logger)
 }
 
 func TestRunStartupTest_AllQuerysFail(t *testing.T) {
@@ -569,7 +569,7 @@ func TestRunStartupTest_AllQuerysFail(t *testing.T) {
 		UpstreamSettings: config.UpstreamSettings{TLS: noVerify},
 	}
 	logger := logging.NewStdoutOnly(logging.DefaultConfig(), "test")
-	RunStartupTest(cfg, logger)
+	RunStartupTest(t.Context(), cfg, logger)
 }
 
 // Verify upstream.Client interface is satisfied by mockSpeedClient.
@@ -765,7 +765,7 @@ func TestRunStartupTest_ConnError(t *testing.T) {
 	}
 	logger := logging.NewStdoutOnly(logging.DefaultConfig(), "test")
 	// Must complete without panicking even when every query errors.
-	RunStartupTest(cfg, logger)
+	RunStartupTest(t.Context(), cfg, logger)
 }
 
 // ---------------------------------------------------------------------------
@@ -1070,7 +1070,7 @@ func TestQueryDomain_NXDOMAIN_Genuine(t *testing.T) {
 
 	client := &mockSpeedClient{resp: makeNXDomainResp(q, true)}
 	r := &ServerResult{}
-	queryDomainType(r, client, "nonexistent.example.com", dns.TypeA)
+	queryDomainType(t.Context(), r, client, "nonexistent.example.com", dns.TypeA)
 
 	if r.NXDomains != 1 {
 		t.Errorf("expected NXDomains=1, got %d", r.NXDomains)
@@ -1092,7 +1092,7 @@ func TestQueryDomain_NXDOMAIN_Filtered(t *testing.T) {
 
 	client := &mockSpeedClient{resp: makeNXDomainResp(q, false)}
 	r := &ServerResult{}
-	queryDomainType(r, client, "blocked.example.com", dns.TypeA)
+	queryDomainType(t.Context(), r, client, "blocked.example.com", dns.TypeA)
 
 	if r.Blocked != 1 {
 		t.Errorf("expected Blocked=1 for filter-NXDOMAIN, got %d", r.Blocked)
@@ -1108,7 +1108,7 @@ func TestQueryDomain_Blocked_NullAddr(t *testing.T) {
 
 	client := &mockSpeedClient{resp: makeBlockedNullResp(q)}
 	r := &ServerResult{}
-	queryDomainType(r, client, "blocked.example.com", dns.TypeA)
+	queryDomainType(t.Context(), r, client, "blocked.example.com", dns.TypeA)
 
 	if r.Blocked != 1 {
 		t.Errorf("expected Blocked=1, got %d", r.Blocked)
@@ -1124,7 +1124,7 @@ func TestQueryDomain_Refused(t *testing.T) {
 
 	client := &mockSpeedClient{resp: makeRefusedResp(q)}
 	r := &ServerResult{}
-	queryDomainType(r, client, "example.com", dns.TypeA)
+	queryDomainType(t.Context(), r, client, "example.com", dns.TypeA)
 
 	if r.Refused != 1 {
 		t.Errorf("expected Refused=1, got %d", r.Refused)
@@ -1143,7 +1143,7 @@ func TestQueryDomain_NODATA(t *testing.T) {
 
 	client := &mockSpeedClient{resp: makeNODATAResp(q)}
 	r := &ServerResult{}
-	queryDomainType(r, client, "example.com", dns.TypeA)
+	queryDomainType(t.Context(), r, client, "example.com", dns.TypeA)
 
 	if r.SuccessCount != 1 {
 		t.Errorf("expected SuccessCount=1 for NODATA, got %d", r.SuccessCount)
@@ -1159,7 +1159,7 @@ func TestQueryDomain_DNSSEC_AD(t *testing.T) {
 
 	client := &mockSpeedClient{resp: makeADResp(q)}
 	r := &ServerResult{}
-	queryDomainType(r, client, "example.com", dns.TypeA)
+	queryDomainType(t.Context(), r, client, "example.com", dns.TypeA)
 
 	if r.DNSSECAware != 1 {
 		t.Errorf("expected DNSSECAware=1, got %d", r.DNSSECAware)
@@ -1377,7 +1377,7 @@ func TestRunInteractiveTest_BlockedDomains(t *testing.T) {
 	}
 
 	// Must not panic; blocked counter must be non-zero after the call.
-	results := runTests(cfg, []string{"blocked.example.com", "also-blocked.example.com"})
+	results := runTests(t.Context(), cfg, []string{"blocked.example.com", "also-blocked.example.com"})
 	if len(results) != 1 {
 		t.Fatalf("expected 1 result, got %d", len(results))
 	}
@@ -1419,7 +1419,7 @@ func TestRunInteractiveTest_MixedRcodes(t *testing.T) {
 	}
 
 	domains := []string{"a.example.com", "b.example.com", "c.example.com", "d.example.com"}
-	results := runTests(cfg, domains)
+	results := runTests(t.Context(), cfg, domains)
 
 	if len(results) != 1 {
 		t.Fatalf("expected 1 result, got %d", len(results))
@@ -1453,7 +1453,7 @@ func TestRunStartupTest_BlockedUpstream(t *testing.T) {
 	}
 	logger := logging.NewStdoutOnly(logging.DefaultConfig(), "test")
 	// Must log a warning about blocked domains and not panic.
-	RunStartupTest(cfg, logger)
+	RunStartupTest(t.Context(), cfg, logger)
 }
 
 // ---------------------------------------------------------------------------
@@ -1645,7 +1645,7 @@ func TestQueryDomain_SERVFAIL_EDE_Blocked(t *testing.T) {
 
 	client := &mockSpeedClient{resp: makeServfailEDEResp(q, dns.ExtendedErrorBlocked)}
 	r := &ServerResult{}
-	queryDomainType(r, client, "blocked.example.com", dns.TypeA)
+	queryDomainType(t.Context(), r, client, "blocked.example.com", dns.TypeA)
 
 	if r.Blocked != 1 {
 		t.Errorf("expected Blocked=1 for SERVFAIL+EDE(Blocked), got %d", r.Blocked)
@@ -1969,7 +1969,7 @@ func TestQueryDomain_UsesAAAA_WhenIPv6(t *testing.T) {
 
 	recording := &recordingMockClient{inner: mockSpeedClient{resp: makeAAAAResp(q)}}
 	r := &ServerResult{}
-	queryDomainType(r, recording, "example.com", familyQueryType("ipv6"))
+	queryDomainType(t.Context(), r, recording, "example.com", familyQueryType("ipv6"))
 
 	if recording.lastQuery == nil {
 		t.Fatal("query not received by client")
@@ -1986,7 +1986,7 @@ func TestQueryDomain_UsesA_WhenIPv4(t *testing.T) {
 
 	recording := &recordingMockClient{inner: mockSpeedClient{resp: makeNormalSpeedResp(q)}}
 	r := &ServerResult{}
-	queryDomainType(r, recording, "example.com", familyQueryType("ipv4"))
+	queryDomainType(t.Context(), r, recording, "example.com", familyQueryType("ipv4"))
 
 	if recording.lastQuery == nil {
 		t.Fatal("query not received by client")
@@ -2003,7 +2003,7 @@ func TestQueryDomain_UsesA_WhenEmpty(t *testing.T) {
 
 	recording := &recordingMockClient{inner: mockSpeedClient{resp: makeNormalSpeedResp(q)}}
 	r := &ServerResult{}
-	queryDomainType(r, recording, "example.com", dns.TypeA)
+	queryDomainType(t.Context(), r, recording, "example.com", dns.TypeA)
 
 	if recording.lastQuery == nil {
 		t.Fatal("query not received by client")
@@ -2028,7 +2028,7 @@ func TestQueryDomain_TimingIsPositive_OnSuccess(t *testing.T) {
 
 	client := &sleepingMockClient{inner: mockSpeedClient{resp: makeNormalSpeedResp(q)}, delay: delay}
 	r := &ServerResult{}
-	queryDomainType(r, client, "example.com", dns.TypeA)
+	queryDomainType(t.Context(), r, client, "example.com", dns.TypeA)
 
 	if len(r.DomainResults) != 1 {
 		t.Fatalf("expected 1 domain result, got %d", len(r.DomainResults))
@@ -2046,7 +2046,7 @@ func TestQueryDomain_TimingIsPositive_OnSuccess(t *testing.T) {
 func TestQueryDomain_TimingIsZero_OnError(t *testing.T) {
 	client := &mockSpeedClient{err: errors.New("connection refused")}
 	r := &ServerResult{}
-	queryDomainType(r, client, "example.com", dns.TypeA)
+	queryDomainType(t.Context(), r, client, "example.com", dns.TypeA)
 
 	// classifyError is called; DomainResults still gets an entry but Latency=0
 	if len(r.DomainResults) != 1 {
@@ -2070,7 +2070,7 @@ func TestQueryDomain_TimingCapturesRoundTrip(t *testing.T) {
 		t.Fatalf("createClient: %v", err)
 	}
 	r := &ServerResult{}
-	queryDomainType(r, client, "example.com", dns.TypeA)
+	queryDomainType(t.Context(), r, client, "example.com", dns.TypeA)
 
 	if len(r.DomainResults) != 1 {
 		t.Fatalf("expected 1 result, got %d", len(r.DomainResults))

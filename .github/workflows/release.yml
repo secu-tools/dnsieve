@@ -56,7 +56,7 @@ jobs:
   # ---------------------------------------------------------------
   # 1. Run full test suite on all three platforms before building.
   #    Uses the same -testall path as the local build script:
-  #    unit -> fuzz seeds -> integration -> smoke -> e2e -> build scripts.
+  #    unit -> RFC -> integration -> smoke -> e2e -> build scripts.
   # ---------------------------------------------------------------
   ci-tests:
     name: Tests (${{ matrix.os }})
@@ -285,6 +285,22 @@ jobs:
             fi
           done
 
+      - name: Run the built programs
+        # The docker job runs the arm64 one, which this runner cannot.
+        env:
+          FULL_VERSION: ${{ needs.resolve-version.outputs.full_version }}
+        run: |
+          name="dnsieve_${FULL_VERSION}-linux-amd64"
+          dpkg-deb -x "build/linux/${name}.deb" payload
+          for program in "build/linux/${name}" payload/usr/bin/dnsieve; do
+            out=$("$program" --version)
+            echo "$program: $out"
+            if [[ "$out" != *" ${FULL_VERSION} ("* ]]; then
+              echo "::error::$program does not report version ${FULL_VERSION}"
+              exit 1
+            fi
+          done
+
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@v7.0.2
         with:
@@ -330,6 +346,19 @@ jobs:
             Write-Host "  $($_.FullName)  ($($_.Length) bytes)"
           }
 
+      - name: Run the built program
+        # The arm64 one cannot run on this runner.
+        shell: bash
+        env:
+          FULL_VERSION: ${{ needs.resolve-version.outputs.full_version }}
+        run: |
+          out=$("build/windows/dnsieve_${FULL_VERSION}-windows-amd64.exe" --version)
+          echo "$out"
+          if [[ "$out" != *" ${FULL_VERSION} ("* ]]; then
+            echo "::error::The built program does not report version ${FULL_VERSION}"
+            exit 1
+          fi
+
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v7.0.2
         with:
@@ -372,6 +401,17 @@ jobs:
             echo "  $f  ($(stat -f%z "$f") bytes)"
           done
 
+      - name: Run the built program
+        env:
+          FULL_VERSION: ${{ needs.resolve-version.outputs.full_version }}
+        run: |
+          out=$("build/darwin/dnsieve_${FULL_VERSION}-darwin-arm64" --version)
+          echo "$out"
+          if [[ "$out" != *" ${FULL_VERSION} ("* ]]; then
+            echo "::error::The built program does not report version ${FULL_VERSION}"
+            exit 1
+          fi
+
       - name: Upload macOS arm64 artifact
         uses: actions/upload-artifact@v7.0.2
         with:
@@ -413,6 +453,17 @@ jobs:
           find build/darwin -type f | sort | while read -r f; do
             echo "  $f  ($(stat -f%z "$f") bytes)"
           done
+
+      - name: Run the built program
+        env:
+          FULL_VERSION: ${{ needs.resolve-version.outputs.full_version }}
+        run: |
+          out=$("build/darwin/dnsieve_${FULL_VERSION}-darwin-amd64" --version)
+          echo "$out"
+          if [[ "$out" != *" ${FULL_VERSION} ("* ]]; then
+            echo "::error::The built program does not report version ${FULL_VERSION}"
+            exit 1
+          fi
 
       - name: Upload macOS amd64 artifact
         uses: actions/upload-artifact@v7.0.2
@@ -592,10 +643,10 @@ jobs:
 
   # ---------------------------------------------------------------
   # 4. Docker build + push (optional, runs before publish)
-  #    Validates the Docker image before the release is created.
-  #    If this job fails, cleanup-on-docker-failure removes all
-  #    artifacts and any partially-pushed GHCR images. The GitHub
-  #    Release and git tag do not exist yet at this stage.
+  #    Validates the Docker image before the release is created and
+  #    pushes it under its version tag only. docker-channel moves
+  #    latest (or beta) to it once the release is out; if there is
+  #    no release, cleanup removes the image.
   # ---------------------------------------------------------------
   docker:
     name: Docker
@@ -683,21 +734,6 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4.4.1
 
-      - name: Compute Docker tags
-        id: tags
-        run: |
-          if [ "${{ needs.resolve-version.outputs.is_prerelease }}" = "true" ]; then
-            CHANNEL_TAG="ghcr.io/secu-tools/dnsieve:beta"
-          else
-            CHANNEL_TAG="ghcr.io/secu-tools/dnsieve:latest"
-          fi
-          {
-            echo "tags<<EOF"
-            echo "${CHANNEL_TAG}"
-            echo "ghcr.io/secu-tools/dnsieve:${{ needs.resolve-version.outputs.full_version }}"
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
-
       - name: Build and push
         uses: docker/build-push-action@v7.4.0
         with:
@@ -705,16 +741,41 @@ jobs:
           file: docker/Dockerfile.release
           push: true
           platforms: linux/amd64,linux/arm64,linux/arm/v7,linux/386,linux/ppc64le,linux/s390x,linux/riscv64
-          build-args: |
-            VERSION=${{ needs.resolve-version.outputs.full_version }}
-          tags: ${{ steps.tags.outputs.tags }}
+          tags: ghcr.io/secu-tools/dnsieve:${{ needs.resolve-version.outputs.full_version }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Run the pushed image
+        env:
+          IMAGE: ghcr.io/secu-tools/dnsieve
+          FULL_VERSION: ${{ needs.resolve-version.outputs.full_version }}
+        run: |
+          for platform in amd64 arm64 arm/v7 386 ppc64le s390x riscv64; do
+            out=$(docker run --rm --pull always --platform "linux/$platform" "${IMAGE}:${FULL_VERSION}" --version)
+            echo "linux/$platform: $out"
+            if [[ "$out" != *" ${FULL_VERSION} ("* ]]; then
+              echo "::error::The linux/$platform image does not report version ${FULL_VERSION}"
+              exit 1
+            fi
+          done
+
+          # DNSieve answers localhost itself, so no upstream is needed.
+          docker run -d --name dnsieve --pull always --platform linux/amd64 "${IMAGE}:${FULL_VERSION}"
+          for _ in $(seq 30); do
+            if docker exec dnsieve nslookup localhost 127.0.0.1:5353; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs dnsieve
+          echo "::error::The image does not answer DNS queries"
+          exit 1
 
   # ---------------------------------------------------------------
   # 4a. Docker build + push (Windows, optional, runs before publish)
   #     Builds Windows container images (windows/amd64) from pre-built
-  #     binaries and pushes them to GHCR as separate Windows-tagged images.
+  #     binaries and pushes them to GHCR as separate Windows-tagged images,
+  #     under the version tag only, as the docker job does.
   #
   #     IMPORTANT: GitHub-hosted runners do NOT support Windows containers.
   #     This job requires a self-hosted Windows runner with Docker Desktop
@@ -781,38 +842,75 @@ jobs:
         shell: pwsh
         env:
           FULL_VERSION: ${{ needs.resolve-version.outputs.full_version }}
-          IS_PRERELEASE: ${{ needs.resolve-version.outputs.is_prerelease }}
         run: |
           $versionTag = "ghcr.io/secu-tools/dnsieve:$env:FULL_VERSION-windows-ltsc2022"
-          if ($env:IS_PRERELEASE -eq 'true') {
-            $channelTag = "ghcr.io/secu-tools/dnsieve:beta-windows-ltsc2022"
-          } else {
-            $channelTag = "ghcr.io/secu-tools/dnsieve:latest-windows-ltsc2022"
-          }
           docker build `
             --platform windows/amd64 `
             --build-arg TARGETARCH=amd64 `
             -f docker/Dockerfile.windows `
             -t $versionTag `
-            -t $channelTag `
             .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           docker push $versionTag
-          docker push $channelTag
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Host "Pushed: $versionTag"
-          Write-Host "Pushed: $channelTag"
+
+  # ---------------------------------------------------------------
+  # 6. Move the Docker channel tags (latest or beta) to the images of
+  #    this version, once the GitHub release is published.
+  #    If this job fails, the tags still point to the previous version:
+  #    re-run it on its own.
+  # ---------------------------------------------------------------
+  docker-channel:
+    name: Docker (channel tags)
+    needs: [resolve-version, docker, docker-windows, publish]
+    if: |
+      !cancelled() &&
+      needs.publish.result == 'success' &&
+      (needs.docker.result == 'success' || needs.docker-windows.result == 'success')
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      - name: Log in to GHCR
+        uses: docker/login-action@v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Move channel tags
+        env:
+          FULL_VERSION: ${{ needs.resolve-version.outputs.full_version }}
+          IS_PRERELEASE: ${{ needs.resolve-version.outputs.is_prerelease }}
+          LINUX_RESULT: ${{ needs.docker.result }}
+          WINDOWS_RESULT: ${{ needs.docker-windows.result }}
+        run: |
+          IMAGE="ghcr.io/secu-tools/dnsieve"
+          if [ "$IS_PRERELEASE" = "true" ]; then CHANNEL="beta"; else CHANNEL="latest"; fi
+          move_tag() {
+            docker buildx imagetools create --prefer-index=false --tag "${IMAGE}:$1" "${IMAGE}:$2"
+            echo "Moved: ${IMAGE}:$1 -> ${IMAGE}:$2"
+          }
+          if [ "$LINUX_RESULT" = "success" ]; then
+            move_tag "$CHANNEL" "$FULL_VERSION"
+          fi
+          if [ "$WINDOWS_RESULT" = "success" ]; then
+            move_tag "${CHANNEL}-windows-ltsc2022" "${FULL_VERSION}-windows-ltsc2022"
+          fi
 
   # ---------------------------------------------------------------
   # Cleanup: runs after the workflow completes regardless of outcome.
   # - Deletes intermediate build artifacts (unless KEEP_ARTIFACTS=true).
   #   Covers both the normal post-publish path and the Docker-failure
   #   path (where publish is skipped but artifacts still exist).
-  # - When Docker failed, also removes any partially-pushed GHCR images.
+  # - When there is no release, also removes the GHCR images pushed for it.
   # Does not affect files uploaded to the GitHub release page.
   # Build number is intentionally not rolled back on failure.
   # ---------------------------------------------------------------
   cleanup:
     name: Cleanup
-    needs: [resolve-version, docker, docker-windows, publish]
+    needs: [resolve-version, docker, docker-windows, publish, docker-channel]
     if: always()
     runs-on: ubuntu-latest
     permissions:
@@ -842,35 +940,33 @@ jobs:
             fi
           done
 
-      - name: Delete GHCR image versions (Docker push failed)
-        if: needs.docker.result == 'failure' || needs.docker-windows.result == 'failure'
+      - name: Delete GHCR image versions (no release)
+        if: |
+          needs.publish.result != 'success' &&
+          (needs.docker.result != 'skipped' || needs.docker-windows.result != 'skipped')
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           FULL_VERSION: ${{ needs.resolve-version.outputs.full_version }}
         run: |
           ORG=$(echo "${GITHUB_REPOSITORY}" | cut -d/ -f1)
-          echo "Checking for partially pushed GHCR images (version: ${FULL_VERSION})..."
-          # Only search by FULL_VERSION tag -- it is unique to this run.
-          # Searching by "latest" is unsafe: if the push failed before moving
-          # the latest tag, that tag still points to the previous good release
-          # and must not be deleted.
-          # Deleting the version found via FULL_VERSION removes all tags on the
-          # same manifest (including "latest" if it was successfully applied).
+          echo "Checking for pushed GHCR images (version: ${FULL_VERSION})..."
+          # Only search by the version tags -- they are unique to this run.
+          # The channel tags still point to the previous release.
           versions=$(curl -s \
             -H "Authorization: Bearer $GITHUB_TOKEN" \
             -H "Accept: application/vnd.github+json" \
             "https://api.github.com/orgs/${ORG}/packages/container/dnsieve/versions?per_page=100" \
             || echo "[]")
-          version_id=$(echo "$versions" | jq -r --arg t "${FULL_VERSION}" \
-            '[.[] | select((.metadata.container.tags // []) | index($t) != null)] | first | .id // empty')
-          if [ -n "$version_id" ]; then
-            tags=$(echo "$versions" | jq -r --arg id "$version_id" \
-              '.[] | select(.id == ($id | tonumber)) | .metadata.container.tags // [] | join(", ")')
-            curl -s -X DELETE \
-              -H "Authorization: Bearer $GITHUB_TOKEN" \
-              -H "Accept: application/vnd.github+json" \
-              "https://api.github.com/orgs/${ORG}/packages/container/dnsieve/versions/${version_id}"
-            echo "  Deleted GHCR version id=${version_id} (tags: ${tags})"
-          else
-            echo "  No GHCR image found for version ${FULL_VERSION} -- nothing to delete"
-          fi
+          for tag in "${FULL_VERSION}" "${FULL_VERSION}-windows-ltsc2022"; do
+            version_id=$(echo "$versions" | jq -r --arg t "$tag" \
+              '[.[] | select((.metadata.container.tags // []) | index($t) != null)] | first | .id // empty')
+            if [ -n "$version_id" ]; then
+              curl -s -X DELETE \
+                -H "Authorization: Bearer $GITHUB_TOKEN" \
+                -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/orgs/${ORG}/packages/container/dnsieve/versions/${version_id}"
+              echo "  Deleted GHCR version id=${version_id} (tag: ${tag})"
+            else
+              echo "  No GHCR image found for ${tag} -- nothing to delete"
+            fi
+          done

@@ -247,6 +247,9 @@ type DecisionInfo struct {
 	// TurnedAway is true when no upstream was asked because the upstream
 	// lookup limit (upstream_settings.max_concurrent_lookups) was reached.
 	TurnedAway bool `json:"turned_away,omitempty"`
+	// RecentFailure is true when no upstream was asked because the same lookup
+	// had just failed (cache.failure_ttl).
+	RecentFailure bool `json:"recent_failure,omitempty"`
 }
 
 // CacheInfo describes a response that was served from the local cache without

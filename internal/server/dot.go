@@ -63,6 +63,7 @@ func serveDoTAddresses(ctx context.Context, handler *Handler, addrs []string, po
 			TLSConfig:         tlsCfg,
 			Handler:           ph,
 			MsgAcceptFunc:     acceptMsg,
+			ReadTimeout:       clientReadTimeout,
 			IdleTimeout:       clientIdleTimeout(handler.cfg),
 			ListenFunc:        handler.limitListener,
 			NotifyStartedFunc: func(_ context.Context) { close(ready) },

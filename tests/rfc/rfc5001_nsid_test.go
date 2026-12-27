@@ -6,61 +6,54 @@
 package rfc
 
 import (
-	"context"
+	"encoding/hex"
 	"testing"
-	"time"
 
 	"codeberg.org/miekg/dns"
+
+	"github.com/secu-tools/dnsieve/internal/config"
 )
 
 // -- RFC 5001: DNS Name Server Identifier --
 
-// TestRFC5001_NSID_Request tests that servers return NSID when requested.
-func TestRFC5001_NSID_Request(t *testing.T) {
-	query := makeQuery("example.com.", dns.TypeA)
-	query.UDPSize = 4096
-
-	// Add NSID request (empty NSID = request for server's NSID)
-	query.Pseudo = append(query.Pseudo, &dns.NSID{})
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	resp, _, err := new(dns.Client).Exchange(ctx, query, "udp", "1.1.1.1:53")
-	if err != nil {
-		t.Fatalf("NSID query: %v", err)
-	}
-
-	if resp.Rcode != dns.RcodeSuccess {
-		t.Errorf("rcode = %s", dns.RcodeToString[resp.Rcode])
-	}
-
-	foundNSID := false
-	for _, rr := range resp.Pseudo {
-		if nsid, ok := rr.(*dns.NSID); ok {
-			foundNSID = true
-			t.Logf("RFC 5001: NSID = %q", nsid.Nsid)
-			break
-		}
-	}
-	if !foundNSID {
-		t.Log("RFC 5001: server did not return NSID (not all servers advertise NSID)")
-	}
-}
-
-// TestRFC5001_WithoutNSID verifies queries without NSID still work.
-func TestRFC5001_WithoutNSID(t *testing.T) {
-	query := makeQuery("example.com.", dns.TypeA)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	resp, _, err := new(dns.Client).Exchange(ctx, query, "udp", "1.1.1.1:53")
-	if err != nil {
-		t.Fatalf("query: %v", err)
-	}
-
-	if resp.Rcode != dns.RcodeSuccess {
-		t.Errorf("rcode = %s", dns.RcodeToString[resp.Rcode])
+// TestRFC5001_S2_NSID: the option is sent only to a client that asked for it
+// (section 2.2), and is not passed on to the upstream unless the forward mode
+// says so.
+func TestRFC5001_S2_NSID(t *testing.T) {
+	t.Parallel()
+	upstreamID, ownID := hex.EncodeToString([]byte("upstream")), hex.EncodeToString([]byte("own"))
+	for _, tc := range []struct {
+		mode      string
+		want      string // NSID for a client that asked, "" for none
+		forwarded bool
+	}{
+		{"strip", "", false},
+		{"forward", upstreamID, true},
+		{"substitute", ownID, false},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			t.Parallel()
+			addr, up := startProxy(t, func(q *dns.Msg, network string) *dns.Msg {
+				resp := answers(hostA)(q, network)
+				resp.Pseudo = append(resp.Pseudo, &dns.NSID{Nsid: upstreamID}) // asked or not
+				return resp
+			}, func(c *config.Config) {
+				c.Cache.Enabled = false
+				c.Privacy.NSID = config.NSIDConfig{Mode: tc.mode, Value: "own"}
+			})
+			var got string
+			if o := option[*dns.NSID](exchange(t, "udp", addr, ednsQuery("host.example.", dns.TypeA, &dns.NSID{}))); o != nil {
+				got = o.Nsid
+			}
+			if got != tc.want {
+				t.Errorf("client asked: NSID %q, want %q", got, tc.want)
+			}
+			if sent := option[*dns.NSID](lastQuery(t, up).Msg) != nil; sent != tc.forwarded {
+				t.Errorf("NSID in the upstream query: %v, want %v", sent, tc.forwarded)
+			}
+			if option[*dns.NSID](exchange(t, "udp", addr, ednsQuery("host.example.", dns.TypeA))) != nil {
+				t.Error("NSID sent to a client that did not ask")
+			}
+		})
 	}
 }

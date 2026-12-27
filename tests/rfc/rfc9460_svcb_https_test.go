@@ -6,64 +6,44 @@
 package rfc
 
 import (
-	"context"
 	"testing"
-	"time"
 
 	"codeberg.org/miekg/dns"
+
+	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 )
 
 // -- RFC 9460: SVCB and HTTPS Resource Records --
 
-const typeHTTPSRFC9460 uint16 = 65
-
-// TestRFC9460_HTTPSQuery verifies HTTPS RR queries are handled safely.
-func TestRFC9460_HTTPSQuery(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
-
-	query := makeQuery("cloudflare.com.", typeHTTPSRFC9460)
-	resp, _, err := new(dns.Client).Exchange(ctx, query, "udp", "1.1.1.1:53")
-	if err != nil {
-		t.Fatalf("RFC 9460 HTTPS query failed: %v", err)
-	}
-
-	switch resp.Rcode {
-	case dns.RcodeSuccess, dns.RcodeNameError, dns.RcodeNotImplemented, dns.RcodeRefused:
-	default:
-		t.Errorf("RFC 9460 HTTPS: unexpected rcode=%s", dns.RcodeToString[resp.Rcode])
-	}
-
-	if err := resp.Pack(); err != nil {
-		t.Errorf("RFC 9460 HTTPS: response should remain packable: %v", err)
-	}
-}
-
-// TestRFC9460_SVCBQuery verifies SVCB RR transport and parser behavior.
-func TestRFC9460_SVCBQuery(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
-
-	query := makeQuery("cloudflare.com.", dns.TypeSVCB)
-	resp, _, err := new(dns.Client).Exchange(ctx, query, "udp", "8.8.8.8:53")
-	if err != nil {
-		t.Fatalf("RFC 9460 SVCB query failed: %v", err)
-	}
-
-	switch resp.Rcode {
-	case dns.RcodeSuccess, dns.RcodeNameError, dns.RcodeNotImplemented, dns.RcodeRefused:
-	default:
-		t.Errorf("RFC 9460 SVCB: unexpected rcode=%s", dns.RcodeToString[resp.Rcode])
-	}
-
-	if resp.Rcode == dns.RcodeSuccess {
-		count := 0
-		for _, rr := range resp.Answer {
-			typ := dns.RRToType(rr)
-			if typ == dns.TypeSVCB || typ == typeHTTPSRFC9460 {
-				count++
+// TestRFC9460_RecordsPassUnchanged: HTTPS and SVCB records keep their priority,
+// target and parameters, known or not, and the target's addresses stay in the
+// additional section (section 4.1).
+func TestRFC9460_RecordsPassUnchanged(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		qtype uint16
+		rr    string
+	}{
+		"HTTPS":       {dns.TypeHTTPS, `host.example. 300 IN HTTPS 1 svc.example. alpn="h2,h3" port="8443" ipv4hint="192.0.2.8" key65280="x"`},
+		"HTTPS alias": {dns.TypeHTTPS, "host.example. 300 IN HTTPS 0 svc.example."},
+		"SVCB":        {dns.TypeSVCB, `host.example. 300 IN SVCB 2 svc.example. alpn="dot" port="853"`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			addr, up := startProxy(t, func(q *dns.Msg, _ string) *dns.Msg {
+				resp := dnsmsg.NewReply(q)
+				resp.Answer = records(tc.rr)
+				resp.Extra = records("svc.example. 300 IN A 192.0.2.8")
+				return resp
+			}, nil)
+			for range 2 {
+				m := exchange(t, "udp", addr, ednsQuery("host.example.", tc.qtype))
+				wantAnswer(t, m, tc.rr)
+				if len(m.Extra) != 1 || m.Extra[0].Header().Name != "svc.example." {
+					t.Errorf("additional section %v, want the target's address", m.Extra)
+				}
 			}
-		}
-		t.Logf("RFC 9460: SVCB/HTTPS-like answers observed=%d total_answers=%d", count, len(resp.Answer))
+			wantCalls(t, up, 1)
+		})
 	}
 }

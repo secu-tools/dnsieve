@@ -60,6 +60,9 @@ const (
 	// (upstream_settings.max_concurrent_lookups) was reached and no stale
 	// answer was available.
 	OutcomeTurnedAway
+	// OutcomeRecentFailure is a SERVFAIL sent without asking the upstreams:
+	// the same lookup failed moments ago (cache.failure_ttl).
+	OutcomeRecentFailure
 
 	numOutcomes
 )
@@ -76,7 +79,7 @@ func (o Outcome) IsCacheHit() bool {
 func (o Outcome) IsCacheMiss() bool {
 	switch o {
 	case OutcomeUpstream, OutcomeUpstreamBlocked, OutcomeUpstreamFailed, OutcomeWhitelistResolved,
-		OutcomeStale, OutcomeStaleBlocked, OutcomeTurnedAway:
+		OutcomeStale, OutcomeStaleBlocked, OutcomeTurnedAway, OutcomeRecentFailure:
 		return true
 	}
 	return false

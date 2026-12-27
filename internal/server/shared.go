@@ -116,6 +116,9 @@ type upstreamGate struct {
 	// timeout bounds a shared whitelist query, which no longer follows the
 	// first caller's context (see queryWhitelist). 0 = none.
 	timeout time.Duration
+	// failures and wlFailures remember the fan-outs and whitelist resolver
+	// queries that failed (RFC 9520); nil without the cache.
+	failures, wlFailures *cache.Failures
 	// logger warns when lookups are turned away; nil = silent.
 	logger *logging.Logger
 
@@ -172,6 +175,12 @@ func newUpstreamGate(resolver *upstream.Resolver, wlResolver *upstream.Whitelist
 		timeout:    time.Duration(cfg.UpstreamSettings.TimeoutMS) * time.Millisecond,
 		logger:     logger,
 	}
+	if g.cacheOn {
+		first := time.Duration(cfg.Cache.FailureTTL) * time.Second
+		limit := time.Duration(cfg.Cache.StaleRecheck) * time.Second
+		g.failures = cache.NewFailures(first, limit)
+		g.wlFailures = cache.NewFailures(first, limit)
+	}
 	g.setLimit(cfg.UpstreamSettings.MaxConcurrentLookups)
 	g.setClientQuota(cfg.UpstreamSettings.MaxLookupsPerClient, cfg.UpstreamSettings.LookupQuotaExempt)
 	return g
@@ -189,7 +198,7 @@ type fanOut struct {
 	// outcome is what the lookup did with the cache, as a background
 	// refresh counts it.
 	outcome stats.RefreshResult
-	// err is errTurnedAway or nil.
+	// err is errTurnedAway, errRecentFailure or nil.
 	err error
 	// byName: res is a block of another record type of the name, applied
 	// without asking the upstreams (see upstreamGate.waitForName).
@@ -241,6 +250,10 @@ func (h *Handler) queryWhitelistForClient(ctx context.Context, query *dns.Msg) w
 // errTurnedAway reports a lookup not started because max_concurrent_lookups
 // lookups were already in flight.
 var errTurnedAway = errors.New("upstream lookup limit reached")
+
+// errRecentFailure reports a lookup not started because the same one had just
+// failed (cache.failure_ttl).
+var errRecentFailure = errors.New("the same lookup just failed")
 
 // setLimit caps the lookups in flight at n; 0 or less = no limit.
 func (g *upstreamGate) setLimit(n int) {
@@ -412,24 +425,23 @@ func (g *upstreamGate) keys(query *dns.Msg) (cacheKey, shareKey string) {
 // DNAME synthesis) and stores the result for query under key:
 //
 //   - no upstream gave an answer: a failure to refresh (RFC 8767 section 4)
-//     leaves any entry as it is and starts its failure recheck window;
-//   - a block: the blocked reply, when every upstream answered or one
-//     signalled a block early (Cacheable is then false, but the block is
-//     certain); blocked_ttl 0 stores nothing;
-//   - an answer: when Cacheable.
+//     leaves any entry as it is and starts its failure recheck window, and
+//     the failure is remembered (RFC 9520);
+//   - a block: the blocked reply, whatever the other upstreams did;
+//   - an answer: when Cacheable. Otherwise any entry stays as it is.
 //
-// cached reports whether something was stored.
+// A block or answer with a lifetime of 0 is not stored but removes the entry
+// it replaces (see cache.PutKey). cached reports whether something was stored.
 func (g *upstreamGate) commitFanOut(key string, query *dns.Msg, res *upstream.FanOutResult) (cached bool, outcome stats.RefreshResult) {
 	if res.BestResponse == nil {
 		if g.cacheOn {
 			g.cache.MarkFailedKey(key)
 		}
+		g.failures.Add(key)
 		return false, stats.RefreshFailed
 	}
+	g.failures.Clear(key)
 	if res.Blocked {
-		if !res.Cacheable && res.WaitAll == nil {
-			return false, stats.RefreshSkipped
-		}
 		if !g.cacheOn {
 			return false, stats.RefreshBlocked
 		}
@@ -456,14 +468,15 @@ func (g *upstreamGate) commitFanOut(key string, query *dns.Msg, res *upstream.Fa
 // policy-controlled EDNS options are filtered (RFC 6891, 7871, 7873, 5001),
 // a missing DNAME-synthesized CNAME is added (RFC 6672), and the records
 // that do not belong to the answer are removed (query_handling.
-// scrub_responses; see dnsmsg.Scrub). It runs after block detection, which
-// sees the answer as the upstream sent it. Shared by live lookups, the
-// cache background refresh and the whitelist resolver, so every entry holds
-// what a live answer would.
+// scrub_responses; see dnsmsg.Scrub). RA is set, as clients get recursion
+// from DNSieve. It runs after block detection, which sees the answer as the
+// upstream sent it. Shared by live lookups, the cache background refresh and
+// the whitelist resolver, so every entry holds what a live answer would.
 func (g *upstreamGate) prepareAnswer(query, resp *dns.Msg) {
 	if resp == nil {
 		return
 	}
+	resp.RecursionAvailable = true
 	g.edns.ProcessUpstreamResponse(resp)
 	edns.SynthesizeDNAME(query, resp)
 	if !g.cfg.QueryHandling.ScrubResponses {
@@ -478,28 +491,32 @@ func (g *upstreamGate) prepareAnswer(query, resp *dns.Msg) {
 // commitWhitelist stores the whitelist resolver's answer to query under key.
 // A transport error, or an rcode other than NOERROR and NXDOMAIN, is a
 // failure to refresh (RFC 8767 section 4): the entry stays as it is, and its
-// failure recheck window starts. Caching such an answer would pin it for
-// min_ttl.
+// failure recheck window starts. The failure is remembered (RFC 9520), not the
+// answer: caching that would pin it for min_ttl.
 func (g *upstreamGate) commitWhitelist(key string, m *dns.Msg, err error) (cached bool, outcome stats.RefreshResult) {
 	if err != nil || !whitelistCacheable(m) {
 		if g.cacheOn {
 			g.cache.MarkFailedKey(key)
 		}
+		g.wlFailures.Add(key)
 		if err != nil {
 			return false, stats.RefreshFailed
 		}
 		return false, stats.RefreshSkipped
 	}
-	// Set before storing: a whitelisted cache hit is sent as stored.
-	m.RecursionAvailable = true
+	g.wlFailures.Clear(key)
 	return g.cacheOn && g.cache.PutKey(key, m, false, true), stats.RefreshUpdated
 }
 
 // resolve fans query out to every upstream, or joins an identical fan-out
 // already in flight (shared). Either way the lookup has stored its result
-// in the cache, and the caller must not.
+// in the cache, and the caller must not. One that has just failed is not
+// repeated (errRecentFailure).
 func (g *upstreamGate) resolve(ctx context.Context, query *dns.Msg) fanOut {
 	cacheKey, shareKey := g.keys(query)
+	if g.failures.Recent(cacheKey) {
+		return fanOut{outcome: stats.RefreshFailed, err: errRecentFailure}
+	}
 	run := func() *sharedFanOut {
 		l, ok := g.acquireFor(ctx)
 		if !ok {
@@ -624,6 +641,9 @@ func (s *sharedFanOut) ownCopy() (*upstream.FanOutResult, bool) {
 // so it is bounded by the upstream timeout instead.
 func (g *upstreamGate) queryWhitelist(ctx context.Context, query *dns.Msg) whitelistAnswer {
 	cacheKey, shareKey := g.keys(query)
+	if g.wlFailures.Recent(cacheKey) {
+		return whitelistAnswer{outcome: stats.RefreshFailed, err: errRecentFailure}
+	}
 	run := func() *sharedWhitelist {
 		l, ok := g.acquireFor(ctx)
 		if !ok {

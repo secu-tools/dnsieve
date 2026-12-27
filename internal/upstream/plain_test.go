@@ -256,3 +256,41 @@ func TestPlainClient_TCPFallbackOnTruncation(t *testing.T) {
 		t.Error("expected at least one answer after TCP fallback")
 	}
 }
+
+// The TCP retry after a truncated UDP reply gets the time that is left, not
+// the whole timeout again.
+func TestPlainClient_TCPFallbackKeepsDeadline(t *testing.T) {
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	l, err := net.Listen("tcp", pc.LocalAddr().String()) // accepts, never answers
+	if err != nil {
+		t.Skipf("no TCP port to match: %v", err)
+	}
+	defer l.Close()
+	go func() {
+		b := make([]byte, 1500)
+		n, addr, err := pc.ReadFrom(b)
+		if err != nil {
+			return
+		}
+		time.Sleep(700 * time.Millisecond)
+		b[2] |= 0x82 // QR, TC
+		pc.WriteTo(b[:n], addr)
+	}()
+	c, err := NewPlainClient(pc.LocalAddr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	start := time.Now()
+	if _, err := c.Query(ctx, dnsutil.SetQuestion(new(dns.Msg), "example.com.", dns.TypeA)); err == nil {
+		t.Error("want an error")
+	}
+	if took := time.Since(start); took > 1400*time.Millisecond {
+		t.Errorf("took %v with a deadline of 1s", took)
+	}
+}

@@ -58,6 +58,11 @@ type Entry struct {
 	// nanoseconds, 0 if none has since it was stored. It drives the RFC 8767
 	// failure recheck timer (see FailedWithin).
 	failedAt atomic.Int64
+	// refreshedAt is when a background refresh last ended without replacing
+	// this entry, as Unix nanoseconds, 0 if none has (see SetRefreshPause).
+	// Unlike failedAt it says nothing about stale answers: some upstreams may
+	// have answered.
+	refreshedAt atomic.Int64
 }
 
 // IsExpired reports whether this entry has passed its TTL.
@@ -70,7 +75,13 @@ func (e *Entry) IsExpired() bool {
 // from failing upstreams no more often than every 30 seconds; within that
 // window a stale answer is served without asking them again.
 func (e *Entry) FailedWithin(d time.Duration) bool {
-	t := e.failedAt.Load()
+	return within(&e.failedAt, d)
+}
+
+// within reports whether at, in Unix nanoseconds and 0 for never, is less
+// than d ago.
+func within(at *atomic.Int64, d time.Duration) bool {
+	t := at.Load()
 	return t != 0 && d > 0 && time.Since(time.Unix(0, t)) < d
 }
 
@@ -132,6 +143,9 @@ type Cache struct {
 	minTTL       time.Duration
 	renewPercent int      // % of TTL remaining that triggers background refresh (0 = disabled)
 	refreshing   sync.Map // tracks keys with an in-flight background refresh
+	// refreshPause is how long an entry is not refreshed again after a
+	// refresh that did not replace it (see SetRefreshPause).
+	refreshPause time.Duration
 	// staleMaxAge is how long after expiring an entry may still be served
 	// stale (RFC 8767 maximum stale timer); 0 disables serve-stale, and an
 	// expired entry is then removed when it is next looked up.
@@ -209,6 +223,15 @@ func (c *Cache) SetServeStale(maxAge time.Duration) {
 // staleUsable reports whether e, if expired, may still be served stale.
 func (c *Cache) staleUsable(e *Entry) bool {
 	return c.staleMaxAge > 0 && !e.noStale && e.StaleFor() <= c.staleMaxAge
+}
+
+// SetRefreshPause sets how long to wait before an entry's next background
+// refresh when one ended without replacing the entry: the upstreams failed,
+// not all of them answered, or they disagreed. The entry is served as before
+// and expires when it would have. 0 means no wait. Call it before the cache
+// is used.
+func (c *Cache) SetRefreshPause(d time.Duration) {
+	c.refreshPause = max(d, 0)
 }
 
 // SetSizeLimits bounds the cache's memory in bytes as well as in entries
@@ -321,7 +344,8 @@ func (c *Cache) Get(query *dns.Msg) (*Entry, bool) {
 	c.recordHit(entry)
 
 	// Background refresh: trigger when remaining TTL falls below renewPercent.
-	// Only one refresh goroutine is in flight per key at a time.
+	// Only one refresh goroutine is in flight per key at a time, and one that
+	// did not replace the entry is not repeated within refreshPause.
 	// Both blocked and non-blocked entries are eligible so that upstream
 	// block-status changes are reflected before the entry expires.
 	var refreshTriggered bool
@@ -329,8 +353,8 @@ func (c *Cache) Get(query *dns.Msg) (*Entry, bool) {
 		lastTTL := entry.ExpiresAt.Sub(entry.InsertedAt)
 		remaining := time.Until(entry.ExpiresAt)
 		threshold := lastTTL * time.Duration(c.renewPercent) / 100
-		if remaining > 0 && remaining < threshold {
-			refreshTriggered = c.triggerRefresh(key, query)
+		if remaining > 0 && remaining < threshold && !within(&entry.refreshedAt, c.refreshPause) {
+			refreshTriggered = c.triggerRefresh(key, query, entry)
 		}
 	}
 
@@ -400,11 +424,11 @@ func (c *Cache) MarkFailedKey(key string) {
 	}
 }
 
-// triggerRefresh launches a background refresh for key if none is already
-// in flight. Returns true when a new goroutine was launched, false when a
-// refresh was already in flight. It clones the query to avoid sharing the
-// caller's pointer.
-func (c *Cache) triggerRefresh(key string, query *dns.Msg) bool {
+// triggerRefresh launches a background refresh of entry, stored under key, if
+// none is already in flight. Returns true when a new goroutine was launched,
+// false when a refresh was already in flight. It clones the query to avoid
+// sharing the caller's pointer.
+func (c *Cache) triggerRefresh(key string, query *dns.Msg, entry *Entry) bool {
 	if _, loaded := c.refreshing.LoadOrStore(key, struct{}{}); loaded {
 		return false // refresh already in flight for this key
 	}
@@ -417,6 +441,12 @@ func (c *Cache) triggerRefresh(key string, query *dns.Msg) bool {
 	go func() {
 		defer c.refreshing.Delete(key)
 		c.refreshFunc(queryCopy)
+		c.mu.RLock()
+		kept := c.entries[key] == entry
+		c.mu.RUnlock()
+		if kept {
+			entry.refreshedAt.Store(time.Now().UnixNano())
+		}
 	}()
 	return true
 }
@@ -426,8 +456,10 @@ func (c *Cache) triggerRefresh(key string, query *dns.Msg) bool {
 // whitelisted marks entries that were resolved via the whitelist resolver.
 // The TTL is computed from the response records, clamped by config limits.
 //
-// It reports whether the response was stored: a zero lifetime, an uncachable
-// query or a message that does not pack is not.
+// It reports whether the response was stored. One with a zero lifetime or over
+// cache.max_entry_bytes is not, and what the key held before is removed: it is
+// outdated now. An uncachable query or a message that does not pack changes
+// nothing.
 func (c *Cache) Put(query *dns.Msg, resp *dns.Msg, blocked bool, whitelisted bool) bool {
 	return c.PutKey(c.key(query), resp, blocked, whitelisted)
 }
@@ -443,6 +475,7 @@ func (c *Cache) PutKey(key string, resp *dns.Msg, blocked bool, whitelisted bool
 		// A zero lifetime (min_ttl 0 with a 0-TTL or record-less answer, or
 		// blocked_ttl 0) means do not cache. Storing an already-expired entry
 		// would only take a slot, possibly evicting a live one.
+		c.remove(key)
 		return false
 	}
 
@@ -454,17 +487,13 @@ func (c *Cache) PutKey(key string, resp *dns.Msg, blocked bool, whitelisted bool
 	}
 	if c.maxEntryBytes > 0 && len(data) > c.maxEntryBytes {
 		// Too large to keep (cache.max_entry_bytes); the client still
-		// gets it, it is just looked up again next time. Whatever the key
-		// held before (an outdated answer, or a block the upstreams have
-		// since lifted) is outdated now and must not be served either.
-		c.mu.Lock()
-		if old, ok := c.entries[key]; ok {
-			c.removeLocked(key, old)
-		}
-		c.mu.Unlock()
+		// gets it, it is just looked up again next time.
+		c.remove(key)
 		return false
 	}
 
+	// An answer with a TTL of 0 is never served stale (RFC 8767 section 7).
+	lowest, hasLowest := dnsmsg.LowestTTL(resp)
 	now := time.Now()
 	c.insert(key, &Entry{
 		Data:        data,
@@ -473,9 +502,19 @@ func (c *Cache) PutKey(key string, resp *dns.Msg, blocked bool, whitelisted bool
 		DNSSEC:      dnsmsg.HasDNSSECData(resp),
 		ExpiresAt:   now.Add(ttl),
 		InsertedAt:  now,
-		noStale:     hasZeroTTL(resp),
+		noStale:     hasLowest && lowest == 0,
 	})
 	return true
+}
+
+// remove removes the entry of key, if any: a newer answer that is not cached
+// has taken its place, so it must not be served any more, stale included.
+func (c *Cache) remove(key string) {
+	c.mu.Lock()
+	if old, ok := c.entries[key]; ok {
+		c.removeLocked(key, old)
+	}
+	c.mu.Unlock()
 }
 
 // insert stores entry under key, replacing any entry there, and evicts one
@@ -664,19 +703,6 @@ func (c *Cache) computeTTL(msg *dns.Msg, blocked bool) time.Duration {
 	return minRRTTL
 }
 
-// hasZeroTTL reports whether any answer or authority record of msg has a TTL
-// of 0. Such an answer is never served stale (RFC 8767 section 7).
-func hasZeroTTL(msg *dns.Msg) bool {
-	for _, section := range [][]dns.RR{msg.Answer, msg.Ns} {
-		for _, rr := range section {
-			if rr != nil && rr.Header().TTL == 0 {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // evict removes one entry after a new one took the cache over capacity: an
 // expired one if there is any, else the one the eviction policy picks (see
 // tinylfu.go). candidate is the entry add returned, or nil. Must be called
@@ -764,15 +790,16 @@ func (c *Cache) InvalidateIf(pred func(name string, entry *Entry) bool) int {
 // Cache keys have the form "lowername/qtype/qclass[/CD][/extra]", or for a
 // name's block "lowername/*/qclass[/extra]".
 func keyDomain(key string) string {
-	idx := strings.IndexByte(key, '/')
+	// Labels may hold a '/' too (RFC 2317), so look for the final dot.
+	idx := strings.LastIndex(key, "./")
 	if idx < 0 {
 		return key
 	}
-	return key[:idx]
+	return key[:idx+1]
 }
 
-// TimeLeft returns the whole seconds entry has left, at least 1: the most a
-// record served from it is given (see MakeCachedResponse).
+// TimeLeft returns the whole seconds entry has left, at least 1. Record TTLs are
+// lowered to it (see MakeCachedResponse) before the client minimums apply.
 func TimeLeft(entry *Entry) uint32 {
 	remaining := time.Until(entry.ExpiresAt)
 	if remaining < time.Second {

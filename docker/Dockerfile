@@ -5,8 +5,6 @@
 # --- Build stage ---
 FROM golang:1.27.5-alpine AS builder
 
-RUN apk add --no-cache git
-
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -28,7 +26,7 @@ RUN set -e; \
     CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" go build \
     -ldflags "-s -w \
       -X github.com/secu-tools/dnsieve/internal/app.version=${VERSION} \
-      -X github.com/secu-tools/dnsieve/internal/app.commit=$(git rev-parse --short HEAD 2>/dev/null || echo docker) \
+      -X github.com/secu-tools/dnsieve/internal/app.commit=docker \
       -X github.com/secu-tools/dnsieve/internal/app.buildNumber=${BUILD_NUMBER} \
       -X github.com/secu-tools/dnsieve/internal/app.buildMode=docker" \
     -trimpath \
@@ -43,12 +41,11 @@ RUN apk add --no-cache ca-certificates tzdata && \
 
 WORKDIR /app
 
-COPY --from=builder /dnsieve /app/dnsieve
-COPY docker/docker-entrypoint.sh /docker-entrypoint.sh
-
 RUN mkdir -p /app/config /app/log && \
-    chown -R dnsieve:dnsieve /app && \
-    chmod +x /app/dnsieve /docker-entrypoint.sh
+    chown -R dnsieve:dnsieve /app
+
+COPY --from=builder --chown=dnsieve:dnsieve --chmod=755 /dnsieve /app/dnsieve
+COPY --chmod=755 docker/docker-entrypoint.sh /docker-entrypoint.sh
 
 EXPOSE 5353/udp 5353/tcp 8853/tcp 4433/tcp
 

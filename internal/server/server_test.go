@@ -1998,6 +1998,9 @@ func TestHandleQuery_WhitelistResolverError_ReturnsSERVFAIL(t *testing.T) {
 		t.Errorf("expected SERVFAIL when whitelist resolver fails, got %s",
 			dns.RcodeToString[resp.Rcode])
 	}
+	if !resp.RecursionAvailable {
+		t.Error("the SERVFAIL has RA=0")
+	}
 }
 
 // =============================================================================
@@ -4575,5 +4578,5 @@ func makeRefreshFunc(
 	gate := newUpstreamGate(resolver, wlResolver, c, edns.NewMiddleware(cfg), nil, cfg, logger)
 	gate.setLimit(0)
 	gate.timeout = timeoutDur
-	return newRefresher(gate, logger, timeoutDur, nil).refresh
+	return newRefresher(gate, logger, nil).refresh
 }

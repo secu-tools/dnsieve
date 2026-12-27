@@ -64,6 +64,11 @@ Serves DNS-over-HTTPS on the `/dns-query` path. Supports:
 - **GET** -- `?dns=<base64url>` parameter with base64url-encoded DNS query
   (unpadded, RFC 8484 s6; `=` padding is tolerated). Anything else is HTTP 400.
 - **JSON API** -- `?name=<domain>&type=<type>` with `Accept: application/dns-json` (Google JSON DNS API compatible).
+  A Unicode name is looked up in its Punycode (`xn--`) form; one that IDNA 2008
+  does not allow, such as an emoji, gets HTTP 400 (RFC 5891).
+  `type` is a name, a number or `TYPEnnn`. Names use the escapes `\\` and `\DDD`
+  (RFC 1035 s5.1); a name with a dot inside a label gets HTTP 400. Record data
+  is zone file text, or `\# <length> <hex>` for types without one (RFC 3597).
   `?do=` and `?cd=` set the DO and CD bits; `?edns_client_subnet=` is
   handled by the [ECS mode](#ecs-rfc-7871) like a wire client's ECS.
 - **OPTIONS** -- CORS preflight responses; CORS headers are sent only to
@@ -183,6 +188,7 @@ The proxy acts as the DNS cookie originator on behalf of clients:
 
 ### NSID (RFC 5001)
 - Configurable: strip (default), forward, or substitute with proxy's own ID
+- Sent only to clients that request it (RFC 5001 s2.2)
 
 ### Padding (RFC 7830 / RFC 8467)
 
@@ -224,6 +230,12 @@ Padding bytes are all zeros (RFC 7830 recommendation).
 - Stale answers carry code 3 (Stale Answer), or 19 (Stale NXDOMAIN Answer)
   for a stale NXDOMAIN (see [Serve-Stale](#serve-stale-rfc-8767))
 
+### Failed Lookups (RFC 9520)
+
+- A lookup no upstream answered is not repeated for `cache.failure_ttl` seconds,
+  doubling with each failure in a row up to `cache.stale_recheck` (s3.2)
+- Details: [caching.md](caching.md#failed-lookups-rfc-9520)
+
 ### Serve-Stale (RFC 8767)
 - With `cache.serve_stale = true` (the default), an expired answer is served when the
   upstreams fail or are slow, with TTL `stale_ttl`, AD cleared and EDE 3 or 19
@@ -251,8 +263,10 @@ Padding bytes are all zeros (RFC 7830 recommendation).
 
 ### DDR (RFC 9461/9462)
 - When enabled, queries for `_dns.resolver.arpa. SVCB` are answered locally
-  advertising the proxy's encrypted endpoints; with no encrypted listener,
-  the local zones answer NODATA (RFC 9462 s4)
+  advertising the proxy's encrypted endpoints; with no encrypted listener or
+  no `ddr.hostname`, the local zones answer NODATA (RFC 9462 s4)
+- The SVCB target is `ddr.hostname`, and its A and AAAA records are in the
+  additional section (RFC 9462 s4)
 - Every other query under `resolver.arpa` gets NODATA from the local zones
   and is never forwarded (RFC 9462 s6.1, s6.4)
 - DoT SVCB records include `alpn=dot` and `port=<port>` service parameters
@@ -283,7 +297,8 @@ Each upstream response is checked against that upstream's
    logged as [`block_signal`](logging.md#dnsupstream-array).
 3. **Answer** -- unmatched NOERROR or NXDOMAIN.
 4. **Failure** -- any other unmatched rcode (REFUSED, SERVFAIL, ...).
-   Excluded from consensus and never cached.
+   Excluded from consensus. The reply is never cached; a lookup that ends with
+   no answer at all is [remembered briefly](caching.md#failed-lookups-rfc-9520).
 
 The default set, used when `block_signals` is not set:
 
@@ -295,7 +310,8 @@ The default set, used when `block_signals` is not set:
 
 ### Consensus Algorithm
 
-1. If **any** upstream signals blocked -> cache blocked, return blocked response
+1. If **any** upstream signals blocked -> cache blocked, return blocked response,
+   whether or not the others answered
 2. If not blocked, among the valid responses prefer a DNSSEC response (one that
    carries RRSIG records in the Answer or Authority section, or has AD=1) over a
    plain unsigned response. The lowest-index DNSSEC response wins; if no upstream

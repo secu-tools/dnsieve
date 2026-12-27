@@ -126,13 +126,18 @@ func (h *plainHandler) writeError(w dns.ResponseWriter, resp *dns.Msg) {
 // tcp_keepalive.client_timeout_sec to the client, so the server has to hold
 // the connection for at least that long or the advertisement is a promise it
 // does not keep and the client reconnects sooner than it was told to. The
-// library defaults to 8s, which is far below the advertised 120s.
+// library defaults to 3s, which is far below the advertised 120s.
 func clientIdleTimeout(cfg *config.Config) time.Duration {
 	if sec := cfg.TCPKeepalive.ClientTimeoutSec; sec > 0 {
 		return time.Duration(sec) * time.Second
 	}
 	return 0 // library default
 }
+
+// clientReadTimeout is how long a new TCP or DoT connection may take to
+// deliver its first query, the TLS handshake included. The library's 500 ms
+// is too short for a slow link; 5 s is what the DoH listener allows.
+const clientReadTimeout = 5 * time.Second
 
 // limitListener is the dns.Server ListenFunc of the stream listeners: it
 // wraps the listener in the handler's connLimiter (access_control.allow and
@@ -271,6 +276,7 @@ func servePlainAddresses(ctx context.Context, handler *Handler, addrs []string, 
 			Net:               tcpNet,
 			Handler:           ph,
 			MsgAcceptFunc:     acceptMsg,
+			ReadTimeout:       clientReadTimeout,
 			IdleTimeout:       clientIdleTimeout(handler.cfg),
 			ListenFunc:        handler.limitListener,
 			NotifyStartedFunc: func(_ context.Context) { close(tcpReady) },

@@ -389,6 +389,10 @@ the config file path is accessible to that account.
    redirects, and DNSieve does not follow redirects. Set `address` to the URL
    the upstream redirects to.
 
+After a failure DNSieve waits before asking the upstreams for the same name
+again: 2 seconds, up to 30 while it keeps failing (`cache.failure_ttl`,
+`cache.stale_recheck`). Other names are not affected.
+
 ---
 
 ### "Upstream lookup limit reached" warning

@@ -73,6 +73,17 @@ func MatchesQuestion(query, resp *dns.Msg) bool {
 		LowerName(q.Header().Name) == LowerName(r.Header().Name)
 }
 
+// HasNonASCII reports whether s contains any byte outside the ASCII range,
+// which is the only case where IDN conversion can change the name.
+func HasNonASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return true
+		}
+	}
+	return false
+}
+
 // LookupASCII returns the IDNA lookup form (UTS 46, ACE/Punycode) of a domain
 // name and whether the conversion succeeded. It gives the same result as
 // idna.Lookup.ToASCII for every input.
@@ -90,6 +101,14 @@ func LookupASCII(name string) (string, bool) {
 	}
 	ace, err := idna.Lookup.ToASCII(name)
 	return ace, err == nil
+}
+
+// ToASCII is LookupASCII, returning name unchanged when it does not convert.
+func ToASCII(name string) string {
+	if ace, ok := LookupASCII(name); ok {
+		return ace
+	}
+	return name
 }
 
 // isPlainLDH reports whether every dot-separated label of name consists of

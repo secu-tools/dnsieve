@@ -100,6 +100,33 @@ func TestParseReader_HostsFormat(t *testing.T) {
 	}
 }
 
+// A hosts line may name several hosts. A malformed one does not cost the rest.
+func TestParseLines_HostsLineWithSeveralNames(t *testing.T) {
+	for _, tt := range []struct {
+		line    string
+		want    []string
+		invalid int
+	}{
+		{"0.0.0.0 a.example.com\tb.example.com  c.example.com # x", []string{"a.example.com", "b.example.com", "c.example.com"}, 0},
+		{"0.0.0.0 a.example.com b!ad c.example.com", []string{"a.example.com", "c.example.com"}, 1},
+		{"a.example.com b.example.com", nil, 1},
+	} {
+		exact, wildcard := map[string]struct{}{}, map[string]struct{}{}
+		invalid, _, err := parseLines(strings.NewReader(tt.line), ModeBlock, exact, wildcard, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(exact) != len(tt.want) || invalid != tt.invalid {
+			t.Errorf("%q: entries %v, invalid %d; want %v and %d", tt.line, exact, invalid, tt.want, tt.invalid)
+		}
+		for _, d := range tt.want {
+			if _, ok := exact[d]; !ok {
+				t.Errorf("%q: %s not loaded", tt.line, d)
+			}
+		}
+	}
+}
+
 func TestParseReader_MixedFormats(t *testing.T) {
 	input := `# Mixed format list
 example.com

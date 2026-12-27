@@ -782,13 +782,6 @@ func TestNewDoHClient_ValidURL(t *testing.T) {
 	}
 }
 
-func TestNewDoHClient_EmptyURL_Second(t *testing.T) {
-	_, err := NewDoHClient("", TLSOptions{}, "auto", resolveDisabled, 10, nil)
-	if err == nil {
-		t.Error("expected error for empty DoH URL")
-	}
-}
-
 // TestResolve_IPv6_AAAA verifies that AAAA queries are resolved and that a
 // legitimate IPv6 address (2001:db8::1) is NOT treated as blocked.
 func TestResolve_IPv6_AAAA_Normal(t *testing.T) {

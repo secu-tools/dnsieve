@@ -27,7 +27,7 @@ func platformUninstall(cfg ServiceConfig) error {
 		return uninstallSystemd(cfg)
 	}
 	if isOpenWRT() {
-		return uninstallOpenWRT(cfg)
+		return uninstallOpenWRT()
 	}
 	return fmt.Errorf("unsupported init system")
 }
@@ -96,8 +96,9 @@ func installSystemd(cfg ServiceConfig) error {
 	// the real /tmp tree.  If the binary, config directory, or log directory
 	// is located under /tmp (common when installing from a build or test
 	// directory), disable PrivateTmp so the service can access those paths.
+	underTmp := pathUnderTmp(exe) || pathUnderTmp(cfgDir) || pathUnderTmp(logDir)
 	privateTmp := "true"
-	if pathUnderTmp(exe) || pathUnderTmp(cfgDir) || pathUnderTmp(logDir) {
+	if underTmp {
 		privateTmp = "false"
 	}
 
@@ -112,7 +113,7 @@ func installSystemd(cfg ServiceConfig) error {
 	// applied.  For production installs (binary in /usr/local/bin, config in
 	// /etc, logs in /var/log) the default strict mode is appropriate.
 	protectSystem := "strict"
-	if pathUnderTmp(exe) || pathUnderTmp(cfgDir) || pathUnderTmp(logDir) {
+	if underTmp {
 		protectSystem = "no"
 	}
 
@@ -152,10 +153,8 @@ WantedBy=multi-user.target
 		{"systemctl", "enable", name},
 		{"systemctl", "start", name},
 	}
-	for _, c := range cmds {
-		if out, err := exec.Command(c[0], c[1:]...).CombinedOutput(); err != nil {
-			return fmt.Errorf("%s: %s (%w)", strings.Join(c, " "), strings.TrimSpace(string(out)), err)
-		}
+	if err := runAll(cmds); err != nil {
+		return err
 	}
 
 	fmt.Printf("Service %q (%s) installed and started.\n", cfg.DisplayName(), name)
@@ -169,16 +168,10 @@ WantedBy=multi-user.target
 func uninstallSystemd(cfg ServiceConfig) error {
 	services := findDNSieveServicesSystemd()
 
-	choices := make([]serviceChoice, len(services))
-	for i, svc := range services {
-		choices[i] = serviceChoice{name: svc.name, detailLabel: "Command", detail: svc.execStart}
-	}
-	idx, ok := promptServiceChoice(choices)
+	svc, ok := chooseService(services)
 	if !ok {
 		return nil
 	}
-
-	svc := services[idx]
 
 	exec.Command("systemctl", "stop", svc.unitName).Run()
 	exec.Command("systemctl", "disable", svc.unitName).Run()
@@ -190,6 +183,29 @@ func uninstallSystemd(cfg ServiceConfig) error {
 	exec.Command("systemctl", "daemon-reload").Run()
 	fmt.Printf("Service %q uninstalled.\n", svc.name)
 	return nil
+}
+
+// runAll runs cmds in order and stops at the first that fails.
+func runAll(cmds [][]string) error {
+	for _, c := range cmds {
+		if out, err := exec.Command(c[0], c[1:]...).CombinedOutput(); err != nil {
+			return fmt.Errorf("%s: %s (%w)", strings.Join(c, " "), strings.TrimSpace(string(out)), err)
+		}
+	}
+	return nil
+}
+
+// chooseService asks the user which of services to remove.
+func chooseService(services []linuxService) (linuxService, bool) {
+	choices := make([]serviceChoice, len(services))
+	for i, svc := range services {
+		choices[i] = serviceChoice{name: svc.name, detailLabel: "Command", detail: svc.execStart}
+	}
+	idx, ok := promptServiceChoice(choices)
+	if !ok {
+		return linuxService{}, false
+	}
+	return services[idx], true
 }
 
 type linuxService struct {
@@ -298,27 +314,53 @@ start_service() {
 		{initPath, "enable"},
 		{initPath, "start"},
 	}
-	for _, c := range cmds {
-		exec.Command(c[0], c[1:]...).Run()
+	if err := runAll(cmds); err != nil {
+		return err
 	}
 
 	fmt.Printf("Service %q installed and started (OpenWRT procd).\n", cfg.DisplayName())
 	return nil
 }
 
-func uninstallOpenWRT(cfg ServiceConfig) error {
-	name := cfg.ServiceName()
-	initPath := "/etc/init.d/" + name
+func uninstallOpenWRT() error {
+	services := findDNSieveServicesOpenWRT("/etc/init.d")
 
-	exec.Command(initPath, "stop").Run()
-	exec.Command(initPath, "disable").Run()
+	svc, ok := chooseService(services)
+	if !ok {
+		return nil
+	}
 
-	if err := os.Remove(initPath); err != nil && !os.IsNotExist(err) {
+	exec.Command(svc.unitPath, "stop").Run()
+	exec.Command(svc.unitPath, "disable").Run()
+
+	if err := os.Remove(svc.unitPath); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("remove init script: %w", err)
 	}
 
-	fmt.Printf("Service %q uninstalled (OpenWRT procd).\n", name)
+	fmt.Printf("Service %q uninstalled (OpenWRT procd).\n", svc.name)
 	return nil
+}
+
+// findDNSieveServicesOpenWRT scans dir for the init scripts installOpenWRT
+// writes.
+func findDNSieveServicesOpenWRT(dir string) []linuxService {
+	paths, _ := filepath.Glob(filepath.Join(dir, "dnsieve*")) // the pattern is valid
+
+	var services []linuxService
+	for _, path := range paths {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		svc := linuxService{name: filepath.Base(path), unitPath: path}
+		for _, line := range strings.Split(string(data), "\n") {
+			if cmd, ok := strings.CutPrefix(strings.TrimSpace(line), "procd_set_param command "); ok {
+				svc.execStart = cmd
+			}
+		}
+		services = append(services, svc)
+	}
+	return services
 }
 
 // pathUnderHome reports whether path resides under a home directory that

@@ -251,6 +251,18 @@ func calls(fs []*fakeServer) []int64 {
 	return out
 }
 
+// waitCalls waits until f has been asked n times: a lookup may return before
+// all of its queries have started.
+func waitCalls(t *testing.T, f *fakeServer, n int64) {
+	t.Helper()
+	for end := time.Now().Add(2 * time.Second); f.calls.Load() < n && time.Now().Before(end); {
+		time.Sleep(time.Millisecond)
+	}
+	if got := f.calls.Load(); got != n {
+		t.Errorf("%s asked %d times, want %d", f.name, got, n)
+	}
+}
+
 // compareNext makes the next lookup one that compares servers.
 func compareNext(r *Resolver) { r.ups[0].next.Store(compareEvery - compareRun) }
 
@@ -263,13 +275,15 @@ func TestAdaptive_LearnsFromFirstLookup(t *testing.T) {
 		t.Fatalf("first lookup answered by %s, want b", res.Results[0].Client)
 	}
 	time.Sleep(300 * time.Millisecond) // a and c answer
+	if got := calls(fs); got[0] != 1 || got[1] != 1 || got[2] != 1 {
+		t.Errorf("calls %v, want [1 1 1]", got)
+	}
 	for range 10 {
-		if res, _ := timed(r, "example.com."); res.Results[0].Client != "b" {
+		res, took := timed(r, "example.com.")
+		if res.Results[0].Client != "b" {
 			t.Fatalf("answered by %s, want b", res.Results[0].Client)
 		}
-	}
-	if got := calls(fs); got[0] != 1 || got[1] != 11 || got[2] != 1 {
-		t.Errorf("calls %v, want [1 11 1]", got)
+		askedOne(t, res, took)
 	}
 	if n := r.Upstreams(); n != 1 {
 		t.Errorf("Upstreams() = %d, want 1 query per fan-out", n)
@@ -295,11 +309,12 @@ func TestAdaptive_CompareDoesNotDelay(t *testing.T) {
 // A compared server that fails is not replaced by yet another one: the best
 // server is still to answer.
 func TestAdaptive_FailedCompareAsksNoOther(t *testing.T) {
-	fs := []*fakeServer{newFake("a", answerOK, 40*time.Millisecond), newFake("b", failError, 0), newFake("c", answerOK, 0)}
+	fs := []*fakeServer{newFake("a", answerOK, 150*time.Millisecond), newFake("b", failError, 0), newFake("c", answerOK, 0)}
 	r := adaptiveResolver(2*time.Second, fs, 300*time.Millisecond, 400*time.Millisecond, 500*time.Millisecond)
 	// The server compared is the one listed at lookup/compareEvery.
 	r.ups[0].next.Store(2*compareEvery - compareRun)
 	res, _ := timed(r, "example.com.")
+	waitCalls(t, fs[1], 1)
 	if got := calls(fs); res.Results[0].Client != "a" || got[0] != 1 || got[1] != 1 || got[2] != 0 {
 		t.Errorf("answered by %s, calls %v, want a and [1 1 0]", res.Results[0].Client, got)
 	}
@@ -329,9 +344,10 @@ func TestAdaptive_ErrorDuringCompare(t *testing.T) {
 	r := adaptiveResolver(3*time.Second, fs, 400*time.Millisecond, 500*time.Millisecond, 600*time.Millisecond)
 	r.ups[0].next.Store(2*compareEvery - compareRun)
 	res, took := timed(r, "example.com.")
-	if got := calls(fs); res.Results[0].Client != "c" || took > time.Second || got[1] != 1 {
-		t.Errorf("answered by %s after %v, calls %v, want c at once", res.Results[0].Client, took, got)
+	if res.Results[0].Client != "c" || took > time.Second {
+		t.Errorf("answered by %s after %v, want c at once", res.Results[0].Client, took)
 	}
+	waitCalls(t, fs[1], 1)
 }
 
 // A best server that goes silent costs the hedge delay, not the timeout.
@@ -352,6 +368,16 @@ func TestAdaptive_HedgeFollowsBest(t *testing.T) {
 	r.ups[0].next.Store(2*compareEvery - compareRun)
 	if res, took := timed(r, "example.com."); res.Results[0].Client != "c" || took > time.Second {
 		t.Errorf("answered by %s after %v, want c after about %v", res.Results[0].Client, took, minHedge)
+	}
+}
+
+// The best server need not be the one listed first.
+func TestAdaptive_HedgeWhenBestListedSecond(t *testing.T) {
+	fs := []*fakeServer{newFake("a", answerOK, 0), newFake("b", failSilent, 0)}
+	r := adaptiveResolver(4*time.Second, fs, 700*time.Millisecond, 5*time.Millisecond)
+	res, took := timed(r, "example.com.")
+	if res.Results[0].Client != "a" || took > minHedge+timingSlack {
+		t.Errorf("answered by %s after %v, want a after about %v", res.Results[0].Client, took, minHedge)
 	}
 }
 
@@ -376,9 +402,10 @@ func TestAdaptive_DownServerRecovers(t *testing.T) {
 
 	endCooldown()
 	res, took := timed(r, "example.com.")
-	if got := calls(fs); res.Results[0].Client != "b" || took > 500*time.Millisecond || got[0] != 1 {
-		t.Fatalf("trial: answered by %s after %v, calls %v, want b at once and a tried", res.Results[0].Client, took, got)
+	if res.Results[0].Client != "b" || took > 500*time.Millisecond {
+		t.Fatalf("trial: answered by %s after %v, want b at once", res.Results[0].Client, took)
 	}
+	waitCalls(t, fs[0], 1)
 	timed(r, "example.com.")
 	if got := calls(fs); got[0] != 1 {
 		t.Fatalf("a has one trial query at a time, got %d", got[0])
@@ -388,7 +415,9 @@ func TestAdaptive_DownServerRecovers(t *testing.T) {
 	fs[0].set(answerOK, 0)
 	endCooldown()
 	timed(r, "example.com.")
-	time.Sleep(50 * time.Millisecond)
+	for end := time.Now().Add(2 * time.Second); srv.health.standing().failing && time.Now().Before(end); {
+		time.Sleep(time.Millisecond)
+	}
 	if st := srv.health.standing(); st.failing {
 		t.Fatal("a answered its trial, so it is healthy again")
 	}

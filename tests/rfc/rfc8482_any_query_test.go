@@ -6,53 +6,45 @@
 package rfc
 
 import (
-	"context"
 	"testing"
-	"time"
 
 	"codeberg.org/miekg/dns"
+
+	"github.com/secu-tools/dnsieve/internal/config"
 )
 
 // -- RFC 8482: Providing Minimal-Sized Responses to ANY Queries --
 
-// TestRFC8482_ANY_Response tests that ANY queries return a valid response.
-// Per RFC 8482, servers may respond with a minimal answer (HINFO, SOA, or
-// a synthesized answer) instead of all records.
-func TestRFC8482_ANY_Response(t *testing.T) {
-	query := makeQuery("example.com.", dns.TypeANY)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	resp, _, err := new(dns.Client).Exchange(ctx, query, "udp", "1.1.1.1:53")
-	if err != nil {
-		t.Fatalf("ANY query: %v", err)
+// TestRFC8482_S4_ANY: by default an ANY query gets one HINFO record with the
+// CPU field "RFC8482" (section 4.2) and is not sent upstream. A responder may
+// answer differently per transport (section 4.4).
+func TestRFC8482_S4_ANY(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		mode, network string
+		minimal       bool
+	}{
+		{"minimal", "udp", true},
+		{"minimal", "tcp", true},
+		{"minimal_udp", "udp", true},
+		{"minimal_udp", "tcp", false},
+		{"forward", "udp", false},
+	} {
+		t.Run(tc.mode+" "+tc.network, func(t *testing.T) {
+			t.Parallel()
+			addr, up := startProxy(t, answers(hostA), func(c *config.Config) { c.QueryHandling.ANYQueries = tc.mode })
+			m := exchange(t, tc.network, addr, makeQuery("host.example.", dns.TypeANY))
+			if !tc.minimal {
+				wantAnswer(t, m, hostA)
+				return
+			}
+			wantCalls(t, up, 0)
+			if len(m.Answer) != 1 {
+				t.Fatalf("answer %v, want one HINFO", m.Answer)
+			}
+			if h, ok := m.Answer[0].(*dns.HINFO); !ok || h.Cpu != "RFC8482" || h.Os != "" || h.Hdr.Name != "host.example." {
+				t.Errorf("answer %v, want HINFO \"RFC8482\" \"\" at host.example.", m.Answer[0])
+			}
+		})
 	}
-
-	// RFC 8482 allows NOERROR with minimal answers, NOTIMP, or REFUSED
-	switch resp.Rcode {
-	case dns.RcodeSuccess:
-		t.Logf("RFC 8482: ANY returned NOERROR with %d answers", len(resp.Answer))
-	case dns.RcodeNotImplemented:
-		t.Log("RFC 8482: server returned NOTIMP for ANY (valid per RFC 8482)")
-	case dns.RcodeRefused:
-		t.Log("RFC 8482: server returned REFUSED for ANY (valid per RFC 8482)")
-	default:
-		t.Logf("RFC 8482: unexpected rcode=%s", dns.RcodeToString[resp.Rcode])
-	}
-}
-
-// TestRFC8482_ANY_TCP tests ANY query over TCP.
-func TestRFC8482_ANY_TCP(t *testing.T) {
-	query := makeQuery("example.com.", dns.TypeANY)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	resp, _, err := new(dns.Client).Exchange(ctx, query, "tcp", "8.8.8.8:53")
-	if err != nil {
-		t.Fatalf("TCP ANY query: %v", err)
-	}
-
-	t.Logf("RFC 8482: ANY over TCP rcode=%s answers=%d", dns.RcodeToString[resp.Rcode], len(resp.Answer))
 }

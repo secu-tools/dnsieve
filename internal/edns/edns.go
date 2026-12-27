@@ -260,19 +260,28 @@ func ClientHasEDNS(query *dns.Msg) bool {
 	return query.UDPSize > 0
 }
 
-// DropUnsolicitedECS removes any ECS option from resp when the client's query
-// carried none. ECS in a reply describes the subnet sent in that query (RFC
-// 7871), so a client that sent none has nothing to receive, whatever an
-// upstream or a cache entry holds.
-func DropUnsolicitedECS(query, resp *dns.Msg) {
-	if resp == nil || findECS(query) != nil {
+// DropUnsolicited removes the ECS and NSID options from resp that the client's
+// query did not carry, whatever an upstream or a cache entry holds. ECS in a
+// reply describes the subnet sent in that query (RFC 7871), and NSID must not
+// be sent to a client that did not request it (RFC 5001 s2.2).
+func DropUnsolicited(query, resp *dns.Msg) {
+	if resp == nil {
 		return
 	}
+	keepECS, keepNSID := findECS(query) != nil, hasNSID(query)
 	kept := resp.Pseudo[:0]
 	for _, rr := range resp.Pseudo {
-		if _, ok := rr.(*dns.SUBNET); !ok {
-			kept = append(kept, rr)
+		switch rr.(type) {
+		case *dns.SUBNET:
+			if !keepECS {
+				continue
+			}
+		case *dns.NSID:
+			if !keepNSID {
+				continue
+			}
 		}
+		kept = append(kept, rr)
 	}
 	clear(resp.Pseudo[len(kept):])
 	resp.Pseudo = kept
@@ -539,24 +548,16 @@ func newCookieStore() *cookieStore {
 }
 
 func (cs *cookieStore) getClientCookie(upstream string) string {
-	cs.mu.RLock()
-	c, ok := cs.clients[upstream]
-	cs.mu.RUnlock()
-	if ok {
-		return c
-	}
-
-	// Generate new 8-byte client cookie
-	b := make([]byte, 8)
-	if _, err := rand.Read(b); err != nil {
-		return "0000000000000000"
-	}
-	cookie := hex.EncodeToString(b)
-
 	cs.mu.Lock()
-	cs.clients[upstream] = cookie
-	cs.mu.Unlock()
-	return cookie
+	defer cs.mu.Unlock()
+	c, ok := cs.clients[upstream]
+	if !ok {
+		b := make([]byte, 8)
+		_, _ = rand.Read(b) // never fails
+		c = hex.EncodeToString(b)
+		cs.clients[upstream] = c
+	}
+	return c
 }
 
 func (cs *cookieStore) getServerCookie(upstream string) string {
@@ -592,30 +593,35 @@ func (m *Middleware) addCookieOption(out *dns.Msg, upstreamAddr string) {
 // the correct upstream address is associated with the cookie state. It does
 // NOT strip the cookie from the message (that is done by
 // ProcessUpstreamResponse when the best response is assembled for the client).
-func (m *Middleware) ProcessResponseCookieOnly(resp *dns.Msg, upstreamAddr string) {
+// It returns false when the response carries a client cookie that is not the
+// one sent: such a response must be discarded (RFC 7873 s5.3).
+func (m *Middleware) ProcessResponseCookieOnly(resp *dns.Msg, upstreamAddr string) bool {
 	if resp == nil {
-		return
+		return true
 	}
 	for _, rr := range resp.Pseudo {
 		if cookie, ok := rr.(*dns.COOKIE); ok {
-			m.processResponseCookie(cookie, upstreamAddr)
-			return
+			return m.processResponseCookie(cookie, upstreamAddr)
 		}
 	}
+	return true
 }
 
-func (m *Middleware) processResponseCookie(cookie *dns.COOKIE, upstreamAddr string) {
+func (m *Middleware) processResponseCookie(cookie *dns.COOKIE, upstreamAddr string) bool {
 	if m.cfg.Privacy.Cookies.Mode != "reoriginate" || m.cookies == nil {
-		return
+		return true
+	}
+	if len(cookie.Cookie) < 16 || !strings.EqualFold(cookie.Cookie[:16], m.cookies.getClientCookie(upstreamAddr)) {
+		return false
 	}
 	// RFC 7873 s4.1: the client cookie is exactly 8 bytes (16 hex chars).
 	// Server cookies must be 8-32 bytes (16-64 hex chars). Reject anything
 	// outside that range; an oversized cookie from a rogue upstream is dropped.
 	// Total valid range: 32 (16 client + 16 server min) to 80 (16+64 server max).
-	if len(cookie.Cookie) < 32 || len(cookie.Cookie) > 80 {
-		return
+	if len(cookie.Cookie) >= 32 && len(cookie.Cookie) <= 80 {
+		m.cookies.setServerCookie(upstreamAddr, cookie.Cookie[16:])
 	}
-	m.cookies.setServerCookie(upstreamAddr, cookie.Cookie[16:])
+	return true
 }
 
 // --- NSID Handling (RFC 5001) ---
@@ -766,68 +772,46 @@ func synthesizeCNAMETarget(qname, owner, target string) string {
 
 // --- DDR (RFC 9461/9462) ---
 
+// ddrName is the name DDR clients query (RFC 9462 section 4).
+const ddrName = "_dns.resolver.arpa."
+
 // HandleDDR checks if the query is for _dns.resolver.arpa and generates
 // a SVCB response advertising the proxy's encrypted endpoints.
 func HandleDDR(query *dns.Msg, cfg *config.Config) *dns.Msg {
-	if !cfg.DDR.Enabled {
+	if !cfg.DDR.Enabled || len(query.Question) == 0 {
 		return nil
 	}
-	if len(query.Question) == 0 {
+	q := query.Question[0]
+	if dns.RRToType(q) != dns.TypeSVCB || dnsmsg.LowerName(q.Header().Name) != ddrName {
 		return nil
 	}
-	qname := dnsmsg.LowerName(query.Question[0].Header().Name)
-	qtype := dns.RRToType(query.Question[0])
-
-	if qname != "_dns.resolver.arpa." {
-		return nil
-	}
-	if qtype != dns.TypeSVCB {
+	// The target MUST NOT be "." or resolver.arpa (RFC 9462 section 4), so
+	// without a name there is nothing to advertise.
+	target := cfg.DDR.TargetName()
+	if target == "" {
 		return nil
 	}
 
 	resp := dnsmsg.NewReply(query)
 	resp.RecursionAvailable = true
 
-	// Advertise DoT if enabled
+	// Advertise DoT if enabled. "dot" is its ALPN identifier (RFC 7858).
 	if cfg.Downstream.DoT.Enabled {
-		rec := &dns.SVCB{
-			Hdr: dns.Header{
-				Name:  "_dns.resolver.arpa.",
-				Class: dns.ClassINET,
-				TTL:   300,
-			},
-		}
-		rec.Priority = 1
-		rec.Target = "."
-		// RFC 9461/9462: include ALPN and port so DDR clients can connect.
-		// "dot" is the ALPN identifier for DNS-over-TLS (RFC 7858).
-		rec.Value = []svcb.Pair{
+		resp.Answer = append(resp.Answer, ddrRecord(1, target,
 			&svcb.ALPN{Alpn: []string{"dot"}},
 			&svcb.PORT{Port: uint16(cfg.Downstream.DoT.Port)},
-		}
-		resp.Answer = append(resp.Answer, rec)
+		))
 	}
 
-	// Advertise DoH if enabled
-	if cfg.Downstream.DoH.Enabled {
-		rec := &dns.SVCB{
-			Hdr: dns.Header{
-				Name:  "_dns.resolver.arpa.",
-				Class: dns.ClassINET,
-				TTL:   300,
-			},
-		}
-		rec.Priority = 2
-		rec.Target = "."
-		// RFC 9461/9462: include ALPN, port, and dohpath so DDR clients can
-		// perform zero-config upgrade to DNS-over-HTTPS.
-		// "h2" is HTTP/2 (RFC 7540), the mandatory transport for RFC 8484.
-		rec.Value = []svcb.Pair{
+	// Advertise DoH if enabled. A plaintext listener is not one a client can
+	// use: it is there for a reverse proxy. "h2" is HTTP/2, the minimum
+	// RFC 8484 recommends, and dohpath is required (RFC 9461 section 5).
+	if cfg.Downstream.DoH.Enabled && !cfg.Downstream.DoH.UsePlaintextHTTP {
+		resp.Answer = append(resp.Answer, ddrRecord(2, target,
 			&svcb.ALPN{Alpn: []string{"h2"}},
 			&svcb.PORT{Port: uint16(cfg.Downstream.DoH.Port)},
 			&svcb.DOHPATH{Template: "/dns-query{?dns}"},
-		}
-		resp.Answer = append(resp.Answer, rec)
+		))
 	}
 
 	// With no encrypted listener there is no Designated Resolver to
@@ -837,6 +821,15 @@ func HandleDDR(query *dns.Msg, cfg *config.Config) *dns.Msg {
 		return nil
 	}
 	return resp
+}
+
+// ddrRecord returns the SVCB record that designates target, with params.
+func ddrRecord(priority uint16, target string, params ...svcb.Pair) *dns.SVCB {
+	rec := &dns.SVCB{Hdr: dns.Header{Name: ddrName, Class: dns.ClassINET, TTL: 300}}
+	rec.Priority = priority
+	rec.Target = target
+	rec.Value = params
+	return rec
 }
 
 // --- RFC 9715: Truncation Check ---

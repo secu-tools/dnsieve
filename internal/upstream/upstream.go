@@ -27,6 +27,10 @@ import (
 // not match the query it was sent for.
 var errQuestionMismatch = errors.New("response question does not match the query")
 
+// errCookieMismatch reports an upstream reply whose client cookie is not the
+// one the query carried.
+var errCookieMismatch = errors.New("response cookie does not match the query")
+
 // Result holds the outcome of a query to one upstream.
 type Result struct {
 	// Index is the upstream's position in the configured list.
@@ -47,7 +51,7 @@ type Result struct {
 	// upstream with one server.
 	Attempts []*Result
 	// Pending lists the servers of the upstream still being asked when the
-	// result was chosen (see Resolver.ask).
+	// result was chosen (see serverLookup.wait).
 	Pending []ServerRef
 }
 
@@ -258,11 +262,7 @@ func (r *Resolver) SlowThreshold() time.Duration {
 // log messages always display the standard ASCII DNS form.
 // On conversion failure the name is returned with only the trailing dot stripped.
 func normalizeDomain(name string) string {
-	name = strings.TrimSuffix(name, ".")
-	if ascii, ok := dnsmsg.LookupASCII(name); ok {
-		return ascii
-	}
-	return name
+	return dnsmsg.ToASCII(strings.TrimSuffix(name, "."))
 }
 
 // clientTransport is the transport an upstream client queries over, which
@@ -362,10 +362,26 @@ func IsTimeout(err error) bool {
 		strings.Contains(lower, "deadline exceeded")
 }
 
+// checkReply reports why resp, the reply of the server at addr to sent, must
+// be discarded, or nil. It records the server cookie of one that is kept, and
+// settles its TTLs.
+func checkReply(m *edns.Middleware, sent, resp *dns.Msg, addr string) error {
+	// RFC 5452 s9.1: a reply for another question is never an answer to
+	// this one, and would be cached under this query's key.
+	if !dnsmsg.MatchesQuestion(sent, resp) {
+		return errQuestionMismatch
+	}
+	if !m.ProcessResponseCookieOnly(resp, addr) {
+		return errCookieMismatch
+	}
+	dnsmsg.SettleTTLs(resp, 0)
+	return nil
+}
+
 // attempt sends query to server s of upstream idx and returns the result.
 // It updates the server's counters and, for an upstream with several
 // servers, its health; also when the upstream's result has been chosen
-// already (see ask).
+// already (see serverLookup.wait).
 func (r *Resolver) attempt(ctx context.Context, idx int, s *server, query *dns.Msg, qname string) *Result {
 	c, u := s.client, r.ups[idx]
 	track := len(u.servers) > 1
@@ -382,10 +398,10 @@ func (r *Resolver) attempt(ctx context.Context, idx int, s *server, query *dns.M
 	start := time.Now()
 	resp, err := c.Query(ctx, upstreamQuery)
 	elapsed := time.Since(start)
-	if err == nil && !dnsmsg.MatchesQuestion(upstreamQuery, resp) {
-		// RFC 5452 s9.1: a reply for another question is never an answer to
-		// this one, and would be cached under this query's key.
-		resp, err = nil, errQuestionMismatch
+	if err == nil {
+		if err = checkReply(r.edns, upstreamQuery, resp, c.String()); err != nil {
+			resp = nil
+		}
 	}
 
 	res := &Result{
@@ -420,11 +436,6 @@ func (r *Resolver) attempt(ctx context.Context, idx int, s *server, query *dns.M
 		if slow {
 			r.logger.Warnf("Slow upstream[%d] %s took %dms to resolve %s", idx, c, elapsed.Milliseconds(), qname)
 		}
-		// RFC 7873: update per-upstream cookie state immediately after
-		// receiving the response so that the correct upstream address is
-		// recorded. This must happen before result aggregation, where the
-		// address is no longer tracked.
-		r.edns.ProcessResponseCookieOnly(resp, c.String())
 		res.Inspect = u.opts.Signals.Inspect(resp)
 		if track {
 			s.health.rate(elapsed, res.OK())
@@ -439,15 +450,14 @@ func (r *Resolver) attempt(ctx context.Context, idx int, s *server, query *dns.M
 	return res
 }
 
-// resolveUpstream asks upstream idx and writes its Result into results[idx]
+// resolveUpstream waits for the result of lookup l and writes it into results
 // under mu. A signal is sent on blockDetected if the result is a block.
-func (r *Resolver) resolveUpstream(ctx context.Context, idx int, query *dns.Msg, qname string, results []*Result, mu *sync.Mutex, blockDetected chan<- struct{}) {
-	start := time.Now()
-	res := r.ask(ctx, idx, query, qname)
-	r.ups[idx].stats.record(res, time.Since(start), false)
+func (r *Resolver) resolveUpstream(l *serverLookup, results []*Result, mu *sync.Mutex, blockDetected chan<- struct{}) {
+	res := l.wait()
+	r.ups[l.upstream].stats.record(res, time.Since(l.start), false)
 
 	mu.Lock()
-	results[idx] = res
+	results[l.upstream] = res
 	isBlock := res.OK() && res.Inspect.Blocked
 	mu.Unlock()
 
@@ -462,7 +472,7 @@ func (r *Resolver) resolveUpstream(ctx context.Context, idx int, query *dns.Msg,
 // Resolve queries all upstream servers concurrently and returns the
 // aggregated result following the block-consensus algorithm:
 //
-//  1. If ANY upstream signals blocked -> return blocked, cache if all responded
+//  1. If ANY upstream signals blocked -> return blocked, cache
 //  2. If NOT blocked and ALL responded without server error -> cache from 1st
 //  3. If some have server errors -> don't cache, return best available
 //  4. If servers disagree on NXDOMAIN -> don't cache
@@ -480,23 +490,24 @@ func (r *Resolver) Resolve(ctx context.Context, query *dns.Msg) *FanOutResult {
 	var wg sync.WaitGroup
 	blockDetected := make(chan struct{}, 1)
 
-	// Detach from the request context so upstream goroutines and the WaitAll
-	// goroutine in the caller continue running after the HTTP/plain handler
-	// returns the response to the client.
-	queryCtx, cancel := context.WithTimeout(context.Background(), r.timeout)
-
 	qname := ""
 	if len(query.Question) > 0 {
 		qname = normalizeDomain(query.Question[0].Header().Name)
 	}
 
-	// Fan out to all upstreams
-	for i := range r.ups {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			r.resolveUpstream(queryCtx, idx, query, qname, results, &mu, blockDetected)
-		}(i)
+	// Fan out to all upstreams. The queries have their own deadline, not the
+	// request's context, so they and WaitAll continue after the HTTP/plain
+	// handler returns the response to the client.
+	start := time.Now()
+	lookups := make([]*serverLookup, n)
+	for i := range lookups {
+		lookups[i] = r.newLookup(i, query, qname, start)
+	}
+	for _, l := range firstQueries(lookups) {
+		l.launch()
+	}
+	for _, l := range lookups {
+		wg.Go(func() { r.resolveUpstream(l, results, &mu, blockDetected) })
 	}
 
 	allDone := make(chan struct{})
@@ -505,15 +516,14 @@ func (r *Resolver) Resolve(ctx context.Context, query *dns.Msg) *FanOutResult {
 		close(allDone)
 	}()
 
-	// Wait for the first of: a block, every upstream settled, or the timeout.
-	// An allowed answer needs every upstream (block-wins), so only a block
-	// can end the wait early.
+	// Wait for a block or for every upstream to settle, which it does by the
+	// timeout. An allowed answer needs every upstream (block-wins), so only a
+	// block can end the wait early.
 	earlyBlock := false
 	select {
 	case <-blockDetected:
 		earlyBlock = true
 	case <-allDone:
-	case <-queryCtx.Done():
 	}
 
 	// Early block: at least one upstream signalled a block before all responded.
@@ -531,14 +541,6 @@ func (r *Resolver) Resolve(ctx context.Context, query *dns.Msg) *FanOutResult {
 			copy(snapshot, results)
 			mu.Unlock()
 			partialResult := r.selectResult(snapshot)
-			// Resolve owns the detached context, not the caller. cancel used
-			// to live only inside WaitAll, so a caller that never invoked it
-			// (the plain-text logging path, and the cache refresh) leaked the
-			// context and its timer for the full upstream timeout.
-			go func() {
-				<-allDone
-				cancel()
-			}()
 			partialResult.WaitAll = func() []*Result {
 				<-allDone
 				mu.Lock()
@@ -550,11 +552,6 @@ func (r *Resolver) Resolve(ctx context.Context, query *dns.Msg) *FanOutResult {
 			return partialResult
 		}
 	}
-
-	// Ensure all goroutines have finished before returning. On a timeout,
-	// cancel makes every upstream still running give up at once.
-	cancel()
-	<-allDone
 
 	return r.selectResult(results)
 }
@@ -606,7 +603,7 @@ func (r *Resolver) selectResult(results []*Result) *FanOutResult {
 		out.BlockedBy = blockedResult.Client
 		out.BlockedByName = cmp.Or(blockedResult.Name, blockedResult.Client)
 		out.BlockSignal = blockedResult.Inspect.BlockSignal
-		out.Cacheable = out.AllResponded
+		out.Cacheable = true // one block decides, whatever the others do
 		return out
 	}
 

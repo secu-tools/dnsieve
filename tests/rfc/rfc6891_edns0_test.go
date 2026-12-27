@@ -6,94 +6,57 @@
 package rfc
 
 import (
-	"context"
 	"testing"
-	"time"
 
 	"codeberg.org/miekg/dns"
 )
 
 // -- RFC 6891: EDNS0 --
 
-// TestRFC6891_EDNS0_OPTPresent verifies that EDNS0-capable servers return OPT records.
-func TestRFC6891_EDNS0_OPTPresent(t *testing.T) {
-	query := makeQuery("example.com.", dns.TypeA)
-	query.UDPSize = 4096
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	resp, _, err := new(dns.Client).Exchange(ctx, query, "udp", "1.1.1.1:53")
-	if err != nil {
-		t.Fatalf("EDNS0 query: %v", err)
-	}
-
-	if resp.UDPSize == 0 {
-		t.Error("RFC 6891: server should return EDNS0 OPT with UDPSize > 0")
-	}
-	t.Logf("EDNS0: UDPSize=%d", resp.UDPSize)
-}
-
-// TestRFC6891_EDNS0_Version0 verifies EDNS version 0 is supported.
-func TestRFC6891_EDNS0_Version0(t *testing.T) {
-	query := makeQuery("example.com.", dns.TypeA)
-	query.UDPSize = 1232
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	resp, _, err := new(dns.Client).Exchange(ctx, query, "udp", "1.1.1.1:53")
-	if err != nil {
-		t.Fatalf("EDNS0 query: %v", err)
-	}
-
-	// Msg.Unpack hoists the OPT record into the message-level UDPSize and
-	// Version fields; Pseudo never holds a *dns.OPT after a wire round trip.
-	if resp.UDPSize == 0 {
-		t.Logf("RFC 6891: server processed EDNS0 query without OPT (rcode=%s)", dns.RcodeToString[resp.Rcode])
-		return
-	}
-	if resp.Version != 0 {
-		t.Errorf("RFC 6891: EDNS version = %d, want 0", resp.Version)
+// TestRFC6891_S6_1_1_OPTOnlyWhenAsked: a reply has an OPT record if and only if
+// the query had one (sections 6.1.1 and 7), whatever the upstream sent.
+func TestRFC6891_S6_1_1_OPTOnlyWhenAsked(t *testing.T) {
+	t.Parallel()
+	addr, _ := startProxy(t, func(q *dns.Msg, network string) *dns.Msg {
+		resp := answers(hostA)(q, network)
+		resp.UDPSize = 4096
+		return resp
+	}, nil)
+	for range 2 {
+		m := exchange(t, "udp", addr, ednsQuery("host.example.", dns.TypeA))
+		if m.UDPSize != maxPayload || m.Version != 0 {
+			t.Errorf("with EDNS: payload size %d, version %d, want an OPT with %d and 0", m.UDPSize, m.Version, maxPayload)
+		}
+		if m := exchange(t, "udp", addr, makeQuery("host.example.", dns.TypeA)); m.UDPSize != 0 || len(m.Pseudo) != 0 {
+			t.Errorf("without EDNS: payload size %d, options %v, want no OPT", m.UDPSize, m.Pseudo)
+		}
 	}
 }
 
-// TestRFC6891_BufferSize verifies servers respect buffer size negotiation.
-func TestRFC6891_BufferSize(t *testing.T) {
-	query := makeQuery("example.com.", dns.TypeA)
-	query.UDPSize = 512 // Request small buffer
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	resp, _, err := new(dns.Client).Exchange(ctx, query, "udp", "1.1.1.1:53")
-	if err != nil {
-		t.Fatalf("query: %v", err)
+// TestRFC6891_S6_1_3_BadVersion: a version above 0 gets BADVERS, without an
+// upstream query.
+func TestRFC6891_S6_1_3_BadVersion(t *testing.T) {
+	t.Parallel()
+	addr, up := startProxy(t, answers(hostA), nil)
+	q := ednsQuery("host.example.", dns.TypeA)
+	q.Version = 1
+	if m := exchange(t, "udp", addr, q); m.Rcode != dns.RcodeBadVers || m.Version != 0 {
+		t.Errorf("rcode %s, version %d, want BADVERS and 0", dns.RcodeToString[m.Rcode], m.Version)
 	}
-
-	if resp.Rcode != dns.RcodeSuccess {
-		t.Errorf("RFC 6891: rcode = %s", dns.RcodeToString[resp.Rcode])
-	}
-	t.Logf("RFC 6891: response UDPSize=%d (we requested 512)", resp.UDPSize)
+	wantCalls(t, up, 0)
 }
 
-// TestRFC6891_EDNS0_UpstreamSupport verifies upstream servers advertise EDNS0
-// OPT records and respond to clients requesting extended UDP sizes.
-func TestRFC6891_EDNS0_UpstreamSupport(t *testing.T) {
-	query := makeQuery("example.com.", dns.TypeA)
-	// Add EDNS0 OPT record requesting 4096-byte UDP size.
-	query.UDPSize = 4096
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	resp, _, err := new(dns.Client).Exchange(ctx, query, "udp", "1.1.1.1:53")
-	if err != nil {
-		t.Fatalf("EDNS0 query: %v", err)
+// TestRFC6891_S6_2_3_SmallPayloadSize: a payload size below 512 is treated as
+// 512.
+func TestRFC6891_S6_2_3_SmallPayloadSize(t *testing.T) {
+	t.Parallel()
+	set := manyA(20) // more than 100 octets, less than 512
+	addr, _ := startProxy(t, answers(set...), nil)
+	q := ednsQuery("host.example.", dns.TypeA)
+	q.UDPSize = 100
+	m := exchange(t, "udp", addr, q)
+	if m.Truncated {
+		t.Error("truncated below 512 octets")
 	}
-
-	if resp.UDPSize == 0 {
-		t.Fatal("RFC 6891: server should return an EDNS0 OPT record")
-	}
-	t.Logf("EDNS0: UDPSize=%d, Version=%d", resp.UDPSize, resp.Version)
+	wantAnswer(t, m, set...)
 }

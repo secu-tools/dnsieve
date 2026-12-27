@@ -321,6 +321,10 @@ bootstrap_ip_family = "ipv4"
 [ddr]
 #enabled = false
 
+# Name of this server, e.g. "dns.example.com". Required: nothing is advertised
+# without it. It must resolve to this server's address.
+#hostname = ""
+
 
 # =============================================================================
 # Cache Settings
@@ -377,6 +381,10 @@ bootstrap_ip_family = "ipv4"
 # Milliseconds to wait for the upstreams before answering stale while the
 # lookup carries on. 0 = only when the upstreams fail.
 #stale_client_timeout_ms = 1800
+
+# Seconds before a lookup no upstream answered is tried again (1-300).
+# Doubles with each failure in a row, up to stale_recheck.
+#failure_ttl = 2
 
 
 # =============================================================================

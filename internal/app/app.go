@@ -37,11 +37,11 @@ var (
 )
 
 // isRunningInDocker reports whether the process is running inside a Docker
-// container. It checks the buildMode ldflags value first (set to "docker" in
-// the Dockerfile), then falls back to the well-known /.dockerenv sentinel
-// file that Docker creates in every container.
+// container. The images say so with the buildMode ldflags value or, where they
+// use the release binaries, with DNSIEVE_CONTAINER. Any other container is
+// recognised by the /.dockerenv file that Docker creates.
 func isRunningInDocker() bool {
-	if buildMode == "docker" {
+	if buildMode == "docker" || os.Getenv("DNSIEVE_CONTAINER") != "" {
 		return true
 	}
 	_, err := os.Stat("/.dockerenv")
@@ -229,10 +229,12 @@ func Run() {
 	logStartupInfo(cfg, logr)
 
 	// Run startup speed test (logged at info level)
-	speed.RunStartupTest(cfg, logr)
+	stopTest := speed.StartStartupTest(cfg, logr)
 
 	// Start server
-	if err := server.Run(cfg, logr); err != nil {
+	err := server.Run(cfg, logr)
+	stopTest()
+	if err != nil {
 		logr.Fatalf("Server error: %v", err)
 	}
 }
@@ -267,10 +269,8 @@ func loadAndValidateConfig(cfgFile string) (*config.Config, string, []string) {
 		os.Exit(1)
 	}
 
-	// Size the upstream connection pools before anything builds a client. The
-	// startup speed test creates its own clients and runs before the server,
-	// so applying this here keeps the measurement on the same footing as the
-	// running proxy.
+	// Size the upstream connection pools before anything builds a client: the
+	// startup speed test creates its own, alongside the server.
 	upstream.SetMaxIdleConns(cfg.UpstreamSettings.MaxIdleConns)
 
 	return cfg, cfgPath, warnings

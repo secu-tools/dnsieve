@@ -64,20 +64,20 @@ func TestRunTargets_UsesUpstreamTLSPolicy(t *testing.T) {
 	cfg := &config.Config{Upstream: []config.UpstreamServer{{Address: addr, Protocol: "doh"}}}
 
 	cfg.UpstreamSettings.TLS = config.ClientTLS{Settings: tlspolicy.Settings{Profile: "modern"}, VerifyCertificates: new(bool)}
-	r := runTargets(cfg, targets)[0]
+	r := runTargets(t.Context(), cfg, targets)[0]
 	if r.SuccessCount != 0 || r.TLS != "" {
 		t.Errorf("modern vs a TLS 1.2 server: success=%d TLS=%q, want a failure", r.SuccessCount, r.TLS)
 	}
 
 	cfg.UpstreamSettings.TLS.Profile = "legacy"
-	r = runTargets(cfg, targets)[0]
+	r = runTargets(t.Context(), cfg, targets)[0]
 	if r.SuccessCount != 1 || !strings.HasPrefix(r.TLS, "v1.2, ") {
 		t.Errorf("legacy: success=%d TLS=%q errors=%v", r.SuccessCount, r.TLS, r.Errors)
 	}
 
 	// The upstream's own table overrides the global one.
 	cfg.Upstream[0].TLS = &config.ClientTLS{Settings: tlspolicy.Settings{Profile: "pqc"}}
-	if r = runTargets(cfg, targets)[0]; r.SuccessCount != 0 {
+	if r = runTargets(t.Context(), cfg, targets)[0]; r.SuccessCount != 0 {
 		t.Errorf("pqc upstream vs a TLS 1.2 server succeeded: %q", r.TLS)
 	}
 }
@@ -131,16 +131,16 @@ func TestRunTargets_UsesCertPins(t *testing.T) {
 	cfg := &config.Config{Upstream: []config.UpstreamServer{{Address: addr, Protocol: "doh"}}}
 
 	cfg.Upstream[0].TLS = &config.ClientTLS{VerifyCertificates: new(bool), CertSHA256: []string{pin}}
-	if r := runTargets(cfg, targets)[0]; r.SuccessCount != 1 {
+	if r := runTargets(t.Context(), cfg, targets)[0]; r.SuccessCount != 1 {
 		t.Errorf("matching pin: success=%d errors=%v", r.SuccessCount, r.Errors)
 	}
 	cfg.Upstream[0].TLS.CertSHA256 = []string{strings.Repeat("00", 32)}
-	if r := runTargets(cfg, targets)[0]; r.SuccessCount != 0 {
+	if r := runTargets(t.Context(), cfg, targets)[0]; r.SuccessCount != 0 {
 		t.Error("a wrong pin connected")
 	}
 	// Verification is on by default, and the certificate is self-signed.
 	cfg.Upstream[0].TLS = nil
-	if r := runTargets(cfg, targets)[0]; r.SuccessCount != 0 {
+	if r := runTargets(t.Context(), cfg, targets)[0]; r.SuccessCount != 0 {
 		t.Error("an unverified self-signed certificate was accepted by default")
 	}
 }

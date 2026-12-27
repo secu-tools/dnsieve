@@ -110,30 +110,37 @@ func TestProcessUpstreamResponse_ECSEchoByMode(t *testing.T) {
 	}
 }
 
-// TestDropUnsolicitedECS pins that a client that sent no ECS never receives
-// one, while a client that sent one keeps the echo, and other options stay.
-func TestDropUnsolicitedECS(t *testing.T) {
-	newResp := func() *dns.Msg {
-		r := new(dns.Msg)
-		r.Pseudo = append(r.Pseudo, &dns.NSID{Nsid: "6162"},
-			&dns.SUBNET{Family: 1, Netmask: 24, Address: netip.MustParseAddr("8.8.4.0")}, &dns.EDE{InfoCode: 0})
-		return r
+// TestDropUnsolicited pins that a client receives ECS and NSID only when its
+// query carried that option (RFC 7871, RFC 5001 s2.2), and that other options
+// stay.
+func TestDropUnsolicited(t *testing.T) {
+	ecs := &dns.SUBNET{Family: 1, Netmask: 24, Address: netip.MustParseAddr("8.8.4.0")}
+	for _, tc := range []struct {
+		name              string
+		asked             []dns.RR
+		wantECS, wantNSID bool
+	}{
+		{"neither", nil, false, false},
+		{"ECS", []dns.RR{ecs}, true, false},
+		{"NSID", []dns.RR{&dns.NSID{}}, false, true},
+		{"both", []dns.RR{&dns.NSID{}, ecs}, true, true},
+	} {
+		q := makeQuery("example.com.", dns.TypeA)
+		q.Pseudo = append(q.Pseudo, tc.asked...)
+		resp := new(dns.Msg)
+		resp.Pseudo = append(resp.Pseudo, &dns.NSID{Nsid: "6162"}, ecs, &dns.EDE{InfoCode: 0})
+		DropUnsolicited(q, resp)
+		if got := findPseudoType[*dns.SUBNET](resp) != nil; got != tc.wantECS {
+			t.Errorf("asked for %s: ECS kept=%v, want %v", tc.name, got, tc.wantECS)
+		}
+		if got := findPseudoType[*dns.NSID](resp) != nil; got != tc.wantNSID {
+			t.Errorf("asked for %s: NSID kept=%v, want %v", tc.name, got, tc.wantNSID)
+		}
+		if findPseudoType[*dns.EDE](resp) == nil {
+			t.Errorf("asked for %s: other options must be kept", tc.name)
+		}
 	}
-
-	resp := newResp()
-	DropUnsolicitedECS(makeQuery("example.com.", dns.TypeA), resp)
-	if findPseudoType[*dns.SUBNET](resp) != nil {
-		t.Error("ECS kept for a client that sent none")
-	}
-	if findPseudoType[*dns.NSID](resp) == nil || findPseudoType[*dns.EDE](resp) == nil {
-		t.Error("other options must be kept")
-	}
-
-	resp = newResp()
-	DropUnsolicitedECS(ecsQuery("8.8.4.0", 24), resp)
-	if findPseudoType[*dns.SUBNET](resp) == nil {
-		t.Error("ECS dropped for a client that sent one")
-	}
+	DropUnsolicited(makeQuery("example.com.", dns.TypeA), nil) // must not panic
 }
 
 // sentECS packs the upstream query built for q and reads its ECS option back
@@ -207,7 +214,7 @@ func TestForwardedECS_ScopeIsZero(t *testing.T) {
 
 // TestForwardedECS_LeavesTheClientOptionAlone pins that rebuilding the option
 // does not write into the client's query, which the server still uses for
-// the reply (DropUnsolicitedECS) and the cache key.
+// the reply (DropUnsolicited) and the cache key.
 func TestForwardedECS_LeavesTheClientOptionAlone(t *testing.T) {
 	cfg := defaultTestConfig()
 	cfg.Privacy.ECS.Mode = "forward"

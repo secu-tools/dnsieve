@@ -96,6 +96,7 @@ func TestLocalZones_DisabledAndExcluded(t *testing.T) {
 func TestLocalZones_DDRFirst(t *testing.T) {
 	h, _ := localTestHandler(t, func(c *config.Config) {
 		c.DDR.Enabled = true
+		c.DDR.Hostname = "dns.example.net"
 		c.Downstream.DoT.Enabled = true
 	})
 	r := h.HandleQuery(context.Background(), makeQuery("_dns.resolver.arpa.", dns.TypeSVCB))

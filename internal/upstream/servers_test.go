@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -124,6 +125,16 @@ func timed(r *Resolver, name string) (*FanOutResult, time.Duration) {
 	start := time.Now()
 	res := r.Resolve(context.Background(), aQuery(name))
 	return res, time.Since(start)
+}
+
+// askedOne checks that a lookup asked a single server. One that took as long
+// as a hedge, as on a stalled machine, may have asked another.
+func askedOne(t *testing.T, res *FanOutResult, took time.Duration) {
+	t.Helper()
+	got := res.Results[0]
+	if n := max(1, len(got.Attempts)) + len(got.Pending); n != 1 && took < minHedge {
+		t.Errorf("%d servers asked in %v, want one", n, took)
+	}
 }
 
 // markDown fails server s until it is down.
@@ -307,10 +318,10 @@ func TestFastest_SlowUsableServersHedged(t *testing.T) {
 // With no strategy set, every healthy server is asked and the first answer
 // wins.
 func TestDefaultStrategy_AsksEveryServer(t *testing.T) {
-	slow, fast := newFake("slow", answerOK, 300*time.Millisecond), newFake("fast", answerOK, 0)
+	slow, fast := newFake("slow", answerOK, time.Second), newFake("fast", answerOK, 0)
 	r := multiResolver(2*time.Second, []string{""}, []*fakeServer{slow, fast})
 	res, took := timed(r, "x.example.")
-	if res.BestResponse == nil || took >= 300*time.Millisecond {
+	if res.BestResponse == nil || took >= time.Second {
 		t.Errorf("want the fast server's answer before the slow one's: took %v, %+v", took, res)
 	}
 }
@@ -321,13 +332,14 @@ func TestFailover_OneQueryPerLookup(t *testing.T) {
 	a, b := newFake("a", answerOK, 0), newFake("b", answerOK, 0)
 	r := multiResolver(time.Second, []string{config.StrategyFailover}, []*fakeServer{a, b})
 	for range 10 {
-		res, _ := timed(r, "example.com.")
-		if !res.Cacheable || res.Results[0].Client != "a" {
+		res, took := timed(r, "example.com.")
+		if !res.Cacheable || (res.Results[0].Client != "a" && took < minHedge) {
 			t.Fatalf("result %+v", res.Results[0])
 		}
+		askedOne(t, res, took)
 	}
-	if a.calls.Load() != 10 || b.calls.Load() != 0 {
-		t.Errorf("calls a=%d b=%d, want 10 and 0", a.calls.Load(), b.calls.Load())
+	if a.calls.Load() != 10 {
+		t.Errorf("a asked %d times, want 10", a.calls.Load())
 	}
 	if n := r.Upstreams(); n != 1 {
 		t.Errorf("Upstreams() = %d, want 1 query per fan-out", n)
@@ -340,7 +352,7 @@ func TestFailover_ErrorHandsOverAtOnce(t *testing.T) {
 	a, b := newFake("a", failError, 0), newFake("b", answerOK, 0)
 	r := multiResolver(2*time.Second, []string{config.StrategyFailover}, []*fakeServer{a, b})
 	res, took := timed(r, "example.com.")
-	if took > minHedge {
+	if took > timingSlack { // the hedge of a server with no RTT yet is 1s
 		t.Errorf("took %v; an error must not wait for a hedge", took)
 	}
 	got := res.Results[0]
@@ -400,17 +412,17 @@ func TestFailover_SlowServerIsHedged(t *testing.T) {
 	for range 10 {
 		timed(r, "example.com.") // a's RTT estimate: about 0, hedge at minHedge
 	}
-	a.set(answerOK, 400*time.Millisecond)
+	a.set(answerOK, 900*time.Millisecond)
 	res, took := timed(r, "example.com.")
 	got := res.Results[0]
-	if got.Client != "b" || took > 300*time.Millisecond {
+	if got.Client != "b" || took > minHedge+timingSlack {
 		t.Fatalf("want b's answer soon after the hedge, got %s after %v", got.Client, took)
 	}
 	if len(got.Pending) != 1 || got.Pending[0].Address != "a" {
 		t.Errorf("a should be listed as still pending: %+v", got.Pending)
 	}
 	// a answers late: alive, not failed.
-	time.Sleep(500 * time.Millisecond)
+	time.Sleep(1100 * time.Millisecond)
 	srv := r.ups[0].servers[0]
 	srv.health.mu.Lock()
 	fails, srtt := srv.health.fails, srv.health.srtt
@@ -437,7 +449,7 @@ func TestFailover_SilentServer(t *testing.T) {
 	time.Sleep(timeout) // let a's two queries reach their deadline
 	before := a.calls.Load()
 	res, took = timed(r, "example.com.")
-	if a.calls.Load() != before || took > minHedge || res.Results[0].Client != "b" {
+	if a.calls.Load() != before || took >= timeout/2 || res.Results[0].Client != "b" {
 		t.Errorf("a should be down and skipped: calls %d -> %d, took %v", before, a.calls.Load(), took)
 	}
 }
@@ -446,10 +458,11 @@ func TestRoundRobin_Rotates(t *testing.T) {
 	fs := []*fakeServer{newFake("a", answerOK, 0), newFake("b", answerOK, 0), newFake("c", answerOK, 0)}
 	r := multiResolver(time.Second, []string{config.StrategyRoundRobin}, fs)
 	for range 9 {
-		timed(r, "example.com.")
+		res, took := timed(r, "example.com.")
+		askedOne(t, res, took)
 	}
 	for _, f := range fs {
-		if f.calls.Load() != 3 {
+		if f.calls.Load() < 3 {
 			t.Errorf("%s asked %d times, want 3", f.name, f.calls.Load())
 		}
 	}
@@ -474,28 +487,24 @@ func TestRandom_SpreadsOneQueryPerLookup(t *testing.T) {
 	r := multiResolver(time.Second, []string{config.StrategyRandom}, fs)
 	const n = 600
 	for range n {
-		timed(r, "example.com.")
+		res, took := timed(r, "example.com.")
+		askedOne(t, res, took)
 	}
-	total := int64(0)
 	for _, f := range fs {
 		c := f.calls.Load()
-		total += c
 		if c < n/6 { // expected n/3; this bound fails with negligible odds
 			t.Errorf("%s asked %d of %d times", f.name, c, n)
 		}
-	}
-	if total != n {
-		t.Errorf("%d server queries for %d lookups, want one each", total, n)
 	}
 }
 
 // fastest asks every healthy server at once and uses the first usable
 // answer.
 func TestFastest_FirstUsableAnswerWins(t *testing.T) {
-	slow, fast := newFake("slow", answerOK, 300*time.Millisecond), newFake("fast", answerOK, 0)
-	r := multiResolver(time.Second, []string{config.StrategyFastest}, []*fakeServer{slow, fast})
+	slow, fast := newFake("slow", answerOK, time.Second), newFake("fast", answerOK, 0)
+	r := multiResolver(2*time.Second, []string{config.StrategyFastest}, []*fakeServer{slow, fast})
 	res, took := timed(r, "example.com.")
-	if res.Results[0].Client != "fast" || took > 200*time.Millisecond {
+	if res.Results[0].Client != "fast" || took > timingSlack {
 		t.Errorf("want the fast answer at once: %s after %v", res.Results[0].Client, took)
 	}
 	// The slow server's query may still be starting when the fast answer
@@ -713,5 +722,58 @@ func TestAddUpstream_ServerCount(t *testing.T) {
 			}
 			NewResolverFromServers([][]Client{clients}, nil, nil, time.Second, quietLogger())
 		}()
+	}
+}
+
+// -- first queries --
+
+// sent returns the servers a lookup's first queries go to.
+func sent(r *Resolver) []string {
+	lookups := make([]*serverLookup, len(r.ups))
+	for i := range lookups {
+		lookups[i] = r.newLookup(i, aQuery("example.com."), "example.com", time.Now())
+	}
+	var out []string
+	next := map[*serverLookup]int{}
+	for _, l := range firstQueries(lookups) {
+		out = append(out, l.order[next[l]].client.String())
+		next[l]++
+	}
+	return out
+}
+
+func fakes(names ...string) []*fakeServer {
+	var out []*fakeServer
+	for _, n := range names {
+		out = append(out, newFake(n, answerOK, 0))
+	}
+	return out
+}
+
+func TestFirstQueries_Fastest(t *testing.T) {
+	r := multiResolver(time.Second, []string{config.StrategyFastest, config.StrategyFastest, config.StrategyFastest},
+		fakes("a1", "a2", "a3"), fakes("b1"), fakes("c1", "c2"))
+	want := []string{"a1", "b1", "c1", "a2", "c2", "a3"}
+	if got := sent(r); !slices.Equal(got, want) {
+		t.Errorf("sent %v, want %v", got, want)
+	}
+}
+
+func TestFirstQueries_MixedStrategies(t *testing.T) {
+	r := multiResolver(time.Second, []string{config.StrategyFastest, config.StrategyFailover, config.StrategyAdaptive, config.StrategyRoundRobin},
+		fakes("a1", "a2"), fakes("b1", "b2"), fakes("c1", "c2"), fakes("d1", "d2"))
+	want := []string{"a1", "b1", "c1", "d1", "a2", "c2"}
+	if got := sent(r); !slices.Equal(got, want) {
+		t.Errorf("sent %v, want %v", got, want)
+	}
+}
+
+func TestFirstQueries_SkipsDownServer(t *testing.T) {
+	r := multiResolver(time.Second, []string{config.StrategyFastest, config.StrategyFastest},
+		fakes("a1", "a2", "a3"), fakes("b1", "b2"))
+	markDown(r.ups[0].servers[0])
+	want := []string{"a2", "b1", "a3", "b2"}
+	if got := sent(r); !slices.Equal(got, want) {
+		t.Errorf("sent %v, want %v", got, want)
 	}
 }

@@ -506,7 +506,8 @@ func TestNfpmInstallFailureIsReported(t *testing.T) {
 }
 
 // -native builds this host's platform and architecture and nothing else. It
-// is what "make build" used to provide before the Makefiles were dropped.
+// is what "make build" used to provide before the Makefiles were dropped. The
+// program it builds reports the version it was given.
 func TestNativeBuildsThisHostOnly(t *testing.T) {
 	for _, s := range available(t) {
 		t.Run(s.name, func(t *testing.T) {
@@ -532,6 +533,10 @@ func TestNativeBuildsThisHostOnly(t *testing.T) {
 			}
 			if filepath.Base(filepath.Dir(built[0])) != runtime.GOOS {
 				t.Errorf("-native wrote to %q, want a %s/ subdirectory", built[0], runtime.GOOS)
+			}
+			reported, err := exec.Command(built[0], "--version").CombinedOutput()
+			if err != nil || !strings.Contains(string(reported), " 1.2.3.5 (") {
+				t.Errorf("--version: %v, want 1.2.3.5 in:\n%s", err, reported)
 			}
 		})
 	}

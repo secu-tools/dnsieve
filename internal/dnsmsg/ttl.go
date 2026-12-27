@@ -7,6 +7,34 @@ import (
 	"codeberg.org/miekg/dns"
 )
 
+// SettleTTLs turns the record TTLs of msg, an upstream reply, into the time
+// each record may still be cached, in place:
+//
+//   - an SOA in the authority section, which is there for a negative answer, is
+//     lowered to its MINIMUM (RFC 2308 section 5);
+//   - age, the seconds an HTTP cache has held the reply, is taken off every
+//     record, down to 0 (RFC 8484 section 5.1).
+//
+// OPT is skipped: RFC 6891 section 6.1.3 reuses its TTL field.
+func SettleTTLs(msg *dns.Msg, age uint32) {
+	for _, rr := range msg.Ns {
+		if soa, ok := rr.(*dns.SOA); ok {
+			soa.Hdr.TTL = min(soa.Hdr.TTL, soa.Minttl)
+		}
+	}
+	if age == 0 {
+		return
+	}
+	for _, section := range [][]dns.RR{msg.Answer, msg.Ns, msg.Extra} {
+		for _, rr := range section {
+			if _, ok := rr.(*dns.OPT); !ok {
+				h := rr.Header()
+				h.TTL -= min(h.TTL, age)
+			}
+		}
+	}
+}
+
 // ClientTTLPolicy is how the record TTLs of an answer are shaped before it is
 // sent to a client.
 type ClientTTLPolicy struct {

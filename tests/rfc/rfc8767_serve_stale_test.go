@@ -7,10 +7,7 @@ package rfc
 
 import (
 	"context"
-	"fmt"
-	"net"
 	"net/netip"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,18 +17,14 @@ import (
 
 	"github.com/secu-tools/dnsieve/internal/config"
 	"github.com/secu-tools/dnsieve/internal/dnsmsg"
-	"github.com/secu-tools/dnsieve/internal/logging"
-	"github.com/secu-tools/dnsieve/internal/server"
 	"github.com/secu-tools/dnsieve/internal/testutil"
+	"github.com/secu-tools/dnsieve/internal/testutil/testproxy"
 )
 
 // -- RFC 8767: Serving Stale Data to Improve DNS Resiliency --
 //
-// Unlike the rest of this suite, these tests need no network: DNSieve runs
-// in-process, started by server.RunContext as the real binary is, in front
-// of a local UDP upstream that each test switches between answering, failing
-// and staying silent. Every query goes over the wire. RFC 8914 Extended DNS
-// Error codes 3 and 19 mark the stale answers.
+// Each test switches the local upstream between answering, failing and staying
+// silent. RFC 8914 Extended DNS Error codes 3 and 19 mark the stale answers.
 
 // Behaviours of the fake upstream.
 const (
@@ -42,7 +35,7 @@ const (
 	upSlow                  // answers after upDelay
 )
 
-// fakeUpstream is a local UDP DNS server whose behaviour a test controls.
+// fakeUpstream is a local DNS server whose behaviour a test controls.
 type fakeUpstream struct {
 	addr  string
 	mode  atomic.Int32
@@ -54,38 +47,10 @@ type fakeUpstream struct {
 
 func startFakeUpstream(t *testing.T) *fakeUpstream {
 	t.Helper()
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Skipf("cannot listen on UDP: %v", err)
-	}
-	u := &fakeUpstream{addr: pc.LocalAddr().String(), delay: 800 * time.Millisecond}
+	u := &fakeUpstream{delay: 800 * time.Millisecond}
 	u.ttl.Store(1)
 	u.ip.Store("192.0.2.1")
-	t.Cleanup(func() { pc.Close() })
-	go func() {
-		var wmu sync.Mutex
-		for {
-			buf := make([]byte, 4096)
-			n, from, err := pc.ReadFrom(buf)
-			if err != nil {
-				return
-			}
-			q := new(dns.Msg)
-			dnsmsg.SetWire(q, buf[:n])
-			if q.Unpack() != nil || len(q.Question) == 0 {
-				continue
-			}
-			go func() {
-				resp := u.reply(q)
-				if resp == nil || resp.Pack() != nil {
-					return
-				}
-				wmu.Lock()
-				defer wmu.Unlock()
-				_, _ = pc.WriteTo(dnsmsg.Wire(resp), from)
-			}()
-		}
-	}()
+	u.addr = testutil.StartUpstream(t, func(q *dns.Msg, _ string) *dns.Msg { return u.reply(q) }).Addr
 	return u
 }
 
@@ -125,18 +90,8 @@ func (u *fakeUpstream) reply(q *dns.Msg) *dns.Msg {
 // config before start. It returns the proxy's address.
 func startStaleProxy(t *testing.T, up *fakeUpstream, edit func(*config.Config)) string {
 	t.Helper()
-	port := testutil.FreePort(t)
-	cfg := config.DefaultConfig()
-	cfg.Upstream = []config.UpstreamServer{{Address: up.addr, Protocol: "udp"}}
+	cfg := testproxy.Config(t, up.addr)
 	cfg.UpstreamSettings.TimeoutMS = 500
-	cfg.Downstream.Plain.Enabled = true
-	cfg.Downstream.Plain.ListenAddresses = []string{"127.0.0.1"}
-	cfg.Downstream.Plain.Port = port
-	cfg.Downstream.DoT.Enabled = false
-	cfg.Downstream.DoH.Enabled = false
-	cfg.Whitelist.Enabled = false
-	cfg.Cache.Enabled = true
-	cfg.Cache.MinTTL = 0
 	cfg.Cache.ServeStale = true
 	cfg.Cache.StaleMaxAge = 86400
 	cfg.Cache.StaleTTL = 30
@@ -145,33 +100,7 @@ func startStaleProxy(t *testing.T, up *fakeUpstream, edit func(*config.Config)) 
 	if edit != nil {
 		edit(cfg)
 	}
-	if _, errs := cfg.Validate(); len(errs) > 0 {
-		t.Fatalf("config invalid: %v", errs)
-	}
-	lc := logging.DefaultConfig()
-	lc.StdoutMode = "off"
-	logger := logging.NewStdoutOnly(lc, "rfc8767")
-
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		if err := server.RunContext(ctx, cfg, logger); err != nil {
-			t.Logf("server stopped: %v", err)
-		}
-	}()
-	t.Cleanup(func() {
-		cancel()
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-		}
-	})
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
-	if !testutil.WaitForDNS(addr, 5*time.Second) {
-		t.Fatalf("proxy did not start on %s", addr)
-	}
-	return addr
+	return testproxy.Start(t, cfg)
 }
 
 // ask sends a query for name over UDP. edns adds an OPT record (so EDE can

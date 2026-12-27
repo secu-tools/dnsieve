@@ -17,6 +17,8 @@ ARG TARGETARCH=amd64
 
 WORKDIR C:/app
 
+ENV DNSIEVE_CONTAINER=1
+
 COPY docker-bin-windows/dnsieve-windows-${TARGETARCH}.exe /app/dnsieve.exe
 
 EXPOSE 5353/udp 5353/tcp 8853/tcp 4433/tcp

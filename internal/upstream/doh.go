@@ -10,6 +10,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
+	"strings"
 	"time"
 
 	"codeberg.org/miekg/dns"
@@ -184,8 +186,21 @@ func (c *DoHClient) Query(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
 	// on demand by the next Pack/WriteTo call.
 	dnsResp.ID = msg.ID
 	dnsResp.Data = nil
+	dnsmsg.SettleTTLs(dnsResp, httpAge(resp.Header))
 
 	return dnsResp, nil
+}
+
+// httpAge returns the seconds an HTTP cache has held a response, from its Age
+// header: 0 without one or when it is not a number (RFC 9111 section 5.1, by
+// which the first of several values counts).
+func httpAge(h http.Header) uint32 {
+	first, _, _ := strings.Cut(h.Get("Age"), ",")
+	age, err := strconv.ParseUint(strings.TrimSpace(first), 10, 31)
+	if err != nil && !errors.Is(err, strconv.ErrRange) {
+		return 0
+	}
+	return uint32(age) // the largest value when out of range
 }
 
 // doPost constructs and sends an HTTP POST request to the DoH endpoint.
@@ -201,13 +216,7 @@ func (c *DoHClient) doPost(ctx context.Context, wireQuery []byte) (*http.Respons
 }
 
 // isEOFError reports whether err is an EOF or unexpected-EOF on the connection.
-// net/http wraps transport errors in *url.Error; both wrapped and bare forms
-// are checked.
 func isEOFError(err error) bool {
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) {
-		return errors.Is(urlErr.Err, io.EOF) || errors.Is(urlErr.Err, io.ErrUnexpectedEOF)
-	}
 	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
@@ -223,7 +232,6 @@ func shortHTTPError(err error) error {
 	return err
 }
 
-// String returns the server URL for this DoH client.
 // Close implements Client by releasing the HTTP transport's idle connections.
 func (c *DoHClient) Close() {
 	if t, ok := c.httpClient.Transport.(*http.Transport); ok {

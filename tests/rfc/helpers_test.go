@@ -4,26 +4,25 @@
 //go:build rfc
 
 // Package rfc contains DNSieve RFC compliance tests.
-// These tests require network access and perform round-trip DNS queries
-// to public resolvers to verify protocol compliance.
+//
+// DNSieve runs in-process, started as the real binary is, in front of local
+// upstreams the tests script. Every query goes over the wire, and nothing
+// leaves the machine: no internet access is needed.
 //
 // Run with: go test -tags rfc ./tests/rfc/ -v
 package rfc
 
 import (
-	"bytes"
 	"context"
-	"fmt"
-	"io"
-	"net/http"
 	"testing"
 	"time"
 
 	"codeberg.org/miekg/dns"
-	"codeberg.org/miekg/dns/dnsutil"
 
+	"github.com/secu-tools/dnsieve/internal/config"
 	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 	"github.com/secu-tools/dnsieve/internal/testutil"
+	"github.com/secu-tools/dnsieve/internal/testutil/testproxy"
 )
 
 // Shared test helpers; see internal/testutil.
@@ -31,63 +30,121 @@ var (
 	makeQuery = testutil.Query
 )
 
-// -- helpers --
+// answerFunc answers an upstream query that arrived over network.
+type answerFunc = func(q *dns.Msg, network string) *dns.Msg
 
-// packQuery packs a DNS message into wire format.
-func packQuery(t *testing.T, name string, qtype uint16) []byte {
+// startProxy starts DNSieve in front of a fresh upstream that replies with
+// what answer returns; edit, when set, adjusts the config. It returns
+// DNSieve's plain DNS address and the upstream.
+func startProxy(t *testing.T, answer answerFunc, edit func(*config.Config)) (string, *testutil.Upstream) {
 	t.Helper()
-	query := dnsutil.SetQuestion(new(dns.Msg), name, qtype)
-	query.RecursionDesired = true
-	query.ID = 0 // RFC 8484 s4.1: DNS ID is set to 0 for DoH
-	if err := query.Pack(); err != nil {
-		t.Fatalf("pack query: %v", err)
+	up := testutil.StartUpstream(t, answer)
+	cfg := testproxy.Config(t, up.Addr)
+	if edit != nil {
+		edit(cfg)
 	}
-	return dnsmsg.Wire(query)
+	return testproxy.Start(t, cfg), up
 }
 
-// dohPost sends a DNS wire-format query via HTTP POST and returns the body.
-func dohPost(ctx context.Context, url string, wireQuery []byte) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(wireQuery))
-	if err != nil {
-		return nil, fmt.Errorf("create request: %w", err)
+// records parses records in zone file form.
+func records(lines ...string) []dns.RR {
+	out := make([]dns.RR, 0, len(lines))
+	for _, line := range lines {
+		rr, err := dns.New(line)
+		if err != nil {
+			panic("record " + line + ": " + err.Error())
+		}
+		out = append(out, rr)
 	}
-	req.Header.Set("Content-Type", "application/dns-message")
-	req.Header.Set("Accept", "application/dns-message")
-
-	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("HTTP POST: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	if ct := resp.Header.Get("Content-Type"); ct != "application/dns-message" {
-		return nil, fmt.Errorf("Content-Type %q, want application/dns-message", ct)
-	}
-	return io.ReadAll(io.LimitReader(resp.Body, 65535))
+	return out
 }
 
-// parseResponse unpacks a DNS wire-format response.
-func parseResponse(t *testing.T, serverName string, body []byte) *dns.Msg {
+// answers replies NOERROR with the given answer records, whatever the question.
+func answers(lines ...string) answerFunc {
+	return func(q *dns.Msg, _ string) *dns.Msg {
+		resp := dnsmsg.NewReply(q)
+		resp.RecursionAvailable = true
+		resp.Answer = records(lines...)
+		return resp
+	}
+}
+
+// nxdomain replies NXDOMAIN with the SOA of zone example.
+func nxdomain(q *dns.Msg, _ string) *dns.Msg {
+	resp := dnsmsg.NewReply(q)
+	resp.RecursionAvailable = true
+	resp.Rcode = dns.RcodeNameError
+	resp.Ns = records("example. 300 IN SOA ns.example. h.example. 1 7200 900 1209600 60")
+	return resp
+}
+
+// exchange sends q to addr over network ("udp" or "tcp") and returns the reply.
+func exchange(t *testing.T, network, addr string, q *dns.Msg) *dns.Msg {
 	t.Helper()
-	resp := new(dns.Msg)
-	dnsmsg.SetWire(resp, body)
-	if err := resp.Unpack(); err != nil {
-		t.Fatalf("unpack from %s: %v", serverName, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	resp, _, err := new(dns.Client).Exchange(ctx, q, network, addr)
+	if err != nil {
+		t.Fatalf("%s over %s: %v", q.Question[0].Header().Name, network, err)
 	}
 	return resp
 }
 
-// verifyDOHResponse asserts a successful DNS response with at least one answer.
-func verifyDOHResponse(t *testing.T, serverName string, dnsResp *dns.Msg) {
-	t.Helper()
-	if dnsResp.Rcode != dns.RcodeSuccess {
-		t.Errorf("%s rcode = %s, want NOERROR", serverName, dns.RcodeToString[dnsResp.Rcode])
+// ednsQuery is a query with an OPT record that carries options.
+func ednsQuery(name string, qtype uint16, options ...dns.EDNS0) *dns.Msg {
+	q := makeQuery(name, qtype)
+	q.UDPSize = 1232
+	for _, o := range options {
+		q.Pseudo = append(q.Pseudo, o)
 	}
-	if len(dnsResp.Answer) == 0 {
-		t.Errorf("%s returned 0 answers for example.com A", serverName)
-	}
-	t.Logf("%s: rcode=%s answers=%d", serverName, dns.RcodeToString[dnsResp.Rcode], len(dnsResp.Answer))
+	return q
 }
+
+// option returns the first EDNS option of type T in m, or nil.
+func option[T dns.RR](m *dns.Msg) (o T) {
+	for _, rr := range m.Pseudo {
+		if v, ok := rr.(T); ok {
+			return v
+		}
+	}
+	return o
+}
+
+// lastQuery returns the query up received last.
+func lastQuery(t *testing.T, up *testutil.Upstream) testutil.UpstreamQuery {
+	t.Helper()
+	qs := up.Queries()
+	if len(qs) == 0 {
+		t.Fatal("the upstream received no query")
+	}
+	return qs[len(qs)-1]
+}
+
+// wantCalls fails unless up received n queries.
+func wantCalls(t *testing.T, up *testutil.Upstream, n int) {
+	t.Helper()
+	if got := up.Calls(); got != n {
+		t.Errorf("the upstream received %d queries, want %d", got, n)
+	}
+}
+
+// wantAnswer fails unless m is NOERROR with exactly these answer records,
+// compared without their TTLs.
+func wantAnswer(t *testing.T, m *dns.Msg, lines ...string) {
+	t.Helper()
+	want := records(lines...)
+	ok := m.Rcode == dns.RcodeSuccess && len(m.Answer) == len(want)
+	for i := 0; ok && i < len(want); i++ {
+		got := m.Answer[i]
+		ok = got.Header().Name == want[i].Header().Name &&
+			dns.RRToType(got) == dns.RRToType(want[i]) && got.Data().String() == want[i].Data().String()
+	}
+	if !ok {
+		t.Errorf("rcode %s, answer %v, want NOERROR and %v", dns.RcodeToString[m.Rcode], m.Answer, want)
+	}
+}
+
+const (
+	hostA  = "host.example. 300 IN A 192.0.2.1"
+	opaque = `host.example. 300 IN TYPE65400 \# 5 0001020304`
+)

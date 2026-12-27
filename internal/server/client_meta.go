@@ -56,7 +56,7 @@ func parseRemoteAddr(addr net.Addr) (ip string, port int) {
 }
 
 // parseRemoteAddrString splits a "host:port" string (as in http.Request.RemoteAddr)
-// into its components. Returns an empty IP and zero port on parse failure.
+// into its components. Returns addr itself and zero port on parse failure.
 func parseRemoteAddrString(addr string) (ip string, port int) {
 	host, portStr, err := net.SplitHostPort(addr)
 	if err != nil {

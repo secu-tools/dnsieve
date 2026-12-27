@@ -29,6 +29,24 @@ func NewPlainClient(address string) (*PlainClient, error) {
 // Query sends a DNS query via UDP and falls back to TCP if the response
 // is truncated.
 func (c *PlainClient) Query(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
+	resp, err := c.exchange(ctx, msg, "udp")
+	if err != nil {
+		return nil, shortNetError(err)
+	}
+
+	// TCP fallback on truncation
+	if resp.Truncated {
+		resp, err = c.exchange(ctx, msg, "tcp")
+		if err != nil {
+			return nil, fmt.Errorf("TCP fallback: %w", shortNetError(err))
+		}
+	}
+
+	return resp, nil
+}
+
+// exchange sends msg over network, with the time ctx has left.
+func (c *PlainClient) exchange(ctx context.Context, msg *dns.Msg, network string) (*dns.Msg, error) {
 	timeout, err := queryTimeout(ctx)
 	if err != nil {
 		return nil, err
@@ -38,21 +56,8 @@ func (c *PlainClient) Query(ctx context.Context, msg *dns.Msg) (*dns.Msg, error)
 		WriteTimeout: timeout,
 		Dialer:       &net.Dialer{Timeout: timeout},
 	}}
-
-	resp, _, err := client.Exchange(ctx, msg, "udp", c.address)
-	if err != nil {
-		return nil, shortNetError(err)
-	}
-
-	// TCP fallback on truncation
-	if resp.Truncated {
-		resp, _, err = client.Exchange(ctx, msg, "tcp", c.address)
-		if err != nil {
-			return nil, fmt.Errorf("TCP fallback: %w", shortNetError(err))
-		}
-	}
-
-	return resp, nil
+	resp, _, err := client.Exchange(ctx, msg, network, c.address)
+	return resp, err
 }
 
 // Close implements Client. Plain DNS dials per query, so there is nothing to

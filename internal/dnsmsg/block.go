@@ -135,17 +135,17 @@ func (s *BlockSignals) Inspect(msg *dns.Msg) InspectResult {
 // returned signed data for a validating client to verify). The cache uses it
 // to mark entries that hold DNSSEC data.
 func HasDNSSECData(msg *dns.Msg) bool {
-	if msg.AuthenticatedData {
-		return true
-	}
-	for _, rr := range msg.Answer {
-		if _, ok := rr.(*dns.RRSIG); ok {
-			return true
-		}
-	}
-	for _, rr := range msg.Ns {
-		if _, ok := rr.(*dns.RRSIG); ok {
-			return true
+	return msg.AuthenticatedData || HasRRSIG(msg)
+}
+
+// HasRRSIG reports whether the Answer or Authority section of msg holds an
+// RRSIG record.
+func HasRRSIG(msg *dns.Msg) bool {
+	for _, section := range [][]dns.RR{msg.Answer, msg.Ns} {
+		for _, rr := range section {
+			if _, ok := rr.(*dns.RRSIG); ok {
+				return true
+			}
 		}
 	}
 	return false

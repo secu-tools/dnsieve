@@ -11,12 +11,14 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
 	"sync"
 	"syscall"
 	"time"
 
 	"codeberg.org/miekg/dns"
+	"codeberg.org/miekg/dns/dnsutil"
 
 	"github.com/secu-tools/dnsieve/internal/cache"
 	"github.com/secu-tools/dnsieve/internal/config"
@@ -85,6 +87,9 @@ func NewHandler(resolver *upstream.Resolver, wlResolver *upstream.WhitelistResol
 	// Serve-stale (RFC 8767): keep expired entries for the stale fallback.
 	if c != nil && cfg.Cache.Enabled && cfg.Cache.ServeStale {
 		c.SetServeStale(time.Duration(cfg.Cache.StaleMaxAge) * time.Second)
+	}
+	if c != nil {
+		c.SetRefreshPause(h.staleRecheck())
 	}
 	return h
 }
@@ -189,6 +194,9 @@ func (h *Handler) resolveWhitelistUpstream(ctx context.Context, query *dns.Msg, 
 	if errors.Is(err, errTurnedAway) {
 		return nil, h.turnedAwayReply(ctx, query, qname, qtype, stale)
 	}
+	if errors.Is(err, errRecentFailure) {
+		return nil, h.recentFailureReply(ctx, query, qname, qtype, stale, 1)
+	}
 	// A transport error, or an rcode other than NOERROR and NXDOMAIN, is a
 	// failure to refresh (RFC 8767 section 4), recorded by the lookup.
 	failed := err != nil || !whitelistCacheable(resp)
@@ -202,6 +210,7 @@ func (h *Handler) resolveWhitelistUpstream(ctx context.Context, query *dns.Msg, 
 		h.logger.Warnf("Whitelist resolver error for %s %s: %v", qname, qtype, err)
 		resp = dnsmsg.NewReply(query)
 		resp.Rcode = dns.RcodeServerFailure
+		resp.RecursionAvailable = true
 		return resp, nil
 	}
 	resp.ID = query.ID
@@ -264,7 +273,9 @@ func (h *Handler) handleCacheHit(ctx context.Context, query *dns.Msg, qname, qty
 		return nil, nil
 	}
 	entry, refreshTriggered := h.cache.Get(query)
-	if entry == nil {
+	// A whitelisted entry holds an answer the upstreams did not check, and
+	// this name is not whitelisted (any more).
+	if entry == nil || entry.Whitelisted {
 		return nil, nil
 	}
 
@@ -372,7 +383,7 @@ func (h *Handler) prepareClientResponse(query, resp *dns.Msg, transport edns.Tra
 			dnsmsg.StripDNSSEC(resp, dns.RRToType(query.Question[0]))
 		}
 	}
-	edns.DropUnsolicitedECS(query, resp)
+	edns.DropUnsolicited(query, resp)
 	h.edns.PrepareClientResponse(resp, transport, edns.ClientHasEDNS(query), edns.ClientHasPadding(query))
 	resp.Security = do
 }
@@ -415,6 +426,9 @@ type replyInfo struct {
 func (h *Handler) handle(ctx context.Context, query *dns.Msg) (*dns.Msg, replyInfo) {
 	start := time.Now()
 	resp, info, outcome := h.process(ctx, query, start)
+	// NSID substitute (RFC 5001). It answers this client's request only, so
+	// it is added after the answer was cached.
+	h.edns.HandleNSIDSubstitute(query, resp)
 	h.recordQuery(outcome, resp, time.Since(start))
 	return resp, info
 }
@@ -463,8 +477,6 @@ func (h *Handler) process(ctx context.Context, query *dns.Msg, start time.Time) 
 		return sr.resp, sr.info, sr.outcome
 	}
 	if resp != nil {
-		// RFC 5001: inject proxy NSID for substitute mode even on whitelist hits.
-		h.edns.HandleNSIDSubstitute(query, resp)
 		h.applyClientTTLs(query, resp)
 		outcome := stats.OutcomeWhitelistResolved
 		if left > 0 {
@@ -475,7 +487,6 @@ func (h *Handler) process(ctx context.Context, query *dns.Msg, start time.Time) 
 
 	// Step 2: Blacklist check -- block immediately without upstream query
 	if resp := h.handleBlacklistedQuery(ctx, query, qname, qtype); resp != nil {
-		h.edns.HandleNSIDSubstitute(query, resp)
 		return resp, h.blockedInfo(0), stats.OutcomeBlacklisted
 	}
 
@@ -493,6 +504,7 @@ func (h *Handler) process(ctx context.Context, query *dns.Msg, start time.Time) 
 func (h *Handler) answerLocally(ctx context.Context, query *dns.Msg, qname, qtype string) (*dns.Msg, stats.Outcome) {
 	// Step 0: DDR (RFC 9461/9462)
 	if ddrResp := edns.HandleDDR(query, h.cfg); ddrResp != nil {
+		ddrResp.Extra = h.designatedAddrs(ctx, h.cfg.DDR.TargetName())
 		h.logger.Debugf("Query %s %s -> DDR response", qname, qtype)
 		return ddrResp, stats.OutcomeDDR
 	}
@@ -506,8 +518,6 @@ func (h *Handler) answerLocally(ctx context.Context, query *dns.Msg, qname, qtyp
 			z, _ := h.local.Match(query.Question[0].Header().Name)
 			h.logger.Debugf("Query %s %s -> local zone %s: rcode=%s", qname, qtype, z.Name, dns.RcodeToString[resp.Rcode])
 		}
-		// RFC 5001: substitute mode applies to every reply DNSieve makes.
-		h.edns.HandleNSIDSubstitute(query, resp)
 		return resp, stats.OutcomeLocal
 	}
 
@@ -515,10 +525,30 @@ func (h *Handler) answerLocally(ctx context.Context, query *dns.Msg, qname, qtyp
 	// known to be blocked, which the blocking steps answer.
 	if resp := h.minimalANY(ctx, query, qname); resp != nil {
 		h.logger.Debugf("Query %s %s -> minimal ANY answer (RFC 8482)", qname, qtype)
-		h.edns.HandleNSIDSubstitute(query, resp)
 		return resp, stats.OutcomeLocal
 	}
 	return nil, 0
+}
+
+// designatedAddrs returns the A and AAAA answers for name, for the additional
+// section of a DDR answer (RFC 9462 section 4). They are looked up the way a
+// client's query for name is; one that fails or is blocked is left out.
+func (h *Handler) designatedAddrs(ctx context.Context, name string) []dns.RR {
+	var (
+		wg    sync.WaitGroup
+		found [2][]dns.RR
+	)
+	for i, qtype := range []uint16{dns.TypeA, dns.TypeAAAA} {
+		wg.Go(func() {
+			q := dnsutil.SetQuestion(new(dns.Msg), name, qtype)
+			resp, info, _ := h.process(ctx, q, time.Now())
+			if resp != nil && resp.Rcode == dns.RcodeSuccess && !info.blocked {
+				found[i] = resp.Answer
+			}
+		})
+	}
+	wg.Wait()
+	return slices.Concat(found[0], found[1])
 }
 
 // answerFromCache answers query from the cache: as blocked when its name is,
@@ -529,7 +559,6 @@ func (h *Handler) answerFromCache(ctx context.Context, query *dns.Msg, qname, qt
 	// which it is newer than: an answer to that type's lookup would have
 	// removed it only if that type had made the block.
 	if resp, left := h.handleBlockedName(ctx, query, qname, qtype); resp != nil {
-		h.edns.HandleNSIDSubstitute(query, resp)
 		return resp, h.blockedInfo(left), stats.OutcomeNameBlocked
 	}
 
@@ -538,9 +567,6 @@ func (h *Handler) answerFromCache(ctx context.Context, query *dns.Msg, qname, qt
 	if resp == nil {
 		return nil, replyInfo{}, 0
 	}
-	// RFC 5001: inject proxy NSID for substitute mode even on cache hits.
-	// NSID is per-client-request and must not be baked into the cached entry.
-	h.edns.HandleNSIDSubstitute(query, resp)
 	left := cache.TimeLeft(entry)
 	if entry.Blocked {
 		// Already capped at the time left by MakeCachedResponse.
@@ -576,8 +602,8 @@ func (h *Handler) answerFromUpstreams(ctx context.Context, query *dns.Msg, qname
 // stale, an expired entry that may still be served (RFC 8767), or nil, is
 // the fallback: right away when a lookup for it failed within the failure
 // recheck window, or when the upstreams have not answered within the client
-// response timer. That reply, or the one to a lookup turned away, is
-// returned instead of the result. Failed upstreams are left to the caller.
+// response timer. That reply, or the one to a lookup turned away or that has
+// just failed, is returned instead of the result. Failed upstreams are left to the caller.
 func (h *Handler) resolveOrStale(ctx context.Context, query *dns.Msg, qname, qtype string, stale *cache.Entry, deadline time.Time) (fanOut, *earlyReply) {
 	if stale != nil && stale.FailedWithin(h.staleRecheck()) {
 		if sr := h.serveStale(ctx, query, qname, qtype, stale, staleReasonRecheck); sr != nil {
@@ -605,6 +631,9 @@ func (h *Handler) resolveOrStale(ctx context.Context, query *dns.Msg, qname, qty
 	}
 	if errors.Is(o.err, errTurnedAway) {
 		return fanOut{}, h.turnedAwayReply(ctx, query, qname, qtype, stale)
+	}
+	if errors.Is(o.err, errRecentFailure) {
+		return fanOut{}, h.recentFailureReply(ctx, query, qname, qtype, stale, h.resolver.Upstreams())
 	}
 	return o, nil
 }
@@ -640,11 +669,6 @@ func (h *Handler) upstreamsFailedReply(ctx context.Context, query *dns.Msg, qnam
 		ev.DNS.Response = buildResponseInfo(resp)
 		h.logger.LogEvent(logging.LevelWarn, ev)
 	}
-	// RFC 5001: substitute mode applies to every response the proxy
-	// originates, including this one. Every other return path in
-	// HandleQuery does this, and omitting it here made NSID depend on
-	// whether the upstreams happened to answer.
-	h.edns.HandleNSIDSubstitute(query, resp)
 	return resp, replyInfo{}, stats.OutcomeUpstreamFailed
 }
 
@@ -666,8 +690,6 @@ func (h *Handler) upstreamBlockedReply(ctx context.Context, query *dns.Msg, qnam
 		}
 		h.emitBlockedQueryEvent(ctx, query, qname, qtype, o.res, rcode, o.cached, o.shared, resp)
 	}
-	// RFC 5001: after caching, as on every other return path.
-	h.edns.HandleNSIDSubstitute(query, resp)
 	return resp, h.blockedInfo(0), outcome
 }
 
@@ -686,17 +708,10 @@ func (h *Handler) upstreamAnswer(ctx context.Context, query *dns.Msg, qname, qty
 		rcode := dns.RcodeToString[resp.Rcode]
 		h.emitUpstreamQueryEvent(ctx, query, qname, qtype, o.res, rcode, o.cached, o.shared, resp)
 	}
-	// NSID substitute (RFC 5001). It answers this client's request only, so
-	// it is added after the lookup stored the answer: a cached copy would
-	// carry it to clients that never asked, and a later hit would append a
-	// second one.
-	h.edns.HandleNSIDSubstitute(query, resp)
 	resp.ID = query.ID
-	if o.shared {
-		// A shared answer carries the question as the first asker spelled
-		// it; echo this client's, as a cache hit does (MakeCachedResponse).
-		resp.Question = query.Question
-	}
+	// Echo this client's question as it spelled it: a shared answer carries
+	// the first asker's, and an upstream may change the case.
+	resp.Question = query.Question
 	// Set RA (Recursion Available) since we perform recursive resolution for
 	// clients. Required by RFC 1035 s4.1.1 for recursive servers.
 	resp.RecursionAvailable = true
@@ -977,18 +992,17 @@ func (h *Handler) emitUpstreamQueryEvent(ctx context.Context, query *dns.Msg, qn
 // block-consensus. Refreshes share h's upstream lookups with client
 // queries (a refresh joins a client's lookup already in flight for the same
 // name, and client misses join a refresh's) and count in h's statistics.
-func (h *Handler) refreshFunc(timeoutDur time.Duration) func(*dns.Msg) {
-	return newRefresher(h.gate, h.logger, timeoutDur, h.stats).refresh
+func (h *Handler) refreshFunc() func(*dns.Msg) {
+	return newRefresher(h.gate, h.logger, h.stats).refresh
 }
 
 // newRefresher returns a refresher sending its lookups through gate.
 // st may be nil.
-func newRefresher(gate *upstreamGate, logger *logging.Logger, timeoutDur time.Duration, st *stats.Collector) *refresher {
+func newRefresher(gate *upstreamGate, logger *logging.Logger, st *stats.Collector) *refresher {
 	return &refresher{
-		gate:    gate,
-		stats:   st,
-		logger:  logger,
-		timeout: timeoutDur,
+		gate:   gate,
+		stats:  st,
+		logger: logger,
 	}
 }
 
@@ -996,10 +1010,9 @@ func newRefresher(gate *upstreamGate, logger *logging.Logger, timeoutDur time.Du
 // cache and EDNS middleware are the gate's, and the gate's lookups store
 // their own results.
 type refresher struct {
-	gate    *upstreamGate
-	stats   *stats.Collector
-	logger  *logging.Logger
-	timeout time.Duration
+	gate   *upstreamGate
+	stats  *stats.Collector
+	logger *logging.Logger
 }
 
 // refresh re-resolves query and stores the result in the cache.
@@ -1007,14 +1020,12 @@ func (r *refresher) refresh(query *dns.Msg) {
 	qname, qtype := refreshQueryInfo(query)
 	r.logger.Debugf("Cache background-refresh started: %s %s", qname, qtype)
 
-	refreshCtx, refreshCancel := context.WithTimeout(context.Background(), r.timeout)
-	defer refreshCancel()
-
+	ctx := context.Background() // the lookups have their own timeout
 	if r.gate.wlResolver != nil && r.gate.wlResolver.IsWhitelisted(qname) {
-		r.refreshWhitelisted(refreshCtx, query, qname, qtype)
+		r.refreshWhitelisted(ctx, query, qname, qtype)
 		return
 	}
-	r.refreshFanOut(refreshCtx, query, qname, qtype)
+	r.refreshFanOut(ctx, query, qname, qtype)
 }
 
 // refreshWhitelisted refreshes a whitelisted entry via the whitelist resolver.
@@ -1244,8 +1255,7 @@ func RunContext(ctx context.Context, cfg *config.Config, logger *logging.Logger)
 
 	// Set up background cache refresh when renew_percent > 0.
 	if cfg.Cache.Enabled && cfg.Cache.RenewPercent > 0 {
-		timeoutDur := time.Duration(cfg.UpstreamSettings.TimeoutMS) * time.Millisecond
-		c.SetRefreshFunc(handler.refreshFunc(timeoutDur))
+		c.SetRefreshFunc(handler.refreshFunc())
 	}
 
 	// When the whitelist hot-reloads, invalidate cache entries whose whitelist

@@ -77,7 +77,8 @@ func (h *winSvcHandler) Execute(_ []string, r <-chan svc.ChangeRequest, status c
 	}
 
 	logStartupInfo(cfg, logr)
-	speed.RunStartupTest(cfg, logr)
+	stopTest := speed.StartStartupTest(cfg, logr)
+	defer stopTest()
 
 	// Start server asynchronously so we can handle SCM stop requests while it
 	// runs.

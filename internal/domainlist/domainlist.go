@@ -58,7 +58,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"golang.org/x/net/idna"
+	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 )
 
 // Mode controls which AdGuard-style rule prefixes are recognised when
@@ -123,10 +123,9 @@ func (s *DomainSet) Contains(domain string) bool {
 	// hand this method whatever the wire carried. A client may send Unicode
 	// labels verbatim, and the cache-invalidation predicate passes the raw
 	// cache-key name, so without the same conversion an IDN entry would never
-	// match. Pure-ASCII names skip the conversion: toASCII returns them
-	// unchanged, and it is measurably expensive on a per-query path.
-	if hasNonASCII(d) {
-		d = toASCII(d)
+	// match. Pure-ASCII names need no conversion.
+	if dnsmsg.HasNonASCII(d) {
+		d = dnsmsg.ToASCII(d)
 	}
 
 	// Check exact match
@@ -143,32 +142,11 @@ func (s *DomainSet) matchWildcard(d string) bool {
 	return domainMatchesWildcard(d, s.wildcard)
 }
 
-// hasNonASCII reports whether s contains any byte outside the ASCII range,
-// which is the only case where IDN conversion can change the name.
-func hasNonASCII(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if s[i] >= 0x80 {
-			return true
-		}
-	}
-	return false
-}
-
 // normalize lowercases a domain and strips the trailing dot.
 func normalize(domain string) string {
 	d := strings.TrimSpace(strings.ToLower(domain))
 	d = strings.TrimSuffix(d, ".")
 	return d
-}
-
-// toASCII converts a domain that may contain Unicode to punycode (ACE form).
-// If conversion fails, the input is returned as-is.
-func toASCII(domain string) string {
-	ace, err := idna.Lookup.ToASCII(domain)
-	if err != nil {
-		return domain
-	}
-	return ace
 }
 
 // ParseReader reads domain entries from r and returns a DomainSet.
@@ -193,76 +171,53 @@ func ParseReader(r io.Reader, mode Mode) (*DomainSet, error) {
 	}, nil
 }
 
-// extractDomain parses a single line and returns the domain entry to store,
-// or an empty string when the line should not produce an entry.
-//
-// Mode-specific AdGuard rule handling:
-//   - ModeBlock: "||domain^" is valid. "@@" lines are silently skipped
-//     (return "", not counted as invalid).
-//   - ModeAllow: "@@||domain^" is valid. Plain "||" lines are silently
-//     skipped (return "", not counted as invalid).
+// extractDomains parses a single line, appends the domain entries it holds to
+// dst and returns the result. invalid reports that the line, or a name on it,
+// is malformed. A line with neither is silently skipped, so that a file
+// shared between a blocklist and an allowlist gives no spurious warnings:
+//   - ModeBlock: "||domain^" is valid. "@@" lines are skipped.
+//   - ModeAllow: "@@||domain^" is valid. Other "@@" lines and "||" lines are
+//     skipped.
 //
 // Everything after ^ in an AdGuard rule is a rule modifier and is ignored.
-// The returned value has already passed isValidDomain.
-func extractDomain(line string, mode Mode) string {
-	// Handle @@ prefix (AdGuard exception/allowlist marker).
+// The returned values have already passed isValidDomain.
+func extractDomains(dst []string, line string, mode Mode) (domains []string, invalid bool) {
+	rule, isRule := "", false
 	if strings.HasPrefix(line, "@@") {
-		if mode == ModeAllow && strings.HasPrefix(line, "@@||") {
-			// "@@||domain^" is valid in an allowlist.
-			d := parseAdblockDomain(line[4:])
-			if d == "" || !isValidDomain(d) {
-				return ""
-			}
-			return "*." + d
+		if rule, isRule = strings.CutPrefix(line, "@@||"); !isRule || mode != ModeAllow {
+			return dst, false
 		}
-		// Any other @@ line: silently skip in both modes. Return "" without
-		// incrementing the invalid counter so that a file shared between a
-		// blocklist and an allowlist does not produce spurious warnings.
-		return ""
+	} else if rule, isRule = strings.CutPrefix(line, "||"); isRule && mode == ModeAllow {
+		return dst, false
 	}
-
-	// Handle || prefix (AdGuard block rule marker).
-	if strings.HasPrefix(line, "||") {
-		if mode == ModeAllow {
-			// "||domain^" is a blocking rule; silently skip it in an allowlist.
-			return ""
-		}
-		// ModeBlock: "||domain^[options]" -- strip options, extract domain.
-		d := parseAdblockDomain(line[2:])
+	if isRule {
+		d := parseAdblockDomain(rule)
 		if d == "" || !isValidDomain(d) {
-			return ""
+			return dst, true
 		}
-		return "*." + d
+		return append(dst, "*."+d), false
 	}
 
 	// Handle inline comments (# after domain)
 	if idx := strings.IndexByte(line, '#'); idx > 0 {
-		line = strings.TrimSpace(line[:idx])
-		if line == "" {
-			return ""
-		}
+		line = line[:idx]
 	}
 
-	// Hosts-file format: "0.0.0.0 domain" or "127.0.0.1 domain"
 	fields := strings.Fields(line)
 	if len(fields) >= 2 && isHostsPrefix(fields[0]) {
-		d := fields[1]
-		if !isValidDomain(d) {
-			return ""
-		}
-		return d
+		// Hosts-file format: "0.0.0.0 domain [domain ...]"
+		fields = fields[1:]
+	} else if len(fields) != 1 {
+		return dst, true
 	}
-
-	// Plain domain format (single field)
-	if len(fields) == 1 {
-		if !isValidDomain(fields[0]) {
-			return ""
+	for _, d := range fields {
+		if isValidDomain(d) {
+			dst = append(dst, d)
+		} else {
+			invalid = true
 		}
-		return fields[0]
 	}
-
-	// Unknown format - skip
-	return ""
+	return dst, invalid
 }
 
 // parseAdblockDomain extracts the domain from the part after "||" in an
@@ -349,7 +304,7 @@ func addEntry(entry string, exact, wildcard map[string]struct{}, dedup *int) boo
 	if strings.HasPrefix(entry, "*.") {
 		base := entry[2:]
 		base = normalize(base)
-		base = toASCII(base)
+		base = dnsmsg.ToASCII(base)
 		if base == "" || !strings.Contains(base, ".") {
 			return false
 		}
@@ -375,7 +330,7 @@ func addEntry(entry string, exact, wildcard map[string]struct{}, dedup *int) boo
 
 	// Exact match entry.
 	d := normalize(entry)
-	d = toASCII(d)
+	d = dnsmsg.ToASCII(d)
 	if d == "" {
 		return false
 	}
@@ -759,6 +714,7 @@ func loadFile(path string, mode Mode, exact, wildcard map[string]struct{}, logDe
 func parseLines(r io.Reader, mode Mode, exact, wildcard map[string]struct{}, onInvalid func(lineNum int, line string)) (invalid, dedup int, err error) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, scannerBufSize), scannerBufSize)
+	var domains []string
 	lineNum := 0
 	for scanner.Scan() {
 		lineNum++
@@ -771,65 +727,20 @@ func parseLines(r io.Reader, mode Mode, exact, wildcard map[string]struct{}, onI
 			continue
 		}
 
-		domain := extractDomain(line, mode)
-		if domain == "" {
-			// extractDomain returns "" for two reasons:
-			// 1. Silently skipped lines (@@... in ModeBlock, ||... in ModeAllow)
-			//    -- these are not invalid, so we only count truly unrecognised
-			//    lines as invalid.
-			// 2. Genuinely unrecognised/malformed lines.
-			//
-			// To distinguish them without adding a second return value, check
-			// the prefix: if the line starts with @@ or (in ModeAllow) ||, it
-			// was silently skipped.
-			if isSilentlySkipped(line, mode) {
-				continue
-			}
+		var bad bool
+		domains, bad = extractDomains(domains[:0], line, mode)
+		if bad {
 			invalid++
 			if onInvalid != nil {
 				onInvalid(lineNum, line)
 			}
-			continue
 		}
-
-		addEntry(domain, exact, wildcard, &dedup)
+		for _, d := range domains {
+			addEntry(d, exact, wildcard, &dedup)
+		}
 	}
 
 	return invalid, dedup, scanner.Err()
-}
-
-// isSilentlySkipped reports whether a line that produced no domain from
-// extractDomain should be considered a silent skip (not an invalid entry).
-//
-// Silent-skip rules:
-//   - ModeBlock: any line beginning with "@@" is an allowlist rule; skip it
-//     without warning so the same file can be referenced by both modes.
-//   - ModeAllow: any line beginning with "||" (but NOT "@@||") is a blocking
-//     rule; skip it without warning for the same reason.
-//   - ModeAllow: a line beginning with "@@" but NOT "@@||" is an unrecognised
-//     @@ format; skip it silently.
-//   - ModeAllow, "@@||...": extractDomain validates the domain and returns ""
-//     only when the domain is malformed. That IS a genuinely invalid entry and
-//     must NOT be silently skipped so the user sees a warning.
-func isSilentlySkipped(line string, mode Mode) bool {
-	if strings.HasPrefix(line, "@@") {
-		if mode == ModeAllow && strings.HasPrefix(line, "@@||") {
-			// "@@||" is the valid allowlist prefix in ModeAllow. If
-			// extractDomain returned "" for it the domain part was malformed
-			// (e.g. "@@||bad!domain^"). Count it as invalid so the user is
-			// warned, rather than hiding the typo.
-			return false
-		}
-		// All other @@ lines (ModeBlock: any @@; ModeAllow: @@ without ||)
-		// are silently skipped because they belong to the other mode or are
-		// an unrecognised @@ variant.
-		return true
-	}
-	if mode == ModeAllow && strings.HasPrefix(line, "||") {
-		// "||domain^" is a blocking rule; silently skipped in allowlists.
-		return true
-	}
-	return false
 }
 
 // expandGlobs takes a list of glob patterns and returns all matching file

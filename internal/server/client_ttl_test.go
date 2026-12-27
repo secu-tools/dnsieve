@@ -179,8 +179,9 @@ func TestClientTTL_NegativeMinimumZeroLeavesSOA(t *testing.T) {
 	query := makeQuery("missing.example.com", dns.TypeA)
 	h, _ := newTTLTestHandler(t, func(c *config.Config) { c.Cache.NegativeMinTTL = 0 }, negativeAnswer(query, dns.RcodeNameError, 45, 30))
 	soa := soaOf(t, h.HandleQuery(context.Background(), query))
-	if soa.Hdr.TTL != 45 || soa.Minttl != 30 {
-		t.Errorf("SOA TTL=%d MINIMUM=%d, want 45/30", soa.Hdr.TTL, soa.Minttl)
+	// RFC 2308 section 5: the TTL is the lesser of the two.
+	if soa.Hdr.TTL != 30 || soa.Minttl != 30 {
+		t.Errorf("SOA TTL=%d MINIMUM=%d, want 30/30", soa.Hdr.TTL, soa.Minttl)
 	}
 }
 

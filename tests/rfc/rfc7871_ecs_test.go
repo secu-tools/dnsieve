@@ -6,104 +6,83 @@
 package rfc
 
 import (
-	"context"
 	"net/netip"
 	"testing"
-	"time"
 
 	"codeberg.org/miekg/dns"
+
+	"github.com/secu-tools/dnsieve/internal/config"
 )
 
 // -- RFC 7871: EDNS Client Subnet --
 
-// ecsTestPrefix is a routable /24 (Google's own 8.8.4.0/24). Google Public
-// DNS answers REFUSED to ECS carrying a non-public prefix: private, CGNAT,
-// loopback, link-local and the RFC 5737 documentation ranges such as
-// 203.0.113.0/24, so a documentation prefix made these tests fail everywhere.
-const ecsTestPrefix = "8.8.4.0"
-
-// TestRFC7871_ECS_PresentInResponse tests that ECS-capable servers include
-// SUBNET in their response when we send an ECS query.
-func TestRFC7871_ECS_PresentInResponse(t *testing.T) {
-	query := makeQuery("example.com.", dns.TypeA)
-	query.UDPSize = 4096
-
-	// Add ECS option with /24 prefix
-	ecs := &dns.SUBNET{
-		Family:  1,
-		Netmask: 24,
-		Scope:   0,
-		Address: netip.MustParseAddr(ecsTestPrefix),
+func ecs(addr string, source, scope uint8) *dns.SUBNET {
+	a := netip.MustParseAddr(addr)
+	family := uint16(1)
+	if a.Is6() {
+		family = 2
 	}
-	query.Pseudo = append(query.Pseudo, ecs)
+	return &dns.SUBNET{Family: family, Netmask: source, Scope: scope, Address: a}
+}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	resp, _, err := new(dns.Client).Exchange(ctx, query, "udp", "8.8.8.8:53")
-	if err != nil {
-		t.Fatalf("ECS query: %v", err)
-	}
-
-	if resp.Rcode != dns.RcodeSuccess {
-		t.Errorf("rcode = %s", dns.RcodeToString[resp.Rcode])
-	}
-
-	// Check if ECS is in the response
-	foundECS := false
-	for _, rr := range resp.Pseudo {
-		if _, ok := rr.(*dns.SUBNET); ok {
-			foundECS = true
-			t.Logf("RFC 7871: server returned ECS scope in response")
-			break
-		}
-	}
-	if !foundECS {
-		t.Log("RFC 7871: server did not return ECS in response (some servers opt out)")
+// TestRFC7871_ClientSubnet: what each mode sends upstream for a client's
+// option, and whether the reply carries one. A query's SCOPE is 0 and its
+// address has no bits beyond SOURCE (section 6).
+func TestRFC7871_ClientSubnet(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		cfg    config.ECSConfig
+		client *dns.SUBNET
+		want   *dns.SUBNET // nil: no option upstream
+		echo   bool
+	}{
+		{"strip", config.ECSConfig{Mode: "strip"}, ecs("8.8.4.0", 24, 0), nil, false},
+		{"forward", config.ECSConfig{Mode: "forward"}, ecs("8.8.4.0", 24, 0), ecs("8.8.4.0", 24, 0), true},
+		{"forward IPv6", config.ECSConfig{Mode: "forward"}, ecs("2001:4860::", 32, 0), ecs("2001:4860::", 32, 0), true},
+		{"forward, no option", config.ECSConfig{Mode: "forward"}, nil, nil, false},
+		{"substitute", config.ECSConfig{Mode: "substitute", Subnet: "8.8.8.0/24"}, ecs("8.8.4.0", 24, 0), ecs("8.8.8.0", 24, 0), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			addr, up := startProxy(t, func(q *dns.Msg, network string) *dns.Msg {
+				resp := answers(hostA)(q, network)
+				if o := option[*dns.SUBNET](q); o != nil {
+					resp.Pseudo = append(resp.Pseudo, &dns.SUBNET{Family: o.Family, Netmask: o.Netmask, Scope: o.Netmask, Address: o.Address})
+				}
+				return resp
+			}, func(c *config.Config) { c.Privacy.ECS = tc.cfg })
+			q := ednsQuery("host.example.", dns.TypeA)
+			if tc.client != nil {
+				q.Pseudo = append(q.Pseudo, tc.client)
+			}
+			m := exchange(t, "udp", addr, q)
+			wantAnswer(t, m, hostA)
+			got := option[*dns.SUBNET](lastQuery(t, up).Msg)
+			switch {
+			case tc.want == nil && got != nil:
+				t.Errorf("upstream query carries %v, want no option", got)
+			case tc.want != nil && (got == nil || got.Address != tc.want.Address || got.Netmask != tc.want.Netmask || got.Scope != 0):
+				t.Errorf("upstream query carries %v, want %v", got, tc.want)
+			}
+			o := option[*dns.SUBNET](m)
+			if (o != nil) != tc.echo {
+				t.Errorf("reply carries %v, want an option: %v", o, tc.echo)
+			}
+			if o != nil && (o.Address != tc.client.Address || o.Netmask != tc.client.Netmask || o.Scope != tc.client.Netmask) {
+				t.Errorf("reply carries %v, want the client's subnet with the upstream's scope", o)
+			}
+		})
 	}
 }
 
-// TestRFC7871_ECS_WithoutSubnet tests that queries without ECS still work.
-func TestRFC7871_ECS_WithoutSubnet(t *testing.T) {
-	query := makeQuery("example.com.", dns.TypeA)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	resp, _, err := new(dns.Client).Exchange(ctx, query, "udp", "8.8.8.8:53")
-	if err != nil {
-		t.Fatalf("query: %v", err)
+// TestRFC7871_S7_3_CachedPerSubnet: an answer tailored to one subnet is not
+// given to a client of another.
+func TestRFC7871_S7_3_CachedPerSubnet(t *testing.T) {
+	t.Parallel()
+	addr, up := startProxy(t, answers(hostA), func(c *config.Config) { c.Privacy.ECS.Mode = "forward" })
+	for _, subnet := range []string{"8.8.4.0", "8.8.8.0", "8.8.4.0"} {
+		exchange(t, "udp", addr, ednsQuery("host.example.", dns.TypeA, ecs(subnet, 24, 0)))
 	}
-
-	if resp.Rcode != dns.RcodeSuccess {
-		t.Errorf("rcode = %s", dns.RcodeToString[resp.Rcode])
-	}
-	t.Log("RFC 7871: query without ECS successful")
-}
-
-// TestRFC7871_ECS_ScopeZeroOnQuery verifies that SOURCE PREFIX-LENGTH is
-// non-zero and SCOPE PREFIX-LENGTH is zero in the client's query.
-func TestRFC7871_ECS_ScopeZeroOnQuery(t *testing.T) {
-	query := makeQuery("example.com.", dns.TypeA)
-	query.UDPSize = 4096
-
-	ecs := &dns.SUBNET{
-		Family:  1,
-		Netmask: 24,
-		Scope:   0, // RFC 7871 s6: SCOPE must be 0 in queries
-		Address: netip.MustParseAddr(ecsTestPrefix),
-	}
-	query.Pseudo = append(query.Pseudo, ecs)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	resp, _, err := new(dns.Client).Exchange(ctx, query, "udp", "8.8.8.8:53")
-	if err != nil {
-		t.Fatalf("ECS query: %v", err)
-	}
-
-	if resp.Rcode != dns.RcodeSuccess {
-		t.Errorf("rcode = %s", dns.RcodeToString[resp.Rcode])
-	}
+	wantCalls(t, up, 2)
 }

@@ -149,6 +149,23 @@ func TestNSIDSubstitute_OnUpstreamBlockedReply(t *testing.T) {
 	}
 }
 
+// cookieClient answers with the query's client cookie and a server cookie.
+type cookieClient struct{ mockUpstreamClient }
+
+func (c *cookieClient) Query(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
+	resp, err := c.mockUpstreamClient.Query(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	resp = resp.Copy()
+	for _, rr := range q.Pseudo {
+		if sent, ok := rr.(*dns.COOKIE); ok {
+			resp.Pseudo = append(resp.Pseudo, &dns.COOKIE{Cookie: sent.Cookie[:16] + "8899aabbccddeeff"})
+		}
+	}
+	return resp, nil
+}
+
 // TestMakeRefreshFunc_SanitizesUpstreamOptions pins that a background refresh
 // stores what a live answer would: hop-by-hop options (cookie, padding,
 // keepalive) and policy-stripped NSID never reach the cache.
@@ -157,7 +174,6 @@ func TestMakeRefreshFunc_SanitizesUpstreamOptions(t *testing.T) {
 	up := makeNormalResp(q)
 	up.UDPSize = 1232
 	up.Pseudo = append(up.Pseudo,
-		&dns.COOKIE{Cookie: "0011223344556677" + "8899aabbccddeeff"},
 		&dns.PADDING{Padding: "0000"},
 		&dns.TCPKEEPALIVE{Timeout: 100},
 		&dns.NSID{Nsid: "6162"},
@@ -166,7 +182,7 @@ func TestMakeRefreshFunc_SanitizesUpstreamOptions(t *testing.T) {
 	cfg := config.DefaultConfig() // NSID mode "strip"
 	cfg.Cache.Enabled = true
 	logger := logging.NewStdoutOnly(logging.DefaultConfig(), "test")
-	resolver := upstream.NewResolverFromClients([]upstream.Client{&mockUpstreamClient{name: "u", response: up}}, time.Second, logger)
+	resolver := upstream.NewResolverFromClients([]upstream.Client{&cookieClient{mockUpstreamClient{name: "u", response: up}}}, time.Second, logger)
 	c := cache.New(100, 3600, 5, 0)
 
 	makeRefreshFunc(resolver, nil, c, cfg, logger, 2*time.Second)(q)

@@ -7,6 +7,12 @@ run-name: ${{ github.workflow }} - ${{ contains(github.event.head_commit.message
 on:
   push:
     branches: [main, master, dev]
+    # A change to documentation alone needs no run.
+    paths-ignore:
+      - "*.md"
+      - "docs/**"
+      - "LICENSE"
+      - "THIRD_PARTY_NOTICES"
   workflow_dispatch:
 
 permissions:

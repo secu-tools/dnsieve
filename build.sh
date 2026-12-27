@@ -115,14 +115,14 @@ Targets:
   -native                    this host's platform and architecture only
 
 Actions:
-  -test          unit tests + fuzz seed corpus
-  -integration   integration tests
-  -teste2e       end-to-end tests
-  -testsmoke     smoke tests
+  -test          unit tests, fuzz seeds included
+  -integration   integration tests (needs network)
+  -teste2e       end-to-end tests (needs network)
+  -testsmoke     smoke tests (needs network)
   -testscripts   the build scripts, against a copy of the tree
   -testproviders live upstream provider tests (needs network)
   -testrfc       RFC compliance tests
-  -testall       every suite above except -testproviders and -testrfc
+  -testall       every suite above except -testproviders (needs network)
   -coverage      unit tests with an HTML coverage report
   -clean         remove build artifacts
   -deb -rpm      package linux builds (combine with -linux or -all)
@@ -202,8 +202,7 @@ run_single() {
 
 if $RUN_TEST; then
   test_tmp_enter
-  run_suite "[1/2] Unit tests" go test -count=1 ./...
-  run_suite "[2/2] Fuzz seed corpus" go test -count=1 -run '^Fuzz' ./internal/...
+  run_suite "Unit tests" go test -count=1 ./...
   echo ""
   echo "All tests passed."
   exit 0
@@ -225,10 +224,10 @@ if $RUN_SCRIPTS; then
 fi
 
 if $RUN_TESTALL; then
-  echo "Running full suite: unit -> fuzz -> integration -> smoke -> e2e -> build scripts..."
+  echo "Running full suite: unit -> RFC -> integration -> smoke -> e2e -> build scripts..."
   test_tmp_enter
   run_suite "[1/6] Unit tests" go test -count=1 ./...
-  run_suite "[2/6] Fuzz seed corpus" go test -count=1 -run '^Fuzz' ./internal/...
+  run_suite "[2/6] RFC tests" go test -tags rfc -count=1 -timeout 600s ./tests/rfc/
   run_suite "[3/6] Integration tests" go test -tags integration -count=1 -timeout 120s ./tests/integration/
   run_suite "[4/6] Smoke tests" go test -buildvcs=false -tags smoke -count=1 -timeout 300s ./tests/smoke/
   run_suite "[5/6] E2E tests" go test -tags e2e -count=1 -timeout 600s ./tests/e2e/
@@ -236,9 +235,9 @@ if $RUN_TESTALL; then
   # Outside the temp folder, as for -testscripts, and last because it is by far
   # the slowest.
   #
-  # -testproviders and -testrfc are left out on purpose: both query live
-  # upstream resolvers over the network, so they fail wherever outbound DNS is
-  # filtered. -testall gates the release, and must not depend on that.
+  # -testproviders is left out on purpose: it fails when a provider changes what
+  # it blocks, which says nothing about this code. The integration, smoke and e2e
+  # suites do ask public resolvers, so -testall needs internet access too.
   run_suite "[6/6] Build script tests" go test -tags scripts -count=1 -timeout 900s ./tests/scripts/
   echo ""
   echo "Full test suite passed."

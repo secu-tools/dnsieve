@@ -906,7 +906,7 @@ The following formats are accepted in **both** blocklists and allowlists:
 |--------|-------------|----------|
 | **Plain domain** | `example.com` | Exact match only -- subdomains are NOT matched |
 | **Wildcard domain** | `*.example.com` | Matches `example.com` AND all subdomains |
-| **Hosts-file** | `0.0.0.0 example.com` | Exact match; IP address prefix (`0.0.0.0`, `127.0.0.1`, `::1`, `::`) is ignored |
+| **Hosts-file** | `0.0.0.0 example.com` | Exact match, for every name on the line; IP address prefix (`0.0.0.0`, `127.0.0.1`, `::1`, `::`) is ignored |
 
 In addition, **AdGuard-style rules** use mode-specific prefixes:
 
@@ -1222,13 +1222,25 @@ protocols by querying `_dns.resolver.arpa.` for SVCB records.
 ```toml
 [ddr]
 enabled = false             # Enable DDR SVCB responses
+hostname = ""               # Name of this server, e.g. "dns.example.com"
 ```
 
 When enabled, queries for `_dns.resolver.arpa. SVCB` are answered locally
 with SVCB records advertising the proxy's enabled encrypted listeners
-(DoT and/or DoH). With neither listener enabled there is nothing to
-advertise; the query, like every other query under `resolver.arpa`, is
-answered by the [local zones](#local-zones) with NODATA (RFC 9462 s4).
+(DoT and/or DoH) under `hostname`, along with its A and AAAA records.
+
+- `hostname` is required: RFC 9462 s4 does not allow an answer without a
+  name. `enabled = true` without it logs a warning and advertises nothing.
+- `hostname` must resolve, through DNSieve, to the address clients use for
+  DNSieve. A name in a [local zone](#local-zones), such as `dns.home.arpa`,
+  does not.
+- Clients check that the certificate in `[downstream.tls]` is trusted and
+  lists that IP address (RFC 9462 s4.2). For a private address, some clients
+  connect without this check (s4.3).
+
+With no `hostname` or no encrypted listener there is nothing to advertise;
+the query, like every other query under `resolver.arpa`, is answered by the
+[local zones](#local-zones) with NODATA (RFC 9462 s4).
 
 ## Cache
 
@@ -1249,6 +1261,7 @@ stale_max_age = 86400      # keep expired answers this long (seconds)
 stale_ttl = 30             # TTL of records in a stale answer (seconds)
 stale_recheck = 30         # after a failure, serve stale this long before retrying
 stale_client_timeout_ms = 1800 # serve stale if upstreams have not answered by then
+failure_ttl = 2            # do not repeat a failed lookup for this long (seconds)
 ```
 
 | Option | Description |
@@ -1256,9 +1269,9 @@ stale_client_timeout_ms = 1800 # serve stale if upstreams have not answered by t
 | `enabled` | Enable or disable the in-memory response cache. Default: `true`. |
 | `max_entries` | Maximum number of cached entries. When full, an expired or rarely used entry is removed, so names clients keep asking for stay cached whatever their TTL (see [caching.md](caching.md#eviction-policy)). |
 | `max_entry_bytes` | Largest answer cached, in wire bytes. A larger one is still sent to the client, just not kept. Ordinary answers are a few hundred bytes. `0` = no cap. Default: 16384. |
-| `max_bytes` | Total size of the cached answers, in wire bytes. When it is reached, entries are evicted (expired ones first) until the cache fits, so memory stays bounded even if someone fills the cache with very large answers. `0` = automatic: `max_entries` x 4096 (40 MB at 10,000 entries). Default: 0. |
+| `max_bytes` | Total size of the cached answers, in wire bytes. When it is reached, entries are evicted (expired ones first) until the cache fits, so memory stays bounded even if someone fills the cache with very large answers. A single answer is kept even if it is larger than this; `max_entry_bytes` caps one answer. `0` = automatic: `max_entries` x 4096 (40 MB at 10,000 entries). Default: 0. |
 | `blocked_ttl` | How long a blocked reply is cached. `0` = not cached. Default: 86400. |
-| `min_ttl` | Minimum time an answer is cached, so short CDN TTLs do not cause constant upstream queries. `0` = no minimum. Default: 60. |
+| `min_ttl` | Minimum time an answer is cached, so short CDN TTLs do not cause constant upstream queries. It applies to a TTL of 0 too. `0` = no minimum, and an answer with a TTL of 0 is not cached. Default: 60. |
 | `client_min_ttl` | Minimum record TTL sent to clients. Raise it to cut client re-queries. `0` = upstream TTLs as-is. Default: 0. |
 | `client_blocked_ttl` | TTL clients get for a blocked reply. Default: 86400. |
 | `negative_min_ttl` | Minimum time clients cache "does not exist" answers. `0` = as the domain owner set it. Default: 600. |
@@ -1266,8 +1279,9 @@ stale_client_timeout_ms = 1800 # serve stale if upstreams have not answered by t
 | `serve_stale` | Serve-stale (RFC 8767): keep expired answers and serve them, marked with Extended DNS Error 3 (or 19 for NXDOMAIN), when the upstreams fail or are slow. `false` gives SERVFAIL instead. Default: `true`. |
 | `stale_max_age` | How long an expired answer is kept for serve-stale (RFC 8767 maximum stale timer), 1-604800 seconds. Default: 86400. |
 | `stale_ttl` | TTL of every record in a stale answer, 1-3600 seconds. RFC 8767 requires more than 0 and recommends 30. Default: 30. |
-| `stale_recheck` | After a failed lookup, how long the stale answer is served without asking the upstreams again (RFC 8767 failure recheck timer), 1-300 seconds. Below 30 gives a warning. Default: 30. |
+| `stale_recheck` | After a failed lookup, how long the stale answer is served without asking the upstreams again (RFC 8767 failure recheck timer), 1-300 seconds. Also the wait before an unsuccessful background refresh is repeated, and the most `failure_ttl` grows to. Below 30 gives a warning. Default: 30. |
 | `stale_client_timeout_ms` | If the upstreams have not answered within this time and an expired answer exists, the client gets the stale answer and the lookup carries on in the background (RFC 8767 client response timer). `0` = off: the client waits for the upstreams. Should be below `upstream_settings.timeout_ms`. Default: 1800, or off when `timeout_ms` is not above that. |
+| `failure_ttl` | After a lookup no upstream answered, how long the same query gets SERVFAIL (or a stale answer) without asking them again (RFC 9520), 1-300 seconds. Doubles with each failure in a row, up to `stale_recheck`. Default: 2. |
 
 For detailed behavior -- TTL adjustment on serve, eviction algorithm, background
 refresh paths (including how whitelisted entries are refreshed), serve-stale,

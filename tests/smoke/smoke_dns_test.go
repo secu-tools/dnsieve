@@ -7,13 +7,16 @@ package smoke_test
 
 import (
 	"fmt"
+	"net/netip"
 	"os"
 	"os/exec"
 	"testing"
 	"time"
 
 	"codeberg.org/miekg/dns"
+	"codeberg.org/miekg/dns/rdata"
 
+	"github.com/secu-tools/dnsieve/internal/dnsmsg"
 	"github.com/secu-tools/dnsieve/internal/testutil"
 )
 
@@ -91,50 +94,75 @@ func TestSmoke_PlainDNS_NXDOMAIN(t *testing.T) {
 	t.Logf("NXDOMAIN: rcode=%s", dns.RcodeToString[resp.Rcode])
 }
 
-// TestSmoke_Cache_HitIsFast verifies that a second identical query is
-// noticeably faster than the first, indicating the cache is working.
-func TestSmoke_Cache_HitIsFast(t *testing.T) {
+// TestSmoke_Cache_Hit verifies that the binary answers repeated queries from
+// its cache: a local upstream is asked for the name once.
+func TestSmoke_Cache_Hit(t *testing.T) {
+	const name = "cached.example."
+	up := testutil.StartUpstream(t, func(q *dns.Msg, _ string) *dns.Msg {
+		resp := dnsmsg.NewReply(q)
+		resp.Answer = []dns.RR{&dns.A{
+			Hdr: dns.Header{Name: q.Question[0].Header().Name, Class: dns.ClassINET, TTL: 300},
+			A:   rdata.A{Addr: netip.MustParseAddr("192.0.2.1")},
+		}}
+		return resp
+	})
 	dir := smokeTempDir(t)
 	port := findFreePort(t)
-	cfgPath := writeConfig(t, dir, minimalConfig(port))
-	startBinary(t, cfgPath, port)
+	launch(t, dir, writeConfig(t, dir, localConfig(port, up.Addr))).wantLocalhost(t, port)
 
-	resp1 := queryUDP(t, port, "example.com", dns.TypeA)
-	if resp1.Rcode != dns.RcodeSuccess {
-		t.Fatalf("first query: rcode=%s", dns.RcodeToString[resp1.Rcode])
+	for range 3 {
+		if resp := queryUDP(t, port, name, dns.TypeA); resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 1 {
+			t.Fatalf("rcode=%s answers=%d", dns.RcodeToString[resp.Rcode], len(resp.Answer))
+		}
 	}
-
-	start := time.Now()
-	resp2 := queryUDP(t, port, "example.com", dns.TypeA)
-	elapsed := time.Since(start)
-	if resp2.Rcode != dns.RcodeSuccess {
-		t.Fatalf("second query: rcode=%s", dns.RcodeToString[resp2.Rcode])
+	asked := 0 // the startup speed test asks for other names
+	for _, q := range up.Queries() {
+		if q.Msg.Question[0].Header().Name == name {
+			asked++
+		}
 	}
-	t.Logf("cache round-trip: %v (answers=%d)", elapsed, len(resp2.Answer))
+	if asked != 1 {
+		t.Errorf("the upstream was asked %d times, want 1", asked)
+	}
 }
 
-// TestSmoke_MultipleQueryTypes verifies that common record types all resolve
-// without errors through the binary.
+// TestSmoke_MultipleQueryTypes verifies that the binary passes on the records
+// of common types, for each type its own.
 func TestSmoke_MultipleQueryTypes(t *testing.T) {
+	const name = "types.example."
+	records := map[uint16]string{
+		dns.TypeA:    "192.0.2.1",
+		dns.TypeAAAA: "2001:db8::1",
+		dns.TypeMX:   "10 mail.example.",
+		dns.TypeNS:   "ns1.example.",
+	}
+	up := testutil.StartUpstream(t, func(q *dns.Msg, _ string) *dns.Msg {
+		resp := dnsmsg.NewReply(q)
+		qtype := dns.RRToType(q.Question[0])
+		if data, ok := records[qtype]; ok {
+			rr, err := dns.New(q.Question[0].Header().Name + " 300 IN " + dns.TypeToString[qtype] + " " + data)
+			if err != nil {
+				t.Errorf("upstream record: %v", err)
+				return resp
+			}
+			resp.Answer = []dns.RR{rr}
+		}
+		return resp
+	})
 	dir := smokeTempDir(t)
 	port := findFreePort(t)
-	cfgPath := writeConfig(t, dir, minimalConfig(port))
-	startBinary(t, cfgPath, port)
+	launch(t, dir, writeConfig(t, dir, localConfig(port, up.Addr))).wantLocalhost(t, port)
 
-	cases := []struct {
-		name  string
-		qtype uint16
-	}{
-		{"A", dns.TypeA},
-		{"AAAA", dns.TypeAAAA},
-		{"MX", dns.TypeMX},
-		{"NS", dns.TypeNS},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			resp := queryUDP(t, port, "example.com", tc.qtype)
-			t.Logf("%s example.com: rcode=%s answers=%d", tc.name, dns.RcodeToString[resp.Rcode], len(resp.Answer))
+	for qtype, data := range records {
+		t.Run(dns.TypeToString[qtype], func(t *testing.T) {
+			resp := queryUDP(t, port, name, qtype)
+			if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 1 {
+				t.Fatalf("rcode=%s answer=%v, want one record", dns.RcodeToString[resp.Rcode], resp.Answer)
+			}
+			rr := resp.Answer[0]
+			if rr.Header().Name != name || dns.RRToType(rr) != qtype || rr.Data().String() != data {
+				t.Errorf("answer %v, want %s %s", rr, dns.TypeToString[qtype], data)
+			}
 		})
 	}
 }

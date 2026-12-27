@@ -7,30 +7,23 @@ package integration
 
 import (
 	"testing"
-	"time"
 
 	"codeberg.org/miekg/dns"
 )
 
+// TestIntegration_CacheHit verifies that repeated queries are answered from the
+// cache: the upstream is asked once.
 func TestIntegration_CacheHit(t *testing.T) {
-	cfg := liveConfig()
-	cfg.Cache.Enabled = true
-	port, cancel := startTestServer(t, cfg)
+	up := &mockIntegrationClient{name: "upstream", response: makeIntegrationResp("www.example.com", "192.0.2.1", 300)}
+	port, cancel := startMockServer(t, nil, nil, up)
 	defer cancel()
-
-	resp1 := queryLocal(t, port, "example.com", dns.TypeA)
-	if resp1.Rcode != dns.RcodeSuccess {
-		t.Fatalf("first query failed: %s", dns.RcodeToString[resp1.Rcode])
+	for range 3 {
+		resp := queryUDPIntegration(t, port, "www.example.com")
+		if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 1 {
+			t.Fatalf("rcode=%s answers=%d", dns.RcodeToString[resp.Rcode], len(resp.Answer))
+		}
 	}
-
-	start := time.Now()
-	resp2 := queryLocal(t, port, "example.com", dns.TypeA)
-	elapsed := time.Since(start)
-
-	if resp2.Rcode != dns.RcodeSuccess {
-		t.Fatalf("second query failed: %s", dns.RcodeToString[resp2.Rcode])
-	}
-	if elapsed > 500*time.Millisecond {
-		t.Logf("warning: cached query took %v, expected < 500ms", elapsed)
+	if up.Calls() != 1 {
+		t.Errorf("upstream asked %d times, want 1", up.Calls())
 	}
 }

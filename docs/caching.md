@@ -75,18 +75,27 @@ How long DNSieve keeps an entry:
   Responses without such records (e.g. NODATA without an SOA) use `min_ttl`.
   The 7-day cap (604800 seconds) is RFC 8767 section 4: a record TTL with
   the high-order bit set counts as a large positive value, then is capped.
+  `min_ttl` applies to a TTL of 0 too, so such an answer is cached for
+  `min_ttl` but never served stale; set `min_ttl = 0` to not cache it.
 - **Blocked responses**: always cached for `blocked_ttl`, regardless of the
   upstream TTL. (Local blacklist hits bypass the cache entirely; see below.)
   With `blocking.block_all_types` (the default), a block also stores one
   entry for the whole name (per CD bit, like every entry), which answers its
   other record types as blocked for `blocked_ttl` (see
   [configuration](configuration.md#a-block-applies-to-the-whole-name)).
-- A lifetime of 0 means the response is not cached.
+- A lifetime of 0 means the response is not cached. It still replaces the
+  entry the cache had, which is removed.
 
-The cache keeps upstream TTLs unchanged. What clients get:
+The upstream TTL above is the one the reply carries, except that the SOA of a
+negative answer counts for at most its MINIMUM (RFC 2308 section 5), and the
+`Age` of a DoH reply is taken off every TTL (RFC 8484 section 5.1).
+
+What clients get:
 
 - **Fresh answers**: `max(upstream TTL, client_min_ttl)` per record.
-- **Cache hits**: the same, capped at the seconds left (at least 1).
+- **Cache hits**: `max(min(upstream TTL, max(1, seconds left)), client_min_ttl)`
+  per record. An upstream TTL of 0 stays 0 without a minimum, and
+  `client_min_ttl` can outlast the entry.
 - **Negative answers (NXDOMAIN / NODATA)**: the SOA TTL is raised to
   `negative_min_ttl` (its MINIMUM too, for clients without DNSSEC).
 - **Blocked replies**: `client_blocked_ttl`, capped at the seconds left.
@@ -118,10 +127,31 @@ cached answer is returned immediately. Example: `renew_percent = 10` with a
 - **Path-aware**: whitelisted domains are refreshed via the whitelist
   resolver (entry stays `Whitelisted=true`); all others go through the
   normal fan-out with block-consensus.
-- **Safe**: the result is committed only when cacheable (all upstreams
-  responded, no NXDOMAIN disagreement). On failure or SERVFAIL the old
-  entry keeps serving until it expires. With serve-stale on, the failure
-  also starts the failure recheck window (see below).
+- **Safe**: the result is committed only when cacheable (a block, or all
+  upstreams responded with no NXDOMAIN disagreement). Otherwise the old
+  entry keeps serving until it expires, and is not refreshed again for
+  `stale_recheck` seconds. When no upstream answered, it is also a
+  [failed lookup](#failed-lookups-rfc-9520).
+
+## Failed Lookups (RFC 9520)
+
+When no upstream gives a usable answer (errors, timeouts, SERVFAIL, REFUSED and
+other failure rcodes), the failure is remembered for `failure_ttl` seconds
+(default 2). Until then the same query gets SERVFAIL, or a stale answer if there
+is one, without asking the upstreams again.
+
+- The time doubles with each failure in a row, up to `stale_recheck` (default
+  30 seconds): 2, 4, 8, 16, 30, 30...
+- Any usable answer ends it. So does a pause: a failure more than
+  `stale_recheck` seconds after the last one was forgotten starts at
+  `failure_ttl` again.
+- It covers one cache key (name, type, class, CD bit and forwarded ECS subnet).
+  The whitelist resolver's failures are kept apart from the other upstreams'.
+- At most 4096 failures are kept, in memory only, and none with the cache
+  disabled. They are no cache entries: a failure never replaces an answer.
+- Lookups turned away by the
+  [lookup limit](configuration.md#lookup-limit-max_concurrent_lookups) are not
+  failures.
 
 ## Serve-Stale (RFC 8767)
 
@@ -287,7 +317,10 @@ atomic and need no lock.
 - **`renew_percent = 0`**: no background refresh; entries expire and the next
   query goes upstream.
 - **Serve-stale off**: an expired entry is removed when it is next looked up
-  (or evicted), and a failed lookup gives SERVFAIL as before.
+  (or evicted), and a failed lookup gives SERVFAIL.
+- **`max_bytes` below the size of one answer**: the newest answer is kept even
+  if it is larger than the limit by itself. `max_entry_bytes` caps a single
+  answer.
 
 ## Diagnostic Logging
 

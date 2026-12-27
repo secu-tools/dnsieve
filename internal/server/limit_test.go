@@ -228,7 +228,7 @@ func TestLookupLimit_Whitelist(t *testing.T) {
 	}
 
 	// A refresh of a whitelisted name over the limit is skipped.
-	h.refreshFunc(time.Second)(makeQuery("www.allowed.example.", dns.TypeA))
+	h.refreshFunc()(makeQuery("www.allowed.example.", dns.TypeA))
 	if got := h.stats.RefreshCount(stats.RefreshSkipped); got != 1 {
 		t.Errorf("skipped refreshes = %d, want 1", got)
 	}
@@ -250,7 +250,7 @@ func TestLookupLimit_RefreshSkipped(t *testing.T) {
 
 	release := holdSlots(t, h, 1)
 	defer release()
-	h.refreshFunc(time.Second)(makeQuery("refresh.example.com.", dns.TypeA))
+	h.refreshFunc()(makeQuery("refresh.example.com.", dns.TypeA))
 	if up.calls.Load() != 1 {
 		t.Fatalf("upstream calls = %d, want 1 (the refresh must not start)", up.calls.Load())
 	}
