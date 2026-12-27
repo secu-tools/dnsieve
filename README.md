@@ -71,20 +71,6 @@ the block rules in [Block Detection](docs/protocol.md#block-detection).
 - Service install for Windows, Linux (systemd, OpenWRT) and macOS
 - Builds for Linux, Windows, macOS and OpenWRT (amd64/arm64), IPv4 and IPv6
 
-## Cloudflare Worker Version
-
-[dnsieve-cfw](https://github.com/secu-tools/dnsieve-cfw) does the same job
-as a Cloudflare Worker, with no server to run. Clients reach it over
-DNS-over-HTTPS only.
-
-<div align="center">
-
-Watch how the two versions differ:
-
-[<img src="docs/images/compare-video.png" alt="Watch the DNSieve and dnsieve-cfw comparison video on YouTube" width="560">](https://youtu.be/Nznuswi8Mv8)
-
-</div>
-
 ## Quick Start
 
 <div align="center">
@@ -142,6 +128,20 @@ DNSieve listens on port 5353 by default and answers private networks
 only. Point your clients or router at it, then see
 [Configuration](docs/configuration.md#common-changes) for the usual
 changes: port 53, upstreams, DoT/DoH, and blocking.
+
+## Cloudflare Worker Version
+
+[dnsieve-cfw](https://github.com/secu-tools/dnsieve-cfw) does the same job
+as a Cloudflare Worker, with no server to run. Clients reach it over
+DNS-over-HTTPS only.
+
+<div align="center">
+
+Watch how the two versions differ:
+
+[<img src="docs/images/compare-video.png" alt="Watch the DNSieve and dnsieve-cfw comparison video on YouTube" width="560">](https://youtu.be/Nznuswi8Mv8)
+
+</div>
 
 ## Documentation
 
