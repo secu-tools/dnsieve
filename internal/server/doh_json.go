@@ -61,32 +61,20 @@ func unescapeName(name string) (fqdn string, ok bool) {
 	start := 0 // of the label
 	for i := 0; i < len(name); i++ {
 		c := name[i]
-		switch {
-		case c == '.':
+		if c == '.' {
 			if n := len(b) - start; n == 0 || n > 63 {
 				return "", false
 			}
 			b = append(b, '.')
 			start = len(b)
 			continue
-		case c == '\\':
-			rest := name[i+1:]
-			if rest == "" {
+		}
+		if c == '\\' {
+			var size int
+			if c, size = readEscape(name[i+1:]); size == 0 {
 				return "", false
 			}
-			if c = rest[0]; c < '0' || c > '9' {
-				i++
-				break
-			}
-			if len(rest) < 3 {
-				return "", false
-			}
-			n, err := strconv.ParseUint(rest[:3], 10, 8)
-			if err != nil {
-				return "", false
-			}
-			c = byte(n)
-			i += 3
+			i += size
 		}
 		if c == '.' {
 			return "", false
@@ -100,6 +88,26 @@ func unescapeName(name string) (fqdn string, ok bool) {
 	}
 	// On the wire each dot is a length octet, and the root label adds one.
 	return string(b), len(b)+1 <= 255
+}
+
+// readEscape returns the octet that s, the text after a "\", stands for and how
+// many characters of s it takes: one, or three for "DDD". size is 0 for a bad
+// escape.
+func readEscape(s string) (c byte, size int) {
+	if s == "" {
+		return 0, 0
+	}
+	if s[0] < '0' || s[0] > '9' {
+		return s[0], 1
+	}
+	if len(s) < 3 {
+		return 0, 0
+	}
+	n, err := strconv.ParseUint(s[:3], 10, 8)
+	if err != nil {
+		return 0, 0
+	}
+	return byte(n), 3
 }
 
 // presentName returns a name the library holds in text form (RFC 4343 s2.1):
