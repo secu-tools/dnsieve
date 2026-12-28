@@ -8,6 +8,8 @@ package server
 //	cache hit     each record gets max(min(TTL, time left), client_min_ttl)
 //	negative      an authority SOA's TTL (and, without DNSSEC, its MINIMUM)
 //	              is raised to cache.negative_min_ttl
+//	unconfirmed   (an upstream failed, or they disagree on NXDOMAIN) each
+//	              record gets min(TTL, cache.stale_ttl); no minimum applies
 //	blocked       records and SOA carry cache.client_blocked_ttl, capped at
 //	              the time left on a cache hit
 //
@@ -328,6 +330,55 @@ func TestClientTTL_DoHServfailNoStore(t *testing.T) {
 	h, _ := newTTLTestHandler(t, nil, fail)
 	if cc, _ := dohPost(t, h, query); cc != "no-store" {
 		t.Errorf("Cache-Control = %q, want no-store", cc)
+	}
+}
+
+// TestClientTTL_Unconfirmed: an answer that not every upstream confirmed is
+// not cached, and a client may keep it for cache.stale_ttl at most.
+func TestClientTTL_Unconfirmed(t *testing.T) {
+	const name = "some.example.com"
+	query := func() *dns.Msg { return makeQuery(name, dns.TypeA) }
+	answer := func(ttl uint32) *dns.Msg { return answerWithTTL(query(), ttl) }
+	nxdomain := negativeAnswer(query(), dns.RcodeNameError, 300, 300)
+	servfail := dnsmsg.NewReply(query())
+	servfail.Rcode = dns.RcodeServerFailure
+	raise := func(c *config.Config) { c.Cache.ClientMinTTL, c.Cache.NegativeMinTTL = 600, 700 }
+
+	for _, tc := range []struct {
+		name    string
+		mutate  func(*config.Config)
+		replies []*dns.Msg
+		wantTTL uint32
+		wantCC  string
+	}{
+		{"an upstream failed", nil, []*dns.Msg{answer(86400), servfail}, 30, "public, max-age=30"},
+		{"minimums do not apply", raise, []*dns.Msg{servfail, answer(5)}, 5, "public, max-age=5"},
+		{"TTL 0 stays 0", raise, []*dns.Msg{answer(0), servfail}, 0, "public, max-age=0"},
+		{"follows stale_ttl, serve_stale off", func(c *config.Config) { c.Cache.StaleTTL, c.Cache.ServeStale = 7, false },
+			[]*dns.Msg{answer(300), servfail}, 7, "public, max-age=7"},
+		{"negative answer", raise, []*dns.Msg{nxdomain, servfail}, 30, "public, max-age=30"},
+		{"disagreement, NXDOMAIN first", raise, []*dns.Msg{nxdomain, answer(300)}, 30, "public, max-age=30"},
+		{"disagreement, answer first", raise, []*dns.Msg{answer(300), nxdomain}, 30, "public, max-age=30"},
+		{"no records", raise, []*dns.Msg{dnsmsg.NewReply(query()), servfail}, 0, "public, max-age=0"},
+		{"block with a failed upstream is unchanged", raise, []*dns.Msg{makeBlockedResp(query()), servfail}, 86400, "public, max-age=86400"},
+		{"confirmed answer is unchanged", raise, []*dns.Msg{answer(5), answer(5)}, 600, "public, max-age=600"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, c := newTTLTestHandler(t, tc.mutate, tc.replies...)
+			cc, resp := dohPost(t, h, query())
+			if cc != tc.wantCC {
+				t.Errorf("Cache-Control = %q, want %q", cc, tc.wantCC)
+			}
+			if got, ok := dnsmsg.LowestTTL(resp); ok && got != tc.wantTTL {
+				t.Errorf("TTL = %d, want %d", got, tc.wantTTL)
+			}
+			if len(resp.Answer) == 0 && len(resp.Ns) > 0 && soaOf(t, resp).Minttl != 300 {
+				t.Errorf("SOA MINIMUM = %d, want the upstream 300", soaOf(t, resp).Minttl)
+			}
+			if entry, _ := c.Get(query()); tc.wantTTL <= 30 && entry != nil {
+				t.Error("the answer was cached")
+			}
+		})
 	}
 }
 

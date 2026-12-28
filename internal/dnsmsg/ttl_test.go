@@ -131,6 +131,29 @@ func TestApplyClientTTLs_NilSafe(t *testing.T) {
 	ApplyClientTTLs(msg, ClientTTLPolicy{Floor: 600})
 }
 
+func TestCapTTLs(t *testing.T) {
+	msg := new(dns.Msg)
+	opt := &dns.OPT{Hdr: dns.Header{Name: ".", TTL: 32768}}
+	msg.Answer = []dns.RR{ttlA("a.example.com.", 86400), ttlA("b.example.com.", 5), ttlA("c.example.com.", 0)}
+	msg.Ns = []dns.RR{ttlSOA(300, 900)}
+	msg.Extra = []dns.RR{ttlA("ns.example.com.", 31), opt}
+	CapTTLs(msg, 30)
+	for i, want := range []uint32{30, 5, 0} {
+		if got := msg.Answer[i].Header().TTL; got != want {
+			t.Errorf("answer %d TTL = %d, want %d", i, got, want)
+		}
+	}
+	if soa := msg.Ns[0].(*dns.SOA); soa.Hdr.TTL != 30 || soa.Minttl != 900 {
+		t.Errorf("SOA TTL=%d MINIMUM=%d, want 30/900", soa.Hdr.TTL, soa.Minttl)
+	}
+	if got := msg.Extra[0].Header().TTL; got != 30 {
+		t.Errorf("additional TTL = %d, want 30", got)
+	}
+	if opt.Hdr.TTL != 32768 {
+		t.Errorf("OPT TTL field changed to %d; it holds the extended rcode and flags", opt.Hdr.TTL)
+	}
+}
+
 func TestLowestTTL(t *testing.T) {
 	if _, ok := LowestTTL(nil); ok {
 		t.Error("LowestTTL(nil) reported a TTL")

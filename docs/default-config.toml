@@ -371,7 +371,8 @@ bootstrap_ip_family = "ipv4"
 # Seconds after expiry an entry can still be served stale (1-604800).
 #stale_max_age = 86400
 
-# TTL of the records in a stale answer, in seconds.
+# TTL of the records in a stale answer, in seconds. Also the highest TTL of an
+# answer that is not cached because an upstream failed or they disagree.
 #stale_ttl = 30
 
 # Seconds to serve a name stale after a failed lookup before asking the

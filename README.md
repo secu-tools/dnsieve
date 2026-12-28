@@ -46,7 +46,7 @@ callbacks -- feel free to read the code to verify.
    such as `localhost` and `home.arpa`, the whitelist, the blacklist, then
    the cache.
 3. On a cache miss, every upstream is asked at once. A block from **any**
-   upstream wins; an allowed answer needs every upstream.
+   upstream wins; an allowed answer waits for every upstream, up to a timeout.
 4. The answer is cached. A popular entry is refreshed in the background
    before it expires.
 

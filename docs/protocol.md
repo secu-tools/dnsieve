@@ -320,6 +320,9 @@ The default set, used when `block_signals` is not set:
 4. If some upstreams had errors -> don't cache, return best available
 5. If upstreams disagree on NXDOMAIN -> don't cache (prevents false positives)
 
+An answer under rule 4 or 5 is sent with a TTL of at most `cache.stale_ttl`, so
+clients soon ask again.
+
 A block is returned as soon as the first upstream signals it; the other
 upstreams are not waited for. Any other answer waits for every upstream, up to
 `upstream_settings.timeout_ms`. An upstream that has not answered by then counts

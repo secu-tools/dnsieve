@@ -357,7 +357,9 @@ type CacheConfig struct {
 	// days). Range: 1-604800. Default: 86400.
 	StaleMaxAge int `toml:"stale_max_age"`
 	// StaleTTL is the TTL of every record in a stale answer, in seconds. RFC
-	// 8767 section 4 requires more than 0 and recommends 30. Range: 1-3600.
+	// 8767 section 4 requires more than 0 and recommends 30. It is also the
+	// highest TTL of an answer that not every upstream confirmed. Range:
+	// 1-3600.
 	StaleTTL int `toml:"stale_ttl"`
 	// StaleRecheck is how long after a failed upstream lookup for a name its
 	// stale answer is served without asking the upstreams again, in seconds
@@ -1882,7 +1884,8 @@ bootstrap_ip_family = "ipv4"
 # Seconds after expiry an entry can still be served stale (1-604800).
 #stale_max_age = 86400
 
-# TTL of the records in a stale answer, in seconds.
+# TTL of the records in a stale answer, in seconds. Also the highest TTL of an
+# answer that is not cached because an upstream failed or they disagree.
 #stale_ttl = 30
 
 # Seconds to serve a name stale after a failed lookup before asking the

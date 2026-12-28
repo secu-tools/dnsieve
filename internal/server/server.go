@@ -399,7 +399,7 @@ func (h *Handler) prepareClientResponse(query, resp *dns.Msg, transport edns.Tra
 //  5. Fan out to all upstreams concurrently (with EDNS middleware)
 //  6. If any upstream signals blocked -> cache blocked, return 0.0.0.0/::
 //  7. If not blocked and all responded -> cache from 1st priority, return
-//  8. If some failed -> don't cache, return best available
+//  8. If some failed -> don't cache, return best available for cache.stale_ttl at most
 //  9. Process DNAME synthesis (RFC 6672)
 //  10. Process EDNS response options
 func (h *Handler) HandleQuery(ctx context.Context, query *dns.Msg) *dns.Msg {
@@ -716,12 +716,20 @@ func (h *Handler) upstreamAnswer(ctx context.Context, query *dns.Msg, qname, qty
 	// clients. Required by RFC 1035 s4.1.1 for recursive servers.
 	resp.RecursionAvailable = true
 	// The client TTL policy, after the lookup stored the upstream TTLs.
-	h.applyClientTTLs(query, resp)
+	info := h.answerInfo(0)
+	if o.res.Cacheable {
+		h.applyClientTTLs(query, resp)
+	} else {
+		// Not every upstream confirmed this answer, so it is only good until
+		// the next lookup, which may find a block: no minimum applies to it.
+		dnsmsg.CapTTLs(resp, ttlSetting(h.cfg.Cache.StaleTTL))
+		info = replyInfo{}
+	}
 	if h.logger.DebugEnabled() {
 		h.logger.Debugf("Query %s %s -> final: rcode=%s blocked=false cached=%v",
 			qname, qtype, dns.RcodeToString[resp.Rcode], o.cached)
 	}
-	return resp, h.answerInfo(0), stats.OutcomeUpstream
+	return resp, info, stats.OutcomeUpstream
 }
 
 // applyClientTTLs applies the client TTL policy to an answer for query (see

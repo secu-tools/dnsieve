@@ -204,7 +204,8 @@ servers = [
 ```
 
 The upstream is still **one vote** in the block consensus: a block from any
-upstream wins, and an allowed answer needs every upstream. The first usable
+upstream wins, and an allowed answer waits for every upstream, up to
+[`timeout_ms`](#timeout-timeout_ms). The first usable
 answer from any of its servers is the provider's answer. `strategy` sets
 which servers a lookup asks. The default, `fastest`, asks all of them at
 once; to send fewer queries, see
@@ -367,9 +368,9 @@ long DNSieve waits for them:
   blocks it.
 - **An upstream that misses the timeout** is given up on for that query,
   whether it is slow or not answering at all (DoH, DoT and UDP alike). The
-  client gets the best answer received, or SERVFAIL if none arrived. That
-  answer is not cached, and a block the late upstream would have sent is
-  missed.
+  client gets the best answer received, or SERVFAIL if none arrived. A block
+  the late upstream would have sent is missed, so that answer is not cached
+  and its TTL is at most `cache.stale_ttl`.
 
 > [!IMPORTANT]
 > Set `timeout_ms` above the slowest response time of your blocking
@@ -1278,7 +1279,7 @@ failure_ttl = 2            # do not repeat a failed lookup for this long (second
 | `renew_percent` | Threshold (0-99) at which a near-expiry entry triggers a background upstream re-query while the cached response is served immediately. `0` disables background refresh. Default: 10. |
 | `serve_stale` | Serve-stale (RFC 8767): keep expired answers and serve them, marked with Extended DNS Error 3 (or 19 for NXDOMAIN), when the upstreams fail or are slow. `false` gives SERVFAIL instead. Default: `true`. |
 | `stale_max_age` | How long an expired answer is kept for serve-stale (RFC 8767 maximum stale timer), 1-604800 seconds. Default: 86400. |
-| `stale_ttl` | TTL of every record in a stale answer, 1-3600 seconds. RFC 8767 requires more than 0 and recommends 30. Default: 30. |
+| `stale_ttl` | TTL of every record in a stale answer, 1-3600 seconds. RFC 8767 requires more than 0 and recommends 30. Also the highest TTL of an answer that is not cached because an upstream failed or the upstreams disagree. Default: 30. |
 | `stale_recheck` | After a failed lookup, how long the stale answer is served without asking the upstreams again (RFC 8767 failure recheck timer), 1-300 seconds. Also the wait before an unsuccessful background refresh is repeated, and the most `failure_ttl` grows to. Below 30 gives a warning. Default: 30. |
 | `stale_client_timeout_ms` | If the upstreams have not answered within this time and an expired answer exists, the client gets the stale answer and the lookup carries on in the background (RFC 8767 client response timer). `0` = off: the client waits for the upstreams. Should be below `upstream_settings.timeout_ms`. Default: 1800, or off when `timeout_ms` is not above that. |
 | `failure_ttl` | After a lookup no upstream answered, how long the same query gets SERVFAIL (or a stale answer) without asking them again (RFC 9520), 1-300 seconds. Doubles with each failure in a row, up to `stale_recheck`. Default: 2. |

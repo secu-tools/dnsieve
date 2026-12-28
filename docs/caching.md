@@ -93,6 +93,9 @@ negative answer counts for at most its MINIMUM (RFC 2308 section 5), and the
 What clients get:
 
 - **Fresh answers**: `max(upstream TTL, client_min_ttl)` per record.
+- **Unconfirmed answers** (an upstream failed, or they disagree on whether the
+  name exists): `min(upstream TTL, stale_ttl)` per record. `client_min_ttl`
+  and `negative_min_ttl` do not apply.
 - **Cache hits**: `max(min(upstream TTL, max(1, seconds left)), client_min_ttl)`
   per record. An upstream TTL of 0 stays 0 without a minimum, and
   `client_min_ttl` can outlast the entry.
@@ -182,7 +185,8 @@ A stale reply:
 
 - carries the cached records with every TTL set to `stale_ttl` (default 30,
   never 0; section 4). `client_min_ttl`, `client_blocked_ttl` and
-  `negative_min_ttl` do not apply to it. DoH `max-age` is the same value.
+  `negative_min_ttl` do not apply to it. DoH `max-age` is the same value, or
+  the SOA MINIMUM when that is lower and there are no answers.
 - carries Extended DNS Error 3 (Stale Answer), or 19 (Stale NXDOMAIN Answer)
   for a cached NXDOMAIN (RFC 8914), when the client sent EDNS.
 - has AD cleared: the data was validated when cached, not now.

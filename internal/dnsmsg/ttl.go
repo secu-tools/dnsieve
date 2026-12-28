@@ -81,6 +81,19 @@ func ApplyClientTTLs(msg *dns.Msg, p ClientTTLPolicy) {
 	}
 }
 
+// CapTTLs lowers every record TTL of msg above limit to it, in place. OPT is
+// skipped: RFC 6891 section 6.1.3 reuses its TTL field.
+func CapTTLs(msg *dns.Msg, limit uint32) {
+	for _, section := range [][]dns.RR{msg.Answer, msg.Ns, msg.Extra} {
+		for _, rr := range section {
+			if _, ok := rr.(*dns.OPT); !ok {
+				h := rr.Header()
+				h.TTL = min(h.TTL, limit)
+			}
+		}
+	}
+}
+
 // raiseTTL sets rr's TTL to min when it is lower.
 func raiseTTL(rr dns.RR, min uint32) {
 	if rr == nil {
