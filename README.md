@@ -24,7 +24,7 @@ providers gives complementary coverage. An optional local blacklist
 
 Watch the introduction video:
 
-[<img src="docs/images/intro-video.png" alt="Watch the DNSieve introduction video on YouTube" width="560">](https://youtu.be/gevc7T5DPrU)
+[<img src="docs/images/intro-video.png" alt="Watch the DNSieve introduction video on YouTube" width="560">](https://youtu.be/xlrJX2jbdZs)
 
 </div>
 
