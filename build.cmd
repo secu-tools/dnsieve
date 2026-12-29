@@ -13,7 +13,7 @@ REM
 REM Examples:
 REM   build.cmd                  linux + windows, amd64
 REM   build.cmd -all -deb -rpm   every target, linux packaged as deb and rpm
-REM   build.cmd -test            unit tests + fuzz seed corpus
+REM   build.cmd -test            unit tests, fuzz seeds included
 REM
 REM Binaries: dnsieve_<VER>-<OS>-<ARCH>[.exe]
 

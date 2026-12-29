@@ -159,6 +159,51 @@ chmod +x "$3/usr/bin/dnsieve"`
 	}
 }
 
+// A version that is out already stops the run before anything is built, and so
+// does a failed lookup.
+func TestReleaseStopsAtExistingTag(t *testing.T) {
+	script := block(t, step(t, "resolve-version", "Resolve version and build number"), "        run: |")
+	for _, tc := range []struct {
+		name, kind, tag, git string
+		ok                   bool
+	}{
+		{"new release", "release", "v1.2.3", "", true},
+		{"new beta", "beta", "v1.2.3-beta.4", "", true},
+		{"existing release", "release", "v1.2.3", `echo "abc1234 refs/tags/v1.2.3"`, false},
+		{"existing beta", "beta", "v1.2.3-beta.4", `echo "abc1234 refs/tags/v1.2.3-beta.4"`, false},
+		{"failed lookup", "release", "v1.2.3", "exit 128", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			output := filepath.Join(t.TempDir(), "output")
+			calls, out, err := tryStep(t, t.TempDir(), script, map[string]string{"git": tc.git, "curl": ""}, map[string]string{
+				"INPUT_VERSION": "1.2.3", "INPUT_BUILD_NUMBER": "4", "INPUT_RELEASE_TYPE": tc.kind,
+				"GITHUB_OUTPUT": output, "GITHUB_RUN_ID": "",
+			})
+			if (err == nil) != tc.ok {
+				t.Errorf("ended with %v, want success %v\n%s", err, tc.ok, out)
+			}
+			if want := "git ls-remote --tags origin refs/tags/" + tc.tag + "\n"; calls != want {
+				t.Errorf("ran:\n%swant:\n%s", calls, want)
+			}
+			b, _ := os.ReadFile(output)
+			if got := strings.Contains(string(b), "tag_name="+tc.tag+"\n"); got != tc.ok {
+				t.Errorf("tag passed on: %v, want %v\n%s", got, tc.ok, b)
+			}
+		})
+	}
+}
+
+// The tag goes on the commit the publish job pushed, not on the default branch.
+func TestReleaseTagsTheReleasedCommit(t *testing.T) {
+	push := step(t, "publish", "Commit and push version files")
+	if !strings.Contains(push, "id: push\n") || !strings.Contains(push, `echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"`) {
+		t.Errorf("the pushed commit is not passed on:\n%s", push)
+	}
+	if release := step(t, "publish", "Create GitHub Release"); !strings.Contains(release, "target_commitish: ${{ steps.push.outputs.sha }}\n") {
+		t.Errorf("the tag is not put on the pushed commit:\n%s", release)
+	}
+}
+
 // The docker job runs the image it pushed for every platform it was built for,
 // and stops the release when one does not work or DNS is not answered.
 func TestReleaseRunsPushedImage(t *testing.T) {
